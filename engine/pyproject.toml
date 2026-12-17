@@ -1,6 +1,6 @@
 [project]
 name = "btc-select-engine"
-version = "0.1.1"
+version = "0.1.1rc1"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "freqtrade==2026.11", "ccxt>=4.5.76", "czsc==1.0.2", "ta-lib>=0.6.7",

@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "btc-select"
-version = "0.1.1"
+version = "0.1.1-rc.1"
 dependencies = [
  "serde_json",
  "tauri",
