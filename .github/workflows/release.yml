@@ -1,0 +1,176 @@
+name: Build and publish release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify tag and package versions
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: python3 scripts/check-release-version.py "$RELEASE_TAG"
+
+  linux:
+    name: Ubuntu 24.04 x64
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.19.0'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: '11.22.0'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.13.12'
+      - name: Select stable Rust
+        run: rustup default stable
+      - name: Install Ubuntu build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev libgomp1 ca-certificates
+      - name: Prepare Python
+        run: uv python install 3.12.9
+      - name: Build Debian package
+        run: bash scripts/build-deb.sh
+      - name: Install and check packaged engine
+        run: |
+          sudo apt-get install -y ./release/*.deb
+          test -x /usr/bin/btc-select
+          python3 scripts/smoke-packaged.py /opt/btc-select/engine
+          (cd release && sha256sum -c ./*.sha256)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-x64
+          path: |
+            release/*.deb
+            release/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    name: Windows x64
+    needs: validate
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.19.0'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: '11.22.0'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.13.12'
+      - name: Select stable Rust
+        run: rustup default stable
+      - name: Install frontend and Python
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv python install 3.12.9
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare standalone runtime
+        run: |
+          $python = (uv python find --managed-python 3.12.9).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python scripts/prepare-windows-runtime.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check Windows worker and IPC behavior
+        run: |
+          uv sync --directory engine --locked --python 3.12.9
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location engine
+          try {
+            & .venv/Scripts/python.exe -m pytest -q tests/test_desktop.py tests/test_ipc.py tests/test_windows_runtime.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+      - name: Build NSIS installer
+        run: |
+          pnpm exec tauri build --ci --bundles nsis --config src-tauri/tauri.windows-release.conf.json -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force release | Out-Null
+          $installers = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe)
+          if ($installers.Count -ne 1) { throw "Expected exactly one NSIS installer, found $($installers.Count)" }
+          Copy-Item $installers[0].FullName "release/btc-select_${version}_x64-setup.exe"
+      - name: Install and check packaged engine
+        run: |
+          $installer = (Get-ChildItem release/*-setup.exe).FullName
+          $installDir = 'C:\btc-select-smoke'
+          $setup = Start-Process -FilePath $installer -ArgumentList '/S', "/D=$installDir" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installer exited with $($setup.ExitCode)" }
+          if (!(Test-Path "$installDir/btc-select.exe")) { throw 'Installed executable missing' }
+          python scripts/smoke-packaged.py "$installDir/engine"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $file = Get-Item $installer
+          $hash = (Get-FileHash -Algorithm SHA256 $file.FullName).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$($file.FullName).sha256", "$hash  $($file.Name)`n", [System.Text.Encoding]::ASCII)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-x64
+          path: |
+            release/*-setup.exe
+            release/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub Release
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: '*-x64'
+          merge-multiple: true
+          path: release
+      - name: Verify checksums and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          cd release
+          version=${RELEASE_TAG#v}
+          assets=()
+          for file in "btc-select_${version}_amd64.deb" "btc-select_${version}_x64-setup.exe"; do
+            test -s "$file"
+            sha256sum "$file" | diff - "$file.sha256"
+            assets+=("$file" "$file.sha256")
+          done
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          else
+            flags=()
+            if [[ "$RELEASE_TAG" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --generate-notes "${flags[@]}"
+          fi

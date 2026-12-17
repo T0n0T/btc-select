@@ -1,0 +1,5 @@
+{
+  "identifier": "desktop",
+  "windows": ["main", "ticker"],
+  "permissions": ["core:default", "core:window:allow-start-dragging"]
+}

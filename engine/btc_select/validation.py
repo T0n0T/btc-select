@@ -1,0 +1,332 @@
+"""Chronological rolling validation, purging, and comparison utilities."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any, Callable
+
+import numpy as np
+import pandas as pd
+
+STEP = pd.Timedelta(minutes=15)
+ONE_YEAR = pd.Timedelta(days=365)
+THREE_MONTHS = pd.Timedelta(days=90)
+PURGE_WINDOW = pd.Timedelta(hours=24)
+
+TIERS: tuple[str, ...] = ("60", "65", "70", "75", "80")
+DEFAULT_TIER = "70"
+MIN_ALERTS_PASS = 30
+MIN_WILSON_LOW = 0.50
+
+MIN_FIT_SAMPLES = 16
+MIN_CAL_SAMPLES = 8
+MIN_CLASS_SAMPLES_FIT = 2
+MIN_CLASS_SAMPLES_CAL = 2
+
+WINDOW_SPECS: dict[str, pd.Timedelta | None] = {
+    "1y": pd.Timedelta(days=365),
+    "2y": pd.Timedelta(days=730),
+    "3y": pd.Timedelta(days=1095),
+    "full": None,
+}
+
+
+def to_json_safe(value: Any) -> Any:
+    """Recursively convert objects into strict JSON-serializable primitives."""
+    if value is None or isinstance(value, (bool, str, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, pd.Timestamp):
+        if pd.isna(value):
+            return None
+        ts = value.tz_localize("UTC") if value.tzinfo is None else value.tz_convert("UTC")
+        return ts.isoformat()
+    if isinstance(value, pd.Timedelta):
+        return value.total_seconds()
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, np.ndarray):
+        return [to_json_safe(item) for item in value.tolist()]
+    if isinstance(value, dict):
+        return {str(k): to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [to_json_safe(item) for item in value]
+    if pd.isna(value):
+        return None
+    return str(value)
+
+
+def normalize_ohlcv_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return a chronologically sorted, 15m-aligned UTC-ns copy with a clean RangeIndex."""
+    cols = ["date", "open", "high", "low", "close", "volume"]
+    if frame is None or frame.empty:
+        out = pd.DataFrame(columns=cols)
+        out["date"] = pd.to_datetime(out["date"], utc=True).astype("datetime64[ns, UTC]")
+        for col in ("open", "high", "low", "close", "volume"):
+            out[col] = out[col].astype(np.float64)
+        return out
+    df = frame[cols].copy()
+    df["date"] = pd.to_datetime(df["date"], utc=True).dt.as_unit("ns")
+    for col in ("open", "high", "low", "close", "volume"):
+        df[col] = pd.to_numeric(df[col], errors="coerce").astype(np.float64)
+    df = df.dropna(subset=cols)
+    df = df[df["date"].dt.floor("15min") == df["date"]]
+    df = df.drop_duplicates(subset=["date"], keep="last")
+    df = df.sort_values("date").reset_index(drop=True)
+    return df
+
+
+def empty_side_metrics() -> dict[str, dict[str, Any]]:
+    """Return zeroed tier metrics matching signals.evaluate schema."""
+    return {
+        tier: {
+            "hits": 0,
+            "total": 0,
+            "rate": 0.0,
+            "low": 0.0,
+            "high": 0.0,
+            "passed": False,
+        }
+        for tier in TIERS
+    }
+
+
+def empty_metrics() -> dict[str, dict[str, dict[str, Any]]]:
+    """Return empty B/S tier metrics matching signals.evaluate schema."""
+    return {"B": empty_side_metrics(), "S": empty_side_metrics()}
+
+
+def compute_brier(y_true: np.ndarray, y_prob: np.ndarray) -> float | None:
+    """Compute Brier score for finite binary labels and probabilities."""
+    if y_true.size == 0 or y_prob.size == 0:
+        return None
+    mask = np.isfinite(y_true) & np.isfinite(y_prob)
+    if not np.any(mask):
+        return None
+    diff = y_prob[mask] - y_true[mask]
+    return float(np.mean(diff * diff))
+
+
+def split_research_and_sealed(
+    frame: pd.DataFrame,
+    *,
+    sealed_span: pd.Timedelta = ONE_YEAR,
+) -> dict[str, Any]:
+    """Split normalized OHLCV frame into research pool and untouched final 1-year sealed set."""
+    if frame.empty:
+        return {
+            "research": frame.copy(),
+            "sealed": frame.copy(),
+            "data_start": None,
+            "data_end": None,
+            "sealed_start": None,
+            "sealed_end": None,
+            "research_start": None,
+            "research_end": None,
+        }
+
+    data_start = frame["date"].iloc[0]
+    data_end = frame["date"].iloc[-1]
+    sealed_end_excl = data_end + STEP
+    sealed_start = sealed_end_excl - sealed_span
+
+    research = frame.loc[frame["date"] < sealed_start].reset_index(drop=True)
+    sealed = frame.loc[frame["date"] >= sealed_start].reset_index(drop=True)
+
+    return {
+        "research": research,
+        "sealed": sealed,
+        "data_start": data_start,
+        "data_end": data_end,
+        "sealed_start": sealed_start,
+        "sealed_end": data_end,
+        "research_start": research["date"].iloc[0] if not research.empty else None,
+        "research_end": research["date"].iloc[-1] if not research.empty else None,
+    }
+
+
+def build_rolling_folds(
+    research_start: pd.Timestamp,
+    sealed_start: pd.Timestamp,
+    *,
+    min_train: pd.Timedelta = ONE_YEAR,
+    val_span: pd.Timedelta = THREE_MONTHS,
+) -> list[dict[str, Any]]:
+    """Build chronological non-overlapping 3-month validation folds anchored before sealed_start."""
+    if research_start is None or sealed_start is None:
+        return []
+
+    raw_folds: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    cursor_end = sealed_start
+    while True:
+        val_start = cursor_end - val_span
+        if val_start - research_start < min_train:
+            break
+        raw_folds.append((val_start, cursor_end))
+        cursor_end = val_start
+
+    raw_folds.reverse()
+    folds: list[dict[str, Any]] = []
+    for idx, (val_start, val_end) in enumerate(raw_folds):
+        pre_span = val_start - research_start
+        eligible = []
+        for win_name, win_span in WINDOW_SPECS.items():
+            if win_span is None:
+                if pre_span >= min_train:
+                    eligible.append(win_name)
+            elif pre_span >= win_span:
+                eligible.append(win_name)
+        folds.append(
+            {
+                "fold_index": idx,
+                "val_start": val_start,
+                "val_end": val_end,
+                "pre_span": pre_span,
+                "eligible_windows": eligible,
+            }
+        )
+    return folds
+
+
+def window_train_bounds(
+    research_start: pd.Timestamp,
+    val_start: pd.Timestamp,
+    window_name: str,
+) -> tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]:
+    """Compute (fit_start, cal_start, val_start) bounds inside a fold's training window."""
+    span = WINDOW_SPECS[window_name]
+    train_start = research_start if span is None else max(research_start, val_start - span)
+    total_train = val_start - train_start
+    cal_span = min(pd.Timedelta(days=120), max(pd.Timedelta(days=90), total_train // 4))
+    cal_start = val_start - cal_span
+    return train_start, cal_start, val_start
+
+
+def summarize_window_eligibility(
+    folds: list[dict[str, Any]],
+    research_start: pd.Timestamp | None,
+    sealed_start: pd.Timestamp | None,
+) -> tuple[dict[str, dict[str, Any]], list[int]]:
+    """Determine eligible folds per window and common folds shared across all eligible windows."""
+    max_pre_days = 0.0
+    if research_start is not None and sealed_start is not None and folds:
+        max_pre_days = max((f["val_start"] - research_start).total_seconds() / 86400.0 for f in folds)
+
+    eligibility: dict[str, dict[str, Any]] = {}
+    eligible_sets: list[set[int]] = []
+
+    for win_name, win_span in WINDOW_SPECS.items():
+        req_days = int(win_span.days) if win_span is not None else int(ONE_YEAR.days)
+        fold_ids = [f["fold_index"] for f in folds if win_name in f["eligible_windows"]]
+        if not fold_ids:
+            missing_days = max(0.0, req_days - max_pre_days)
+            reason = (
+                f"Insufficient history for '{win_name}' window: max pre-validation span "
+                f"{max_pre_days:.1f}d < required {req_days}d (missing {missing_days:.1f}d)."
+            )
+            eligibility[win_name] = {
+                "status": "skipped",
+                "reason": reason,
+                "required_days": req_days,
+                "eligible_fold_indices": [],
+            }
+        else:
+            eligibility[win_name] = {
+                "status": "eligible",
+                "reason": "",
+                "required_days": req_days,
+                "eligible_fold_indices": fold_ids,
+            }
+            eligible_sets.append(set(fold_ids))
+
+    if not eligible_sets:
+        return eligibility, []
+    common = sorted(set.intersection(*eligible_sets))
+    return eligibility, common
+
+
+def merge_and_evaluate(
+    scored_frames: list[pd.DataFrame],
+    evaluate_fn: Callable[[pd.DataFrame], dict[str, Any]],
+) -> dict[str, Any]:
+    """Concatenate chronological out-of-sample scored slices and evaluate via signals.evaluate."""
+    non_empty = [df for df in scored_frames if df is not None and not df.empty]
+    if not non_empty:
+        return empty_metrics()
+    merged = (
+        pd.concat(non_empty, axis=0, ignore_index=True)
+        .drop_duplicates(subset=["date"], keep="last")
+        .sort_values("date")
+        .reset_index(drop=True)
+    )
+    return evaluate_fn(merged)
+
+
+def score_side_metrics(
+    side_metrics: dict[str, dict[str, Any]],
+    *,
+    num_folds: int,
+    brier: float | None = None,
+    tier: str = DEFAULT_TIER,
+) -> float:
+    """Compute scalar ranking score following Spec 5.3: sufficiency -> hit rate -> count/calibration."""
+    m = side_metrics.get(tier, {})
+    m60 = side_metrics.get("60", {})
+    hits = int(m.get("hits", 0))
+    total = int(m.get("total", 0))
+    rate = float(m.get("rate", 0.0))
+    low = float(m.get("low", 0.0))
+
+    total_60 = int(m60.get("total", 0))
+    rate_60 = float(m60.get("rate", 0.0))
+
+    # The same minimum applies whether the study has one fold or many.
+    target_alerts = MIN_ALERTS_PASS
+
+    if total >= target_alerts:
+        # Even a 0.5 percentage point improvement wins over all tie-breakers.
+        base = 100.0 + rate * 100.0 + low * 0.10 + 0.001 * min(total, 200)
+    elif total > 0:
+        shortfall = float(target_alerts - total)
+        base = -shortfall + rate * 10.0 + low * 2.0 + 0.02 * hits
+    elif total_60 > 0:
+        base = -float(target_alerts) - 5.0 + rate_60 * 2.0 + 0.01 * total_60
+    else:
+        base = -float(target_alerts) - 20.0
+
+    if brier is not None and math.isfinite(brier):
+        base -= 0.10 * brier
+    return float(base)
+
+
+def score_joint_metrics(
+    metrics: dict[str, dict[str, dict[str, Any]]],
+    *,
+    active_sides: tuple[str, ...],
+    num_folds: int,
+    brier_by_side: dict[str, float | None] | None = None,
+    tier: str = DEFAULT_TIER,
+) -> float:
+    """Aggregate Spec 5.3 optimization scores across active sides."""
+    if not active_sides:
+        return -1000.0
+    brier_map = brier_by_side or {}
+    scores = [
+        score_side_metrics(
+            metrics[side],
+            num_folds=num_folds,
+            brier=brier_map.get(side),
+            tier=tier,
+        )
+        for side in active_sides
+    ]
+    return float(sum(scores) / len(scores))

@@ -1,0 +1,19 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "resources": {
+      "target/windows-bundle/engine/": "engine/",
+      "target/windows-bundle/examples/": "examples/",
+      "target/windows-bundle/lightweight-charts.LICENSE": "lightweight-charts.LICENSE"
+    },
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper" },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"]
+      }
+    }
+  }
+}
