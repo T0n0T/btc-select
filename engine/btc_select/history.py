@@ -15,7 +15,7 @@ import uuid
 import ccxt
 import pandas as pd
 
-from .candles import COLUMNS, STEP_MS
+from .candles import COLUMNS, PERIOD_MS, STEP_MS
 from .market import Market, normalize_symbol
 
 
@@ -119,6 +119,7 @@ def _extract_valid_rows(
     *,
     min_open_ms: int = 0,
     max_open_ms: int,
+    step_ms: int = STEP_MS,
 ) -> dict[int, tuple[float, float, float, float, float]]:
     parsed: dict[int, tuple[float, float, float, float, float]] = {}
     for row in raw_rows or []:
@@ -133,7 +134,7 @@ def _extract_valid_rows(
             v = float(row[5])
         except (TypeError, ValueError):
             continue
-        if ts < min_open_ms or ts > max_open_ms or (ts % STEP_MS) != 0:
+        if ts < min_open_ms or ts > max_open_ms or (ts % step_ms) != 0:
             continue
         if not (
             math.isfinite(o)
@@ -162,6 +163,123 @@ async def _emit_progress(progress: Callable[[float], Any] | None, value: float) 
     res = progress(clamped)
     if inspect.isawaitable(res):
         await res
+
+
+async def fetch_chart_preview(
+    market: Market,
+    symbol: str,
+    period: str,
+    *,
+    now_ms: int | None = None,
+    before_ms: int | None = None,
+    limit: int = _CANDLES_PAGE_LIMIT,
+    max_pages: int = 1,
+) -> list[dict[str, float | int]]:
+    """Fetch recent UTC OHLCV bars directly from OKX for charting without touching Feather."""
+    step_ms = PERIOD_MS.get(period)
+    if step_ms is None:
+        raise ValueError("不支持的 K 线周期")
+    plain = normalize_symbol(symbol)
+    if hasattr(market, "ensure_markets"):
+        try:
+            await market.ensure_markets()
+        except asyncio.CancelledError:
+            raise
+        except _TRANSIENT_ERRORS:
+            pass
+    current_ms = (
+        int(now_ms)
+        if now_ms is not None
+        else (int(market.now_ms()) if hasattr(market, "now_ms") else int(time.time() * 1000))
+    )
+    current_bucket_ms = (current_ms // step_ms) * step_ms
+    max_open_ms = (
+        min(current_bucket_ms, int(before_ms) - 1)
+        if before_ms is not None
+        else current_bucket_ms
+    )
+    if max_open_ms < 0:
+        return []
+
+    target_count = max(1, int(limit))
+    page_limit = max(1, min(_CANDLES_PAGE_LIMIT, target_count))
+    bars: dict[int, tuple[float, float, float, float, float]] = {}
+    until: int | None = int(before_ms) if before_ms is not None else None
+    force_history = False
+
+    for _ in range(max(1, int(max_pages))):
+        if before_ms is not None and len(bars) >= target_count:
+            break
+        if force_history:
+            ohlcv_type = "HistoryCandles"
+        elif until is not None and until < current_bucket_ms - _RECENT_CANDLES_BAR_LIMIT * step_ms:
+            ohlcv_type = "HistoryCandles"
+        else:
+            ohlcv_type = "Candles"
+
+        params: dict[str, Any] = {"type": ohlcv_type}
+        if until is not None:
+            params["until"] = until
+        raw = await market.fetch_ohlcv(plain, period, since=None, limit=page_limit, params=params)
+        valid = _extract_valid_rows(
+            raw,
+            min_open_ms=0,
+            max_open_ms=max_open_ms,
+            step_ms=step_ms,
+        )
+
+        if before_ms is not None and ohlcv_type == "Candles" and (not raw or not valid):
+            force_history = True
+            ohlcv_type = "HistoryCandles"
+            params = {"type": ohlcv_type, "until": until}
+            raw = await market.fetch_ohlcv(plain, period, since=None, limit=page_limit, params=params)
+            valid = _extract_valid_rows(
+                raw,
+                min_open_ms=0,
+                max_open_ms=max_open_ms,
+                step_ms=step_ms,
+            )
+
+        if not raw or not valid:
+            break
+
+        added = 0
+        for ts, vals in valid.items():
+            if ts not in bars:
+                added += 1
+            bars[ts] = vals
+        if added == 0:
+            break
+
+        next_until = min(valid)
+        if next_until <= 0 or (until is not None and next_until >= until):
+            break
+
+        if before_ms is None:
+            if len(raw or []) < page_limit:
+                break
+        else:
+            if len(bars) >= target_count:
+                break
+            if ohlcv_type == "Candles" and len(raw or []) < page_limit:
+                force_history = True
+
+        until = next_until
+
+    sorted_bars = [
+        {
+            "time": ts // 1000,
+            "open": vals[0],
+            "high": vals[1],
+            "low": vals[2],
+            "close": vals[3],
+            "volume": vals[4],
+        }
+        for ts, vals in sorted(bars.items())
+    ]
+    if before_ms is not None:
+        return sorted_bars[-target_count:]
+    return sorted_bars
 
 
 class History:

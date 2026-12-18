@@ -22,6 +22,7 @@ export interface DataStatus {
   status: string;
   progress: number;
   error: string;
+  initialized?: boolean;
 }
 
 export interface SignalRecord {
@@ -174,7 +175,14 @@ export interface IpcRequestMap {
     result: unknown;
   };
   candles: {
-    params: { symbol: string; period: Period };
+    params: {
+      symbol: string;
+      period: Period;
+      refresh?: boolean;
+      remote?: boolean;
+      before?: number;
+      limit?: number;
+    };
     result: Candle[];
   };
   train: {

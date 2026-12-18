@@ -1,8 +1,14 @@
 <script setup lang="ts">
+import { Plus, WifiOff } from '@lucide/vue';
 import { computed, onBeforeUnmount, onMounted } from 'vue';
-import { resizeTickerWindow, startWindowDragging } from '@/api/ipc';
+import {
+  resizeTickerWindow,
+  showTickerContextMenu,
+  startWindowDragging,
+} from '@/api/ipc';
 import CoinBadge from '@/components/CoinBadge.vue';
 import { useAppStore } from '@/stores/app';
+import { usePrefsStore } from '@/stores/prefs';
 import {
   formatBeijingTime,
   formatChange,
@@ -12,8 +18,14 @@ import {
   getTrendDisplay,
 } from '@/utils/format';
 
+const DRAG_THRESHOLD_PX = 6;
+
 const store = useAppStore();
+const prefs = usePrefsStore();
+
 let observer: ResizeObserver | undefined;
+let stopMouseTracking: (() => void) | null = null;
+let isDragging = false;
 
 onMounted(() => {
   void store.connect('ticker');
@@ -29,6 +41,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  stopMouseTracking?.();
   store.disconnect();
   observer?.disconnect();
 });
@@ -38,7 +51,64 @@ const referenceNowMs = computed(() =>
 );
 
 function handleGripDrag() {
-  void startWindowDragging();
+  stopMouseTracking?.();
+  isDragging = true;
+  void startWindowDragging().finally(() => {
+    isDragging = false;
+  });
+}
+
+function handleShellMouseDown(event: MouseEvent) {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  (event.currentTarget as HTMLElement | null)?.blur();
+  stopMouseTracking?.();
+  isDragging = false;
+
+  const startX = event.clientX;
+  const startY = event.clientY;
+
+  function cleanup() {
+    document.removeEventListener('mousemove', onMouseMove);
+    document.removeEventListener('mouseup', cleanup);
+    window.removeEventListener('blur', cleanup);
+    stopMouseTracking = null;
+  }
+
+  function onMouseMove(ev: MouseEvent) {
+    if (!(ev.buttons & 1)) {
+      cleanup();
+      return;
+    }
+    if (isDragging) return;
+    if (
+      Math.abs(ev.clientX - startX) > DRAG_THRESHOLD_PX ||
+      Math.abs(ev.clientY - startY) > DRAG_THRESHOLD_PX
+    ) {
+      isDragging = true;
+      cleanup();
+      void startWindowDragging().finally(() => {
+        window.setTimeout(() => {
+          isDragging = false;
+        }, 0);
+      });
+    }
+  }
+
+  stopMouseTracking = cleanup;
+  document.addEventListener('mousemove', onMouseMove);
+  document.addEventListener('mouseup', cleanup);
+  window.addEventListener('blur', cleanup);
+}
+
+function handleRowClick(symbol?: string) {
+  if (isDragging) return;
+  void store.openMainFromTicker(symbol);
+}
+
+function handleContextMenu() {
+  stopMouseTracking?.();
+  void showTickerContextMenu();
 }
 
 function getRowData(symbol: string) {
@@ -59,11 +129,19 @@ const rows = computed(() => store.watchlist.map(getRowData));
 </script>
 
 <template>
-  <div class="ticker-shell" role="region" aria-label="BTC Select 悬浮行情条">
+  <div
+    class="ticker-shell"
+    :class="{ 'is-transparent': prefs.tickerTransparent }"
+    role="region"
+    aria-label="BTC Select 悬浮行情条"
+    @mousedown="handleShellMouseDown"
+    @contextmenu.prevent.stop="handleContextMenu"
+  >
     <span
       class="ticker-grip"
-      title="拖动悬浮条"
-      @pointerdown.left.prevent="handleGripDrag"
+      title="拖动悬浮条（右键切换样式或隐藏）"
+      @mousedown.stop
+      @pointerdown.left.prevent.stop="handleGripDrag"
     />
 
     <template v-if="store.watchlist.length > 0">
@@ -73,10 +151,10 @@ const rows = computed(() => store.watchlist.map(getRowData));
         class="ticker-row"
         :title="
           row.quote && !row.rowOnline
-            ? `离线 · 最后更新 ${formatBeijingTime(row.quote.at, 'HH:mm:ss')}`
-            : `点击在主窗口查看 ${row.symbol}`
+            ? `离线 · 最后更新 ${formatBeijingTime(row.quote.at, 'HH:mm:ss')}（右键隐藏）`
+            : `点击在主窗口查看 ${row.symbol}（拖动移动，右键隐藏）`
         "
-        @click="store.openMainFromTicker(row.symbol)"
+        @click="handleRowClick(row.symbol)"
       >
         <CoinBadge :symbol="row.symbol" :size="20" />
 
@@ -98,10 +176,7 @@ const rows = computed(() => store.watchlist.map(getRowData));
 
         <span v-if="!row.quote" class="dim">等待</span>
         <span v-else-if="!row.rowOnline" class="gold">离线</span>
-        <span
-          v-else-if="row.trend"
-          :class="row.trend.tone"
-        >
+        <span v-else-if="row.trend" :class="row.trend.tone">
           {{ row.trend.arrow }} {{ row.trend.label }}
         </span>
         <span v-else class="dim">—</span>
@@ -120,10 +195,7 @@ const rows = computed(() => store.watchlist.map(getRowData));
             {{ row.activeSignal.side }}
             {{ formatProbabilityPercent(row.activeSignal.probability) }}
           </span>
-          <span
-            v-else-if="row.quote && !row.rowOnline"
-            class="gold minor"
-          >
+          <span v-else-if="row.quote && !row.rowOnline" class="gold minor">
             {{ formatBeijingTime(row.quote.at, 'HH:mm') }}
           </span>
           <span v-else class="dim">—</span>
@@ -134,17 +206,15 @@ const rows = computed(() => store.watchlist.map(getRowData));
     <button
       v-else-if="store.ipcError && !store.snapshot"
       class="ticker-empty"
-      @click="store.openMainFromTicker()"
+      @click="handleRowClick()"
     >
-      未连接服务 · 点击打开主窗口
+      <WifiOff :size="14" aria-hidden="true" />
+      <span>未连接服务 · 点击打开主窗口</span>
     </button>
 
-    <button
-      v-else
-      class="ticker-empty"
-      @click="store.openMainFromTicker()"
-    >
-      ＋ 添加自选合约
+    <button v-else class="ticker-empty" @click="handleRowClick()">
+      <Plus :size="14" aria-hidden="true" />
+      <span>添加自选合约</span>
     </button>
   </div>
 </template>

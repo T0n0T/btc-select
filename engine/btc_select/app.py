@@ -1,6 +1,7 @@
 """Local command service. One market subscription, one SQLite owner, two desktop windows."""
 
 import asyncio
+from collections import OrderedDict
 import os
 import re
 import sys
@@ -9,8 +10,8 @@ from contextlib import AsyncExitStack
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
-from .candles import STEP_MS, to_chart
-from .history import History
+from .candles import PERIOD_MS, STEP_MS, to_chart
+from .history import History, fetch_chart_preview
 from .jobs import Jobs, now_ms, protocol_stream
 from .ipc import serve_commands
 from .market import Market
@@ -47,6 +48,10 @@ class Desktop:
         self.signal_revision = 0
         self.chart_slots = asyncio.Semaphore(2)
         self.query_slots = asyncio.Semaphore(3)
+        self.preview_cache = {}
+        self.preview_locks = {}
+        self.preview_before_cache = OrderedDict()
+        self.preview_before_locks = {}
         self.import_lock = asyncio.Lock()
         self.sync_locks = {}
         self.jobs = Jobs(self.root, self.store, self.mark)
@@ -62,6 +67,7 @@ class Desktop:
         self.restoring = set()
         self.slots = asyncio.Semaphore(3)
         self.background = []
+        self._started = False
         self.tier = self.store.threshold()
         self.boundary = now_ms() // STEP_MS
         self.has_pending = False
@@ -84,6 +90,7 @@ class Desktop:
         # Publish the saved state immediately, then examine local files without
         # delaying IPC startup or allowing replay against unverified coverage.
         self.restoring = set(self.history.symbols())
+        self._started = True
         self.background = [
             asyncio.create_task(self.restore_history()),
             asyncio.create_task(
@@ -314,6 +321,169 @@ class Desktop:
             patch["signals"] = self.store.live_signals(now, self.tier, self.watched)
         return patch
 
+    def _has_online_feed(self, symbol):
+        if not self._started:
+            return False
+        return (
+            self.online(symbol)
+            or any(q.get("online", False) for q in self.quotes.values())
+            or (
+                bool(getattr(self.market, "_markets_loaded", False))
+                and bool(getattr(self.market, "online", False))
+            )
+        )
+
+    async def _fetch_remote_preview(self, symbol, period, *, now, need_full, refresh):
+        ttl_ms = {"15m": 20_000, "4h": 45_000, "1d": 60_000}[period]
+        key = (symbol, period)
+        lock = self.preview_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            cached = self.preview_cache.get(key)
+            if (
+                not refresh
+                and cached is not None
+                and (now - cached[0]) < ttl_ms
+                and (cached[1] or not need_full)
+            ):
+                return cached[2]
+            limit = 300 if need_full else 5
+            max_pages = 2 if (need_full and period == "15m") else 1
+            bars = await fetch_chart_preview(
+                self.market,
+                symbol,
+                period,
+                now_ms=now,
+                limit=limit,
+                max_pages=max_pages,
+            )
+            self.preview_cache[key] = (now, need_full, bars)
+            if len(self.preview_cache) > 64:
+                oldest = min(self.preview_cache, key=lambda item: self.preview_cache[item][0])
+                if oldest != key:
+                    self.preview_cache.pop(oldest, None)
+            return bars
+
+    async def _fetch_remote_preview_before(
+        self, symbol, period, *, before_sec, limit, now, refresh=False
+    ):
+        ttl_ms = 120_000
+        key = (symbol, period, int(before_sec), int(limit))
+        lock = self.preview_before_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            cached = self.preview_before_cache.get(key)
+            if not refresh and cached is not None and (now - cached[0]) < ttl_ms:
+                self.preview_before_cache.move_to_end(key)
+                return cached[1]
+            bars = await fetch_chart_preview(
+                self.market,
+                symbol,
+                period,
+                now_ms=now,
+                before_ms=int(before_sec) * 1000,
+                limit=int(limit),
+                max_pages=3,
+            )
+            self.preview_before_cache[key] = (now, bars)
+            self.preview_before_cache.move_to_end(key)
+            while len(self.preview_before_cache) > 128:
+                self.preview_before_cache.popitem(last=False)
+            if len(self.preview_before_locks) > 128:
+                for stale_key in list(self.preview_before_locks):
+                    if stale_key not in self.preview_before_cache:
+                        stale_lock = self.preview_before_locks.get(stale_key)
+                        if stale_lock is not None and not stale_lock.locked():
+                            self.preview_before_locks.pop(stale_key, None)
+                    if len(self.preview_before_locks) <= 128:
+                        break
+            return bars
+
+    async def _get_candles(
+        self, symbol, period, *, refresh=False, allow_remote=None, before=None, limit=None
+    ):
+        step_ms = PERIOD_MS.get(period)
+        if step_ms is None:
+            raise ValueError("不支持的 K 线周期")
+        now = int(self.market.now_ms()) if hasattr(self.market, "now_ms") else now_ms()
+        can_remote = self._has_online_feed(symbol) if allow_remote is None else bool(allow_remote)
+
+        if before is not None:
+            before_sec = int(before)
+            raw_limit = 300 if limit is None else int(limit)
+            page_limit = max(1, min(1500, raw_limit))
+            async with self.chart_slots:
+                local_bars = await asyncio.to_thread(
+                    lambda: to_chart(self.history.read(symbol), period, before=before_sec, limit=page_limit)
+                )
+            if len(local_bars) >= page_limit or not can_remote:
+                return local_bars
+
+            remote_before_sec = local_bars[0]["time"] if local_bars else before_sec
+            need_count = page_limit - len(local_bars)
+            try:
+                remote_bars = await self._fetch_remote_preview_before(
+                    symbol,
+                    period,
+                    before_sec=remote_before_sec,
+                    limit=need_count,
+                    now=now,
+                    refresh=refresh,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if local_bars:
+                    return local_bars
+                raise ValueError(f"无法获取 {symbol} {period} 在线 K 线：{exc}") from exc
+
+            merged = {bar["time"]: bar for bar in local_bars if bar["time"] < before_sec}
+            for bar in remote_bars:
+                if bar["time"] < remote_before_sec:
+                    merged[bar["time"]] = bar
+            if not merged:
+                return []
+            return [merged[ts] for ts in sorted(merged)][-page_limit:]
+
+        raw_limit = 500 if limit is None else int(limit)
+        page_limit = max(1, min(1500, raw_limit))
+        async with self.chart_slots:
+            local_bars = await asyncio.to_thread(
+                lambda: to_chart(self.history.read(symbol), period, limit=page_limit)
+            )
+        step_sec = step_ms // 1000
+        current_bucket_sec = ((now // step_ms) * step_ms) // 1000
+        prev_closed_sec = current_bucket_sec - step_sec
+        meta = self.data.get(symbol, {})
+        if not can_remote:
+            return local_bars
+
+        last_local = local_bars[-1]["time"] if local_bars else None
+        need_full = (
+            not local_bars
+            or (not meta.get("initialized") and (len(local_bars) < 300 or last_local < prev_closed_sec))
+            or (last_local is not None and last_local < prev_closed_sec)
+        )
+        need_tail = last_local is None or last_local < current_bucket_sec or refresh
+        if not need_full and not need_tail:
+            return local_bars
+
+        try:
+            remote_bars = await self._fetch_remote_preview(
+                symbol, period, now=now, need_full=need_full, refresh=refresh
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if local_bars:
+                return local_bars
+            raise ValueError(f"无法获取 {symbol} {period} 在线 K 线：{exc}") from exc
+
+        if not remote_bars:
+            return local_bars
+        merged = {bar["time"]: bar for bar in local_bars}
+        for bar in remote_bars:
+            merged[bar["time"]] = bar
+        return [merged[ts] for ts in sorted(merged)][-page_limit:]
+
     async def handle(self, method, params):
         # SQLite writes and other short mutations never yield. Only sync controls
         # on the same symbol need serialization with one another.
@@ -362,6 +532,17 @@ class Desktop:
             self.store.put("watchlist", self.watched)
             self.recovering.add(symbol)
             return
+        if method == "candles":
+            if symbol not in self.watched and symbol not in self.data and symbol not in self.markets:
+                raise ValueError("未找到该合约")
+            return await self._get_candles(
+                symbol,
+                params["period"],
+                refresh=bool(params.get("refresh", False)),
+                allow_remote=params.get("remote"),
+                before=params.get("before"),
+                limit=params.get("limit"),
+            )
         if symbol not in self.watched and symbol not in self.data:
             raise ValueError("未找到该合约")
         if method == "remove":
@@ -388,11 +569,14 @@ class Desktop:
             self.restoring.discard(symbol)
             self.data.pop(symbol, None)
             self.trends.pop(symbol, None)
+            for key in [k for k in self.preview_cache if k[0] == symbol]:
+                self.preview_cache.pop(key, None)
+            for key in [k for k in self.preview_before_cache if k[0] == symbol]:
+                self.preview_before_cache.pop(key, None)
+            for key in [k for k in self.preview_before_locks if k[0] == symbol]:
+                self.preview_before_locks.pop(key, None)
             self.mark("trends", "data")
             self.store.put("data", self.data)
-        elif method == "candles":
-            async with self.chart_slots:
-                return await asyncio.to_thread(lambda: to_chart(self.history.read(symbol), params["period"]))
         elif method == "train":
             if not self.data.get(symbol, {}).get("count") or self.data[symbol]["gaps"]:
                 raise ValueError("请先同步连续的 15 分钟历史数据")
@@ -413,6 +597,7 @@ class Desktop:
             raise ValueError("未知指令")
 
     async def close(self):
+        self._started = False
         tasks = [*self.background, *self.downloads.values(), *self.jobs.tasks.values()]
         for task in tasks:
             task.cancel()

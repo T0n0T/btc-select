@@ -5,7 +5,16 @@ import type { IpcMethod, IpcRequestMap, StateEvent } from '@/types/ipc';
 
 export type WindowRole = 'main' | 'ticker';
 
+export interface UiPrefsPayload {
+  visible: boolean;
+  transparent: boolean;
+  theme: string;
+  colorScheme: string;
+}
+
 const FOCUS_SYMBOL_EVENT = 'btc-select:focus-symbol';
+const PREFS_EVENT = 'btc-select:prefs';
+const OPEN_SETTINGS_EVENT = 'btc-select:open-settings';
 
 export function formatIpcError(err: unknown): string {
   if (typeof err === 'string') return err;
@@ -86,6 +95,101 @@ export async function startWindowDragging(): Promise<void> {
     await getCurrentWindow().startDragging();
   } catch {
     // Ignore dragging errors if window isn't draggable
+  }
+}
+
+export async function minimizeMainWindow(): Promise<void> {
+  if (!isDesktopRuntime()) return;
+  try {
+    await getCurrentWindow().minimize();
+  } catch {
+    // Ignore window minimize errors
+  }
+}
+
+export async function toggleMaximizeMainWindow(): Promise<boolean> {
+  if (!isDesktopRuntime()) return false;
+  try {
+    const win = getCurrentWindow();
+    await win.toggleMaximize();
+    return await win.isMaximized();
+  } catch {
+    return false;
+  }
+}
+
+export async function isMainWindowMaximized(): Promise<boolean> {
+  if (!isDesktopRuntime()) return false;
+  try {
+    return await getCurrentWindow().isMaximized();
+  } catch {
+    return false;
+  }
+}
+
+export async function closeMainWindow(): Promise<void> {
+  if (!isDesktopRuntime()) return;
+  try {
+    await getCurrentWindow().close();
+  } catch {
+    // Ignore window close errors
+  }
+}
+
+export async function listenWindowResized(handler: () => void): Promise<UnlistenFn | null> {
+  if (!isDesktopRuntime()) return null;
+  try {
+    return await getCurrentWindow().onResized(() => {
+      handler();
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function showTickerContextMenu(): Promise<void> {
+  if (!isDesktopRuntime()) return;
+  try {
+    await invoke('show_ticker_context_menu');
+  } catch {
+    // Ignore context menu failures
+  }
+}
+
+export async function getUiPrefs(): Promise<UiPrefsPayload | null> {
+  if (!isDesktopRuntime()) return null;
+  return invoke<UiPrefsPayload>('get_ui_prefs');
+}
+
+export async function setUiPref(
+  key: keyof UiPrefsPayload,
+  value: boolean | string,
+): Promise<UiPrefsPayload | null> {
+  if (!isDesktopRuntime()) return null;
+  return invoke<UiPrefsPayload>('set_ui_pref', { key, value });
+}
+
+export async function listenUiPrefs(
+  handler: (payload: UiPrefsPayload) => void,
+): Promise<UnlistenFn | null> {
+  if (!isDesktopRuntime()) return null;
+  try {
+    return await listen<UiPrefsPayload>(PREFS_EVENT, (event) => {
+      if (event.payload) handler(event.payload);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function listenOpenSettings(handler: () => void): Promise<UnlistenFn | null> {
+  if (!isDesktopRuntime()) return null;
+  try {
+    return await getCurrentWindow().listen(OPEN_SETTINGS_EVENT, () => {
+      handler();
+    });
+  } catch {
+    return null;
   }
 }
 

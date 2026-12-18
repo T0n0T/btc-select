@@ -4,6 +4,7 @@ import pandas as pd
 
 STEP = pd.Timedelta(minutes=15)
 STEP_MS = 900_000
+PERIOD_MS = {"15m": STEP_MS, "4h": STEP_MS * 16, "1d": STEP_MS * 96}
 COLUMNS = ["date", "open", "high", "low", "close", "volume"]
 
 
@@ -20,7 +21,11 @@ def aggregate(frame: pd.DataFrame, period: str) -> pd.DataFrame:
     return values[groups.size() == size].reset_index()
 
 
-def to_chart(frame, period):
-    bars = aggregate(frame, period).tail(1500).copy()
+def to_chart(frame, period, *, before: int | None = None, limit: int | None = 1500):
+    bars = aggregate(frame, period).copy()
     bars["time"] = bars.pop("date").astype("datetime64[ns, UTC]").astype("int64") // 1_000_000_000
+    if before is not None:
+        bars = bars[bars["time"] < int(before)]
+    if limit is not None:
+        bars = bars.tail(max(0, int(limit)))
     return bars.to_dict("records")

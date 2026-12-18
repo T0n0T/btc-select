@@ -61,6 +61,8 @@ export const useAppStore = defineStore('app', () => {
   const activeTab = ref<MainTab>('watchlist');
   const selectedSymbol = ref<string>('');
   const selectedPeriod = ref<Period>('15m');
+  const chartModalOpen = ref<boolean>(false);
+  const chartModalSymbol = ref<string>('');
   const reportSymbol = ref<string>('');
   const checkedSymbols = ref<Set<string>>(new Set());
 
@@ -99,7 +101,14 @@ export const useAppStore = defineStore('app', () => {
 
   function reconcileSelections(next: Partial<SnapshotResponse>) {
     const watch = next.watchlist ?? [];
-    if (!selectedSymbol.value || !watch.includes(selectedSymbol.value)) {
+    const marketList = next.markets ?? [];
+    const localData = next.data ?? {};
+    if (
+      !selectedSymbol.value ||
+      (!watch.includes(selectedSymbol.value) &&
+        !marketList.includes(selectedSymbol.value) &&
+        !(selectedSymbol.value in localData))
+    ) {
       selectedSymbol.value = watch[0] ?? '';
     }
 
@@ -341,6 +350,9 @@ export const useAppStore = defineStore('app', () => {
       () => ipcRequest('remove', { symbol }),
       `${symbol} 已移出自选，本地历史数据保留。`,
     );
+    if (ok && selectedSymbol.value === symbol) {
+      selectedSymbol.value = watchlist.value.find((s) => s !== symbol) ?? '';
+    }
     return ok;
   }
 
@@ -385,8 +397,19 @@ export const useAppStore = defineStore('app', () => {
     return ok;
   }
 
-  async function fetchCandles(symbol: string, period: Period): Promise<Candle[]> {
-    return ipcRequest('candles', { symbol, period });
+  async function fetchCandles(
+    symbol: string,
+    period: Period,
+    options?: { refresh?: boolean; remote?: boolean; before?: number; limit?: number },
+  ): Promise<Candle[]> {
+    return ipcRequest('candles', {
+      symbol,
+      period,
+      ...(options?.refresh ? { refresh: true } : {}),
+      ...(options?.remote !== undefined ? { remote: options.remote } : {}),
+      ...(options?.before !== undefined ? { before: options.before } : {}),
+      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+    });
   }
 
   async function startTrain(
@@ -471,6 +494,7 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function jumpToManageData(symbol?: string) {
+    chartModalOpen.value = false;
     if (symbol && watchlist.value.includes(symbol)) {
       const ds = getDataState(dataMap.value[symbol]);
       if (ds !== 'syncing' && ds !== 'paused') {
@@ -481,8 +505,20 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function jumpToChart(symbol: string) {
+    chartModalOpen.value = false;
     selectedSymbol.value = symbol;
     activeTab.value = 'watchlist';
+  }
+
+  function openChartModal(symbol: string) {
+    if (!symbol) return;
+    chartModalSymbol.value = symbol;
+    selectedSymbol.value = symbol;
+    chartModalOpen.value = true;
+  }
+
+  function closeChartModal() {
+    chartModalOpen.value = false;
   }
 
   function toggleChecked(symbol: string, checked: boolean) {
@@ -518,6 +554,8 @@ export const useAppStore = defineStore('app', () => {
     activeTab,
     selectedSymbol,
     selectedPeriod,
+    chartModalOpen,
+    chartModalSymbol,
     reportSymbol,
     checkedSymbols,
     trainTrials,
@@ -565,6 +603,8 @@ export const useAppStore = defineStore('app', () => {
     openMainFromTicker,
     jumpToManageData,
     jumpToChart,
+    openChartModal,
+    closeChartModal,
     toggleChecked,
     selectAllSyncable,
     clearChecked,

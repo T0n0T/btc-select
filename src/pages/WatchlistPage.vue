@@ -1,9 +1,18 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import {
+  AlertTriangle,
+  CandlestickChart,
+  CheckCircle2,
+  CloudDownload,
+  Loader2,
+  PauseCircle,
+  Plus,
+  Star,
+} from '@lucide/vue';
+import { ref } from 'vue';
 import CoinBadge from '@/components/CoinBadge.vue';
-import KlineChart from '@/components/KlineChart.vue';
+import ContractSearchModal from '@/components/ContractSearchModal.vue';
 import { useAppStore } from '@/stores/app';
-import type { Period } from '@/types/ipc';
 import {
   clampProgress,
   formatChange,
@@ -15,46 +24,16 @@ import {
 } from '@/utils/format';
 
 const store = useAppStore();
-
 const searching = ref(false);
-const query = ref('');
-const searchInputRef = ref<HTMLInputElement | null>(null);
-
-const PERIODS: { value: Period; label: string }[] = [
-  { value: '15m', label: '15 分钟' },
-  { value: '4h', label: '4 小时' },
-  { value: '1d', label: '日线' },
-];
-
-const atCapacity = computed(
-  () => store.capacity > 0 && store.watchlist.length >= store.capacity,
-);
-
-const matchingMarkets = computed(() => {
-  const q = query.value.trim().toUpperCase();
-  const watchSet = new Set(store.watchlist);
-  return store.markets.filter((sym) => {
-    if (watchSet.has(sym)) return false;
-    return !q || sym.toUpperCase().includes(q);
-  });
-});
-
-const visibleMarkets = computed(() => matchingMarkets.value.slice(0, 30));
-
-watch(searching, async (open) => {
-  if (open) {
-    query.value = '';
-    await nextTick();
-    searchInputRef.value?.focus();
-  }
-});
 
 function getModelSummary(symbol: string): { text: string; pendingText: string } {
   const list = store.models.filter((m) => m.symbol === symbol);
   const active = list.find((m) => m.active);
   const pending = list.find((m) => m.pending);
   if (!active && !pending) return { text: '—', pendingText: '' };
-  const text = active ? `${active.strategy} ${active.version}` : `${pending!.strategy} ${pending!.version}`;
+  const text = active
+    ? `${active.strategy} ${active.version}`
+    : `${pending!.strategy} ${pending!.version}`;
   const pendingText = active && pending ? `→ ${pending.version}` : pending ? '待接管' : '';
   return { text, pendingText };
 }
@@ -65,237 +44,272 @@ function getDataCell(symbol: string) {
   const pct = Math.round(clampProgress(d?.progress));
   if (state === 'syncing') return { kind: 'syncing' as const, label: `同步中 ${pct}%` };
   if (state === 'paused') return { kind: 'paused' as const, label: `已暂停 ${pct}%` };
-  if (state === 'error') return { kind: 'error' as const, label: '同步失败 ↗' };
+  if (state === 'error') return { kind: 'error' as const, label: '同步失败' };
   if (state === 'synced') {
-    if (d && d.gaps > 0) return { kind: 'gaps' as const, label: `缺 ${d.gaps} 处 ↗` };
+    if (d && d.gaps > 0) return { kind: 'gaps' as const, label: `缺 ${d.gaps} 处` };
     return { kind: 'synced' as const, label: '已同步' };
   }
-  return { kind: 'empty' as const, label: '待下载 ↗' };
+  return { kind: 'empty' as const, label: '待下载' };
 }
 
-async function handleAdd(symbol: string) {
-  const ok = await store.addSymbol(symbol);
-  if (ok) {
-    searching.value = false;
-  }
+function getRowSignal(symbol: string) {
+  return getActiveTickerSignal(symbol, store.signals, store.threshold, store.nowTickMs);
 }
-
-const selectedData = computed(() =>
-  store.selectedSymbol ? store.dataMap[store.selectedSymbol] : undefined,
-);
-
-const selectedActiveSignal = computed(() => {
-  if (!store.selectedSymbol) return null;
-  return getActiveTickerSignal(
-    store.selectedSymbol,
-    store.signals,
-    store.threshold,
-    store.nowTickMs,
-  );
-});
 </script>
 
 <template>
-  <div class="page-stack">
-    <div class="page-title-row">
-      <div class="page-title">
-        <span>自选合约</span>
-        <span class="sub mono">
-          {{ store.capacity > 0 ? `${store.watchlist.length} / ${store.capacity}` : `${store.watchlist.length} 个` }}
+  <div class="flat-page watchlist-page">
+    <div class="view-toolbar">
+      <div class="toolbar-left">
+        <Star :size="14" class="page-title-icon" aria-hidden="true" />
+        <span class="toolbar-title">自选合约</span>
+        <span class="count-pill mono">
+          {{
+            store.capacity > 0
+              ? `${store.watchlist.length} / ${store.capacity}`
+              : `${store.watchlist.length} 个`
+          }}
         </span>
+        <span class="toolbar-hint dim">点击任意合约打开 K 线看盘弹窗</span>
       </div>
-      <button class="ui-btn strong" @click="searching = !searching">
-        {{ searching ? '收起搜索' : '＋ 添加自选' }}
+
+      <button class="ui-btn strong" @click="searching = true">
+        <Plus :size="13" aria-hidden="true" />
+        <span>添加 / 查找合约</span>
       </button>
     </div>
 
-    <div v-if="searching" class="search-panel">
-      <div class="search-top">
-        <input
-          ref="searchInputRef"
-          v-model="query"
-          type="search"
-          class="ui-input"
-          placeholder="搜索 OKX 永续币种（如 SOL、DOGE）"
-          aria-label="搜索币种"
-        />
-        <span v-if="atCapacity" class="gold sub">
-          已达悬浮条屏幕上限（{{ store.capacity }} 个），请先移除已有合约再添加。
-        </span>
-        <span v-else class="sub">
-          搜索 OKX USDT 永续合约，新增后先显示实时行情，不自动下载完整历史。
-        </span>
-      </div>
+    <ContractSearchModal v-model:open="searching" />
 
-      <div class="market-chips">
-        <button
-          v-for="sym in visibleMarkets"
-          :key="sym"
-          class="ui-btn"
-          :disabled="atCapacity || store.isBusy(`add:${sym}`)"
-          @click="handleAdd(sym)"
-        >
-          ＋ {{ sym }}
-        </button>
-        <span v-if="visibleMarkets.length === 0" class="sub">
-          {{ store.markets.length === 0 ? '暂无可搜索合约列表，等待快照同步…' : '没有匹配的未关注合约' }}
-        </span>
-        <span v-else-if="matchingMarkets.length > visibleMarkets.length" class="sub">
-          仅显示前 {{ visibleMarkets.length }} 个，共 {{ matchingMarkets.length }} 个匹配（请继续输入关键词筛选）
-        </span>
-      </div>
-    </div>
-
-    <div v-if="store.watchlist.length > 0" class="group-card">
-      <div class="table-scroll">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>合约</th>
-              <th>最新价</th>
-              <th>24h</th>
-              <th>趋势</th>
-              <th class="extra-col">策略版本</th>
-              <th>历史数据</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="sym in store.watchlist"
-              :key="sym"
-              :class="{ chosen: sym === store.selectedSymbol }"
-              @click="store.selectedSymbol = sym"
-            >
-              <td>
-                <button class="coin-row-btn" @click.stop="store.selectedSymbol = sym">
-                  <CoinBadge :symbol="sym" />
-                </button>
-              </td>
-              <td>
-                <template v-if="store.quotes[sym]">
-                  <span>{{ formatPrice(sym, store.quotes[sym].price) }}</span>
-                  <span v-if="store.ipcError || !store.quotes[sym].online" class="status-tag gold" style="margin-left: 5px">
-                    离线
-                  </span>
-                </template>
-                <span v-else class="dim">—</span>
-              </td>
-              <td>
+    <div v-if="store.watchlist.length > 0" class="view-scroll">
+      <table class="data-table flat-table watch-table">
+        <thead>
+          <tr>
+            <th>合约</th>
+            <th>最新价 (USDT)</th>
+            <th>24h 涨跌</th>
+            <th>趋势</th>
+            <th>有效信号</th>
+            <th class="extra-col">策略版本</th>
+            <th>历史数据</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr
+            v-for="sym in store.watchlist"
+            :key="sym"
+            class="watch-row"
+            :class="{ chosen: sym === store.selectedSymbol }"
+            @click="store.openChartModal(sym)"
+          >
+            <td>
+              <div class="coin-cell">
+                <CoinBadge :symbol="sym" :size="18" />
+                <span class="pair-sub dim">/ USDT</span>
+              </div>
+            </td>
+            <td>
+              <template v-if="store.quotes[sym]">
+                <span class="price-text mono">{{ formatPrice(sym, store.quotes[sym].price) }}</span>
                 <span
-                  v-if="store.quotes[sym]"
-                  :class="
-                    store.quotes[sym].change > 0
-                      ? 'gain'
-                      : store.quotes[sym].change < 0
-                        ? 'loss'
-                        : 'dim'
+                  v-if="store.ipcError || !store.quotes[sym].online"
+                  class="status-tag gold"
+                  style="margin-left: 6px"
+                >
+                  离线
+                </span>
+              </template>
+              <span v-else class="dim">—</span>
+            </td>
+            <td>
+              <span
+                v-if="store.quotes[sym]"
+                class="change-pill mono"
+                :class="
+                  store.quotes[sym].change > 0
+                    ? 'gain'
+                    : store.quotes[sym].change < 0
+                      ? 'loss'
+                      : 'dim'
+                "
+              >
+                {{ formatChange(store.quotes[sym].change) }}
+              </span>
+              <span v-else class="dim">—</span>
+            </td>
+            <td>
+              <template
+                v-if="getTrendDisplay(store.trends[sym], (store.dataMap[sym]?.count ?? 0) > 0)"
+              >
+                <span :class="getTrendDisplay(store.trends[sym], true)!.tone">
+                  {{ getTrendDisplay(store.trends[sym], true)!.arrow }}
+                  {{ getTrendDisplay(store.trends[sym], true)!.label }}
+                </span>
+              </template>
+              <span v-else class="dim">—</span>
+            </td>
+            <td>
+              <span
+                v-if="getRowSignal(sym)"
+                class="signal-pill mono"
+                :class="getRowSignal(sym)!.side === 'B' ? 'gain' : 'loss'"
+              >
+                {{ getRowSignal(sym)!.side }}
+                {{ formatProbabilityPercent(getRowSignal(sym)!.probability) }}
+              </span>
+              <span v-else class="dim">—</span>
+            </td>
+            <td class="extra-col">
+              <span class="dim mono">{{ getModelSummary(sym).text }}</span>
+              <span
+                v-if="getModelSummary(sym).pendingText"
+                class="gold minor mono"
+                style="margin-left: 4px"
+              >
+                {{ getModelSummary(sym).pendingText }}
+              </span>
+            </td>
+            <td>
+              <span v-if="getDataCell(sym).kind === 'synced'" class="status-tag ok">
+                <CheckCircle2 :size="11" aria-hidden="true" />
+                已同步
+              </span>
+              <button
+                v-else
+                class="ui-link"
+                :class="{
+                  gold:
+                    getDataCell(sym).kind === 'syncing' ||
+                    getDataCell(sym).kind === 'paused' ||
+                    getDataCell(sym).kind === 'gaps',
+                  danger: getDataCell(sym).kind === 'error',
+                }"
+                @click.stop="store.jumpToManageData(sym)"
+              >
+                <Loader2
+                  v-if="getDataCell(sym).kind === 'syncing'"
+                  :size="12"
+                  class="spin"
+                  aria-hidden="true"
+                />
+                <PauseCircle
+                  v-else-if="getDataCell(sym).kind === 'paused'"
+                  :size="12"
+                  aria-hidden="true"
+                />
+                <AlertTriangle
+                  v-else-if="
+                    getDataCell(sym).kind === 'error' || getDataCell(sym).kind === 'gaps'
                   "
-                >
-                  {{ formatChange(store.quotes[sym].change) }}
-                </span>
-                <span v-else class="dim">—</span>
-              </td>
-              <td>
-                <template v-if="getTrendDisplay(store.trends[sym], (store.dataMap[sym]?.count ?? 0) > 0)">
-                  <span :class="getTrendDisplay(store.trends[sym], true)!.tone">
-                    {{ getTrendDisplay(store.trends[sym], true)!.arrow }}
-                    {{ getTrendDisplay(store.trends[sym], true)!.label }}
-                  </span>
-                </template>
-                <span v-else class="dim">—</span>
-              </td>
-              <td class="extra-col">
-                <span class="dim">{{ getModelSummary(sym).text }}</span>
-                <span v-if="getModelSummary(sym).pendingText" class="gold minor" style="margin-left: 4px">
-                  {{ getModelSummary(sym).pendingText }}
-                </span>
-              </td>
-              <td>
-                <span v-if="getDataCell(sym).kind === 'synced'" class="gain">已同步</span>
+                  :size="12"
+                  aria-hidden="true"
+                />
+                <CloudDownload v-else :size="12" aria-hidden="true" />
+                <span>{{ getDataCell(sym).label }}</span>
+              </button>
+            </td>
+            <td>
+              <div class="row-actions">
                 <button
-                  v-else
-                  class="ui-link"
-                  :class="{
-                    gold: getDataCell(sym).kind === 'syncing' || getDataCell(sym).kind === 'paused' || getDataCell(sym).kind === 'gaps',
-                    loss: getDataCell(sym).kind === 'error',
-                  }"
-                  @click.stop="store.jumpToManageData(sym)"
+                  class="ui-btn row-kline-btn"
+                  :title="`查看 ${sym} K 线`"
+                  @click.stop="store.openChartModal(sym)"
                 >
-                  {{ getDataCell(sym).label }}
+                  <CandlestickChart :size="12" aria-hidden="true" />
+                  <span>K线</span>
                 </button>
-              </td>
-              <td>
                 <button
                   class="ui-link dim"
                   :disabled="store.isBusy(`remove:${sym}`)"
+                  :title="`移出 ${sym}`"
                   @click.stop="store.removeSymbol(sym)"
                 >
                   移除
                 </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
     </div>
 
-    <div v-else class="panel-card">
-      <div class="line-between">
-        <div>
-          <b>暂无自选合约</b>
-          <p class="sub sub-para">搜索 OKX USDT 永续合约，添加第一条自选即可开始实时盯盘。</p>
-        </div>
-        <button class="ui-btn strong" @click="searching = true">＋ 添加自选</button>
+    <div v-else class="view-empty">
+      <div class="view-empty-inner">
+        <b>暂无自选合约</b>
+        <p class="sub sub-para">搜索 OKX USDT 永续合约，添加第一条自选即可开始实时盯盘。</p>
+        <button class="ui-btn strong" style="margin-top: 12px" @click="searching = true">
+          <Plus :size="13" aria-hidden="true" />
+          <span>添加自选</span>
+        </button>
       </div>
-    </div>
-
-    <div v-if="store.selectedSymbol" class="chart-section">
-      <div class="line-between" style="margin-bottom: 6px">
-        <div class="actions-row">
-          <b>{{ store.selectedSymbol }} / USDT</b>
-          <span class="dim minor">永续</span>
-          <span
-            v-if="selectedActiveSignal"
-            class="signal-pill"
-            :class="selectedActiveSignal.side === 'B' ? 'gain' : 'loss'"
-          >
-            {{ selectedActiveSignal.side }} {{ formatProbabilityPercent(selectedActiveSignal.probability) }}
-          </span>
-        </div>
-
-        <div class="period-tabs" role="tablist" aria-label="K线周期">
-          <button
-            v-for="p in PERIODS"
-            :key="p.value"
-            :class="{ on: store.selectedPeriod === p.value }"
-            @click="store.selectedPeriod = p.value"
-          >
-            {{ p.label }}
-          </button>
-        </div>
-      </div>
-
-      <KlineChart
-        :key="store.generation"
-        :symbol="store.selectedSymbol"
-        :period="store.selectedPeriod"
-        :data-end="selectedData?.end ?? null"
-        :data-count="selectedData?.count ?? 0"
-        @manage="store.jumpToManageData"
-      />
     </div>
   </div>
 </template>
 
 <style scoped>
-.coin-row-btn {
-  display: inline-flex;
-  align-items: center;
+.toolbar-hint {
+  font-size: 11.5px;
+  margin-left: 4px;
 }
 
-.chart-section {
-  display: flex;
-  flex-direction: column;
+.watch-table th,
+.watch-table td {
+  padding: 8px 14px;
+  font-size: 12.5px;
+}
+
+.watch-table th {
+  padding: 7px 14px;
+  font-size: 11px;
+}
+
+.watch-row {
+  cursor: pointer;
+}
+
+.coin-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pair-sub {
+  font-size: 11px;
+}
+
+.price-text {
+  font-weight: 600;
+}
+
+.change-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  min-width: 62px;
+  font-weight: 600;
+}
+
+.row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.row-kline-btn {
+  padding: 2px 7px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
+@media (max-width: 920px) {
+  .toolbar-hint {
+    display: none;
+  }
+  .watch-table th,
+  .watch-table td {
+    padding: 7px 10px;
+  }
 }
 </style>

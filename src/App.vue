@@ -1,66 +1,161 @@
 <script setup lang="ts">
-import { darkTheme, dateZhCN, type GlobalThemeOverrides, NConfigProvider, NMessageProvider, zhCN } from 'naive-ui';
-import { defineAsyncComponent, onBeforeUnmount, onMounted } from 'vue';
+import {
+  darkTheme,
+  dateZhCN,
+  type GlobalThemeOverrides,
+  lightTheme,
+  NConfigProvider,
+  NMessageProvider,
+  zhCN,
+} from 'naive-ui';
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted } from 'vue';
 import { detectWindowRole } from '@/api/ipc';
+import { useAppStore } from '@/stores/app';
+import { usePrefsStore } from '@/stores/prefs';
 
 const MainWindow = defineAsyncComponent(() => import('@/components/MainWindow.vue'));
 const TickerWindow = defineAsyncComponent(() => import('@/components/TickerWindow.vue'));
 
 const role = detectWindowRole();
+const appStore = useAppStore();
+const prefs = usePrefsStore();
 
-const themeOverrides: GlobalThemeOverrides = {
-  common: {
-    primaryColor: '#ffca6c',
-    primaryColorHover: '#ffd486',
-    primaryColorPressed: '#f0b955',
-    primaryColorSuppl: '#ffca6c',
-    infoColor: '#93baff',
-    successColor: '#56d7ad',
-    warningColor: '#ffca6c',
-    errorColor: '#ff8291',
-    bodyColor: '#11161e',
-    cardColor: '#191f29',
-    modalColor: '#191f29',
-    popoverColor: '#1d2531',
-    tableColor: '#131922',
-    inputColor: '#202935',
-    borderColor: '#2e3744',
-    textColorBase: '#e9eff7',
-    textColor1: '#e9eff7',
-    textColor2: '#c5d1df',
-    textColor3: '#9baabc',
-    borderRadius: '6px',
-    fontFamily:
-      "'Inter', system-ui, -apple-system, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif",
-  },
-  Switch: {
-    railColorActive: '#56d7ad',
-  },
-  Input: {
-    color: '#202935',
-    colorFocus: '#202935',
-    border: '1px solid #354150',
-    borderHover: '1px solid #9baabc',
-    borderFocus: '1px solid #ffca6c',
-  },
-};
+const themeOverrides = computed<GlobalThemeOverrides>(() => {
+  const isDark = prefs.resolvedTheme === 'dark';
+  if (isDark) {
+    return {
+      common: {
+        primaryColor: '#f5b841',
+        primaryColorHover: '#ffca63',
+        primaryColorPressed: '#e0a22d',
+        primaryColorSuppl: '#f5b841',
+        infoColor: '#58a6ff',
+        successColor: '#2ebd85',
+        warningColor: '#f5b841',
+        errorColor: '#f6465d',
+        bodyColor: '#000000',
+        cardColor: '#0d0d0f',
+        modalColor: '#121215',
+        popoverColor: '#16161a',
+        tableColor: '#0d0d0f',
+        inputColor: '#16161a',
+        borderColor: '#222226',
+        textColorBase: '#f5f5f7',
+        textColor1: '#f5f5f7',
+        textColor2: '#d1d5db',
+        textColor3: '#8e8e93',
+        borderRadius: '4px',
+        fontFamily:
+          "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif",
+      },
+      Button: {
+        colorPrimary: '#ffffff',
+        colorHoverPrimary: '#e5e7eb',
+        colorPressedPrimary: '#d1d5db',
+        colorFocusPrimary: '#e5e7eb',
+        borderPrimary: '1px solid #ffffff',
+        borderHoverPrimary: '1px solid #e5e7eb',
+        borderPressedPrimary: '1px solid #d1d5db',
+        borderFocusPrimary: '1px solid #e5e7eb',
+        textColorPrimary: '#09090b',
+        textColorHoverPrimary: '#09090b',
+        textColorPressedPrimary: '#09090b',
+        textColorFocusPrimary: '#09090b',
+      },
+      Switch: {
+        railColor: '#2a2a30',
+        railColorActive: '#2ebd85',
+      },
+      Input: {
+        color: '#16161a',
+        colorFocus: '#16161a',
+        border: '1px solid #323238',
+        borderHover: '1px solid #636366',
+        borderFocus: '1px solid #f5f5f7',
+      },
+      Popover: {
+        color: '#16161a',
+        borderRadius: '4px',
+      },
+    };
+  }
+  return {
+    common: {
+      primaryColor: '#b87105',
+      primaryColorHover: '#9f6003',
+      primaryColorPressed: '#855002',
+      primaryColorSuppl: '#b87105',
+      infoColor: '#0969da',
+      successColor: '#0f9d68',
+      warningColor: '#b4690e',
+      errorColor: '#d1242f',
+      bodyColor: '#f4f5f7',
+      cardColor: '#ffffff',
+      modalColor: '#ffffff',
+      popoverColor: '#ffffff',
+      tableColor: '#ffffff',
+      inputColor: '#ffffff',
+      borderColor: '#e5e7eb',
+      textColorBase: '#0d0d0f',
+      textColor1: '#0d0d0f',
+      textColor2: '#374151',
+      textColor3: '#6b7280',
+      borderRadius: '4px',
+      fontFamily:
+        "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif",
+    },
+    Button: {
+      colorPrimary: '#0d0d0f',
+      colorHoverPrimary: '#27272a',
+      colorPressedPrimary: '#3f3f46',
+      colorFocusPrimary: '#27272a',
+      borderPrimary: '1px solid #0d0d0f',
+      borderHoverPrimary: '1px solid #27272a',
+      borderPressedPrimary: '1px solid #3f3f46',
+      borderFocusPrimary: '1px solid #27272a',
+      textColorPrimary: '#ffffff',
+      textColorHoverPrimary: '#ffffff',
+      textColorPressedPrimary: '#ffffff',
+      textColorFocusPrimary: '#ffffff',
+    },
+    Switch: {
+      railColor: '#d1d5db',
+      railColorActive: '#0f9d68',
+    },
+    Input: {
+      color: '#ffffff',
+      colorFocus: '#ffffff',
+      border: '1px solid #d1d5db',
+      borderHover: '1px solid #9ca3af',
+      borderFocus: '1px solid #0d0d0f',
+    },
+    Popover: {
+      color: '#ffffff',
+      borderRadius: '4px',
+    },
+  };
+});
 
 onMounted(() => {
   if (role === 'ticker') {
     document.documentElement.classList.add('is-ticker');
     document.body.classList.add('is-ticker');
   }
+  void prefs.init(role, (visible) => {
+    appStore.tickerVisible = visible;
+  });
 });
 
 onBeforeUnmount(() => {
+  prefs.dispose();
   document.documentElement.classList.remove('is-ticker');
-  document.body.classList.remove('is-ticker');
+  document.body.classList.remove('is-ticker', 'ticker-transparent');
 });
 </script>
 
 <template>
   <n-config-provider
-    :theme="darkTheme"
+    :theme="prefs.resolvedTheme === 'dark' ? darkTheme : lightTheme"
     :theme-overrides="themeOverrides"
     :locale="zhCN"
     :date-locale="dateZhCN"
