@@ -1,11 +1,11 @@
-export type Period = '15m' | '4h' | '1d';
+export type Period = '15m' | '1h' | '4h' | '1d';
 export type TrendDirection = 'up' | 'down' | 'flat';
 export type SignalSide = 'B' | 'S';
 export type SignalResult = 'pending' | 'hit' | 'miss';
-export type TierValue = 60 | 65 | 70 | 75 | 80;
-export type TierKey = '60' | '65' | '70' | '75' | '80';
+export type TierValue = 50 | 55 | 60 | 65 | 70 | 75 | 80;
+export type TierKey = '50' | '55' | '60' | '65' | '70' | '75' | '80';
 
-export const TIERS: readonly TierValue[] = [60, 65, 70, 75, 80] as const;
+export const TIERS: readonly TierValue[] = [50, 55, 60, 65, 70, 75, 80] as const;
 
 export interface QuoteInfo {
   price: number;
@@ -43,6 +43,18 @@ export interface TierMetric {
   low: number;
   high: number;
   passed: boolean;
+  min_alerts?: number;
+  acceptance_mode?: 'standard' | 'wave';
+  avg_return?: number | null;
+  total_return?: number | null;
+  rr?: number | null;
+  profit_factor?: number | null;
+  max_drawdown?: number | null;
+  rolling_hits?: number;
+  rolling_total?: number;
+  rolling_rate?: number;
+  rolling_avg_return?: number | null;
+  rolling_profit_factor?: number | null;
 }
 
 export type Metrics = Record<SignalSide, Record<string, TierMetric>>;
@@ -55,6 +67,8 @@ interface Comparison {
 export interface ModelReport {
   metrics: Metrics;
   details: string;
+  label_version?: string;
+  acceptance_mode?: 'standard' | 'wave';
   data_range?: { start: string; end: string; total_bars: number; sealed_start: string };
   use_czsc?: boolean;
   params?: Record<string, number>;
@@ -78,13 +92,45 @@ export interface ModelInfo {
   strategy: string;
   active: boolean;
   pending: boolean;
+  deletable: boolean;
   created: number;
+}
+
+export interface ModelExportResult {
+  path: string;
+  filename: string;
+  size: number;
+}
+
+export interface ModelImportResult {
+  version: string;
+  symbol: string;
+  strategy: string;
+  warnings: string[];
+}
+
+export interface ModelPackageFile {
+  path: string;
+  filename: string;
+  size: number;
+}
+
+export interface ModelTransferInfo {
+  exportsDir: string;
+  importsDir: string;
+  importFiles: ModelPackageFile[];
 }
 
 export interface JobInfo {
   status: string;
   progress: number;
   message: string;
+  version?: string;
+  strategy?: string;
+  trials?: number;
+  threads?: number;
+  stage?: string;
+  resumable?: boolean;
 }
 
 export interface SnapshotResponse {
@@ -98,6 +144,7 @@ export interface SnapshotResponse {
   signalRevision: number;
   threshold: number;
   strategies: string[];
+  builtinStrategies: string[];
   models: ModelInfo[];
   jobs: Record<string, JobInfo>;
   error: string;
@@ -194,19 +241,51 @@ export interface IpcRequestMap {
     result: unknown;
   };
   resume_train: {
+    params: { symbol: string; threads?: number };
+    result: unknown;
+  };
+  discard_train: {
     params: { symbol: string };
+    result: unknown;
+  };
+  cancel_train: {
+    params: { symbol: string; discard?: boolean };
     result: unknown;
   };
   activate: {
     params: { symbol: string; version: string };
     result: unknown;
   };
+  deactivate: {
+    params: { symbol: string };
+    result: unknown;
+  };
+  delete_model: {
+    params: { symbol: string; version: string };
+    result: unknown;
+  };
+  export_model: {
+    params: { symbol: string; version: string; path?: string };
+    result: ModelExportResult;
+  };
+  import_model: {
+    params: { path: string; overwrite?: boolean };
+    result: ModelImportResult;
+  };
+  model_transfer_info: {
+    params: Record<string, never>;
+    result: ModelTransferInfo;
+  };
   threshold: {
     params: { value: number };
     result: unknown;
   };
   import_strategy: {
-    params: { source: string; filename: string };
+    params: { source: string; filename: string; overwrite?: boolean };
+    result: unknown;
+  };
+  delete_strategy: {
+    params: { name: string };
     result: unknown;
   };
 }

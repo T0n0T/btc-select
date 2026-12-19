@@ -27,6 +27,7 @@ const store = useAppStore();
 
 const PERIODS: readonly { value: Period; label: string }[] = [
   { value: '15m', label: '15分钟' },
+  { value: '1h', label: '1小时' },
   { value: '4h', label: '4小时' },
   { value: '1d', label: '日线' },
 ];

@@ -6,8 +6,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from . import BUILTIN_STRATEGIES
 from .candles import STEP_MS
-from .signals import DIRECTIONS, alert_thresholds, first_alerts, with_labels
+from .signals import DIRECTIONS, LABEL_VERSION, alert_thresholds, first_alerts, with_labels
 
 
 def close_times(frame):
@@ -33,8 +34,20 @@ def replay(frame, symbol, root: Path, timeline, thresholds, cursor, pending, now
         mask = (times >= start) & (times < stop)
         if not mask.any():
             continue
+        if not model.get("version"):
+            # A deactivation tombstone has no model. During this interval only
+            # publish the baseline trend preview, never candidate alerts.
+            prefix = frame.loc[times < stop].reset_index(drop=True)
+            preview = analyze(prefix.tail(6000).reset_index(drop=True), symbol, "Baseline", use_czsc=False)
+            dates = times.loc[mask]
+            cursor = dict(
+                time=int(dates.iloc[-1]),
+                trend=preview.trend.iloc[-1],
+                sent=False,
+            )
+            continue
         output = root / "models" / model["version"]
-        strategy = "Baseline" if model["strategy"] == "Baseline" else str(output / "strategy.py")
+        strategy = model["strategy"] if model["strategy"] in BUILTIN_STRATEGIES else str(output / "strategy.py")
         scored = predict(frame.loc[times < stop].copy(), symbol, strategy, output)
         chunk = scored.loc[mask.loc[scored.index]].copy()
         dates = times.loc[chunk.index]
@@ -72,17 +85,29 @@ def replay(frame, symbol, root: Path, timeline, thresholds, cursor, pending, now
         preview = analyze(frame.tail(6000).reset_index(drop=True), symbol, "Baseline", use_czsc=False)
         cursor = dict(time=latest, trend=preview.trend.iloc[-1], sent=False)
     alerts.sort(key=lambda item: item[1])
-    for sym, t, side, _, _, _, _, atr in alerts:
-        pending.append(dict(symbol=sym, time=t, side=side, atr=atr))
+    for sym, t, side, _, _, _, ver, atr in alerts:
+        pending.append(dict(symbol=sym, time=t, side=side, atr=atr, version=ver))
     settled = []
     if pending:
-        # ATR is frozen at the signal even if a new strategy has since been activated.
-        atrs = {p["time"]: p["atr"] for p in pending}
-        labels = with_labels(frame.assign(atr_4h=times.map(atrs)))
-        labels.index = times
+        # ATR and label_version are frozen per signal even if a new strategy has since been activated.
+        label_by_version = {}
+        for model in timeline:
+            try:
+                parsed = json.loads(model["report"])
+                label_by_version[model["version"]] = parsed.get("label_version", LABEL_VERSION)
+            except (ValueError, TypeError):
+                label_by_version[model["version"]] = LABEL_VERSION
+        by_mode: dict[str, list[dict]] = {}
         for item in pending:
-            if item["time"] in labels.index:
-                outcome = labels.at[item["time"], "label_" + item["side"]]
-                if np.isfinite(outcome):
-                    settled.append(("hit" if outcome else "miss", symbol, item["time"]))
+            mode = label_by_version.get(item.get("version"), LABEL_VERSION)
+            by_mode.setdefault(mode, []).append(item)
+        for mode, items in by_mode.items():
+            atrs = {p["time"]: p["atr"] for p in items}
+            labels = with_labels(frame.assign(atr_4h=times.map(atrs)), label_mode=mode)
+            labels.index = times
+            for item in items:
+                if item["time"] in labels.index:
+                    outcome = labels.at[item["time"], "label_" + item["side"]]
+                    if np.isfinite(outcome):
+                        settled.append(("hit" if outcome else "miss", symbol, item["time"]))
     return cursor, alerts, settled

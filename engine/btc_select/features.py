@@ -368,10 +368,10 @@ def compute_czsc_timeframe_features(
     if n == 0:
         return pd.DataFrame({c: pd.Series(dtype=np.float64) for c in cols})
 
-    key = (symbol, tf, max_bi_num, min_bi_len)
+    snap_key = (symbol, tf, max_bi_num, min_bi_len)
     source = df_tf[list(REQUIRED_OHLCV_COLUMNS)].reset_index(drop=True)
     with _snapshot_lock:
-        saved = _snapshots.pop(key, None)
+        saved = _snapshots.pop(snap_key, None)
     offset = 0
     if saved is not None:
         old, previous, analyzer, fx_confirm_idx, last_bi_sig, cached_zs = saved
@@ -379,7 +379,7 @@ def compute_czsc_timeframe_features(
             offset = len(old)
             if offset == n:
                 with _snapshot_lock:
-                    _snapshots[key] = saved
+                    _snapshots[snap_key] = saved
                 return previous.copy(deep=False)
     df_tf = source.iloc[offset:].reset_index(drop=True)
     n = len(df_tf)
@@ -446,10 +446,10 @@ def compute_czsc_timeframe_features(
             last_top = None
             last_bot = None
             for fx in fxs:
-                key = (fx.mark.name, fx.dt)
-                active_keys.add(key)
-                if key not in fx_confirm_idx:
-                    fx_confirm_idx[key] = i + offset
+                fx_key = (fx.mark.name, fx.dt)
+                active_keys.add(fx_key)
+                if fx_key not in fx_confirm_idx:
+                    fx_confirm_idx[fx_key] = i + offset
                 if fx.mark == Mark.G:
                     last_top = fx
                 elif fx.mark == Mark.D:
@@ -554,7 +554,7 @@ def compute_czsc_timeframe_features(
     if offset:
         result = pd.concat([previous, result], ignore_index=True)
     with _snapshot_lock:
-        _snapshots[key] = (source, result, analyzer, fx_confirm_idx, last_bi_sig, cached_zs)
+        _snapshots[snap_key] = (source, result, analyzer, fx_confirm_idx, last_bi_sig, cached_zs)
         while len(_snapshots) > 36:
             _snapshots.popitem(last=False)
     return result.copy(deep=False)

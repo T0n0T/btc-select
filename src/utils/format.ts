@@ -72,6 +72,28 @@ export function formatRatePercent(ratio?: number | null, digits = 1): string {
   return `${(ratio * 100).toFixed(digits)}%`;
 }
 
+export function formatSignedPercent(ratio?: number | null, digits = 2): string {
+  if (ratio == null || !Number.isFinite(ratio)) return '—';
+  const pct = ratio * 100;
+  const prefix = pct > 0 ? '+' : '';
+  return `${prefix}${pct.toFixed(digits)}%`;
+}
+
+export function formatRatio(value?: number | null, digits = 2): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  return value.toFixed(digits);
+}
+
+export function formatProfitFactor(
+  pf?: number | null,
+  hits?: number,
+  total?: number,
+): string {
+  if (pf != null && Number.isFinite(pf)) return pf.toFixed(2);
+  if (total && total > 0 && hits === total) return '∞';
+  return '—';
+}
+
 export function formatCiRange(low?: number | null, high?: number | null): string {
   if (low == null || high == null || !Number.isFinite(low) || !Number.isFinite(high)) return '—';
   return `${Math.round(low * 100)}–${Math.round(high * 100)}%`;
@@ -168,7 +190,7 @@ export function getDataState(d?: DataStatus | null): CanonicalDataState {
   return 'empty';
 }
 
-export type CanonicalJobState = 'running' | 'paused' | 'error' | 'done' | 'idle';
+export type CanonicalJobState = 'running' | 'paused' | 'interrupted' | 'error' | 'done' | 'idle';
 
 export function getJobState(status?: string | null): CanonicalJobState {
   const s = (status || '').toLowerCase();
@@ -177,6 +199,9 @@ export function getJobState(status?: string | null): CanonicalJobState {
   }
   if (['paused', '已暂停'].includes(s)) {
     return 'paused';
+  }
+  if (['interrupted', 'resumable', '已中断', '可续训'].includes(s)) {
+    return 'interrupted';
   }
   if (['error', 'failed', '失败', '异常'].includes(s)) {
     return 'error';

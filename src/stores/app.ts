@@ -10,9 +10,16 @@ import {
   setTickerVisible,
   showMainWindow,
 } from '@/api/ipc';
-import type { Candle, Period, SnapshotResponse, StateEvent } from '@/types/ipc';
+import type {
+  Candle,
+  ModelExportResult,
+  ModelImportResult,
+  Period,
+  SnapshotResponse,
+  StateEvent,
+} from '@/types/ipc';
 import { StateFrames } from './frames';
-import { getDataState, getJobState } from '@/utils/format';
+import { findTrainingJob, getDataState, getJobState } from '@/utils/format';
 
 export type MainTab = 'watchlist' | 'training' | 'history' | 'settings';
 
@@ -261,6 +268,7 @@ export const useAppStore = defineStore('app', () => {
   const signals = computed(() => snapshot.value?.signals ?? []);
   const threshold = computed(() => snapshot.value?.threshold ?? 70);
   const strategies = computed(() => snapshot.value?.strategies ?? []);
+  const builtinStrategies = computed(() => snapshot.value?.builtinStrategies ?? []);
   const models = computed(() => snapshot.value?.models ?? []);
   const jobs = computed(() => snapshot.value?.jobs ?? {});
   const backendError = computed(() => snapshot.value?.error ?? '');
@@ -439,11 +447,49 @@ export const useAppStore = defineStore('app', () => {
     return ok;
   }
 
-  async function resumeTrain(symbol: string): Promise<boolean> {
+  async function resumeTrain(symbol: string, threads?: number): Promise<boolean> {
+    const existing = findTrainingJob(jobs.value, symbol)?.job;
+    const fromCheckpoint =
+      existing != null &&
+      (getJobState(existing.status) === 'interrupted' || Boolean(existing.resumable));
+    if (fromCheckpoint && threads != null) {
+      trainThreads.value = threads;
+      saveTrainPrefs();
+    }
     const ok = await runAction(
       `resume_train:${symbol}`,
-      () => ipcRequest('resume_train', { symbol }),
-      `已恢复 ${symbol} 训练任务。`,
+      () =>
+        ipcRequest('resume_train', {
+          symbol,
+          ...(threads != null ? { threads } : {}),
+        }),
+      fromCheckpoint
+        ? `已恢复 ${symbol} 断点续训（${existing?.strategy ?? '原策略'}，${existing?.trials ?? ''} 次试验）。`
+        : `已恢复 ${symbol} 训练任务。`,
+    );
+    return ok;
+  }
+
+  async function discardTrain(symbol: string): Promise<boolean> {
+    const ok = await runAction(
+      `discard_train:${symbol}`,
+      () => ipcRequest('discard_train', { symbol }),
+      `已清理 ${symbol} 未完成的训练断点。`,
+    );
+    return ok;
+  }
+
+  async function cancelTrain(symbol: string, discard = false): Promise<boolean> {
+    const ok = await runAction(
+      `cancel_train:${symbol}`,
+      () =>
+        ipcRequest('cancel_train', {
+          symbol,
+          ...(discard ? { discard: true } : {}),
+        }),
+      discard
+        ? `已停止 ${symbol} 训练任务，并清理未完成断点。`
+        : `已停止 ${symbol} 训练任务，断点已保留可续训。`,
     );
     return ok;
   }
@@ -457,6 +503,83 @@ export const useAppStore = defineStore('app', () => {
     return ok;
   }
 
+  async function deactivateModel(symbol: string): Promise<boolean> {
+    const ok = await runAction(
+      `deactivate:${symbol}`,
+      () => ipcRequest('deactivate', { symbol }),
+      `已更新 ${symbol} 的盯盘状态。`,
+    );
+    return ok;
+  }
+
+  async function deleteModel(symbol: string, version: string): Promise<boolean> {
+    const ok = await runAction(
+      `delete_model:${symbol}:${version}`,
+      () => ipcRequest('delete_model', { symbol, version }),
+      `已删除模型版本 ${version}。`,
+    );
+    return ok;
+  }
+
+  async function exportModel(
+    symbol: string,
+    version: string,
+    path?: string,
+  ): Promise<ModelExportResult | null> {
+    const actionName = `export_model:${symbol}:${version}`;
+    if (isBusy(actionName)) return null;
+    busyActions.value.add(actionName);
+    try {
+      const result = await ipcRequest('export_model', {
+        symbol,
+        version,
+        ...(path ? { path } : {}),
+      });
+      setFeedback(`已导出模型包 ${result.filename}：${result.path}`, 'success');
+      return result;
+    } catch (err) {
+      setFeedback(formatIpcError(err), 'error');
+      return null;
+    } finally {
+      busyActions.value.delete(actionName);
+    }
+  }
+
+  async function importModel(
+    path: string,
+    overwrite = false,
+  ): Promise<ModelImportResult | null> {
+    const actionName = 'import_model';
+    if (isBusy(actionName)) return null;
+    busyActions.value.add(actionName);
+    try {
+      const result = await ipcRequest('import_model', {
+        path,
+        ...(overwrite ? { overwrite: true } : {}),
+      });
+      reportSymbol.value = result.symbol;
+      selectedSymbol.value = result.symbol;
+      await fetchSnapshot();
+      if (result.warnings.length > 0) {
+        setFeedback(
+          `已导入模型版本 ${result.version}（${result.symbol}），存在兼容性警告：${result.warnings.join('；')}`,
+          'warning',
+        );
+      } else {
+        setFeedback(
+          `已导入模型版本 ${result.version}（${result.symbol}），未自动启用。`,
+          'success',
+        );
+      }
+      return result;
+    } catch (err) {
+      setFeedback(formatIpcError(err), 'error');
+      return null;
+    } finally {
+      busyActions.value.delete(actionName);
+    }
+  }
+
   async function setThreshold(value: number): Promise<boolean> {
     const ok = await runAction(
       `threshold:${value}`,
@@ -466,12 +589,34 @@ export const useAppStore = defineStore('app', () => {
     return ok;
   }
 
-  async function importStrategy(source: string, filename: string): Promise<boolean> {
+  async function importStrategy(
+    source: string,
+    filename: string,
+    overwrite = false,
+  ): Promise<boolean> {
     const ok = await runAction(
       `import_strategy:${filename}`,
-      () => ipcRequest('import_strategy', { source, filename }),
-      `已导入策略文件 ${filename}。`,
+      () =>
+        ipcRequest('import_strategy', {
+          source,
+          filename,
+          ...(overwrite ? { overwrite: true } : {}),
+        }),
+      overwrite ? `已覆盖更新策略文件 ${filename}。` : `已导入策略文件 ${filename}。`,
     );
+    return ok;
+  }
+
+  async function deleteStrategy(name: string): Promise<boolean> {
+    const remaining = strategies.value.filter((strategy) => strategy !== name);
+    const ok = await runAction(
+      `delete_strategy:${name}`,
+      () => ipcRequest('delete_strategy', { name }),
+      `已删除自定义策略 ${name}。`,
+    );
+    if (ok && selectedStrategy.value === name) {
+      selectedStrategy.value = remaining[0] ?? '';
+    }
     return ok;
   }
 
@@ -570,6 +715,7 @@ export const useAppStore = defineStore('app', () => {
     signals,
     threshold,
     strategies,
+    builtinStrategies,
     models,
     jobs,
     backendError,
@@ -596,9 +742,16 @@ export const useAppStore = defineStore('app', () => {
     startTrain,
     pauseTrain,
     resumeTrain,
+    discardTrain,
+    cancelTrain,
     activateModel,
+    deactivateModel,
+    deleteModel,
+    exportModel,
+    importModel,
     setThreshold,
     importStrategy,
+    deleteStrategy,
     toggleTickerWindow,
     openMainFromTicker,
     jumpToManageData,

@@ -52,6 +52,7 @@ import { type ChartPalette, getChartPalette, type SubIndicator } from '@/utils/t
 
 const PERIOD_SEC: Record<Period, number> = {
   '15m': 900,
+  '1h': 3_600,
   '4h': 14_400,
   '1d': 86_400,
 };

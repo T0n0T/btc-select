@@ -1,17 +1,25 @@
 """The UI, worker, SQLite timeline and replay share these contracts."""
 
 import asyncio
+import hashlib
 import json
+import platform
+import stat
+import threading
+import zipfile
 from pathlib import Path
 
 import pandas as pd
+import psutil
 import pytest
 
+from btc_select import BUILTIN_STRATEGIES
 from btc_select.app import Desktop
-from btc_select.candles import STEP_MS, to_chart
+from btc_select.candles import PERIOD_MS, STEP_MS, aggregate, to_chart
 from btc_select.history import fetch_chart_preview
+from btc_select.jobs import now_ms
 from btc_select.replay import close_times, replay
-from btc_select.signals import TIERS, metric
+from btc_select.signals import LABEL_VERSION, TIERS, metric
 from btc_select.store import Store
 
 
@@ -165,6 +173,527 @@ async def test_cli_training_job_pauses_then_generates_blocked_report(tmp_path):
         await app.close()
 
 
+def _portable_test_files():
+    from test_portable_model import portable_test_files
+    return portable_test_files()
+
+
+def _metadata_with_note(note):
+    metadata = json.loads(_portable_test_files()["model/side_B/inference.json"])
+    metadata["note"] = note
+    return json.dumps(metadata, ensure_ascii=False).encode("utf-8")
+
+
+def _build_model_package(
+    destination: Path,
+    *,
+    version: str = "v-package",
+    symbol: str = "BTC",
+    strategy: str = "Baseline",
+    builtin: bool | None = None,
+    created: int = 1_700_000_000_000,
+    manifest_patch: dict | None = None,
+    report_patch: dict | None = None,
+    package_patch: dict | None = None,
+    omit: tuple[str, ...] = (),
+    file_overrides: dict[str, bytes] | None = None,
+    tamper: dict[str, bytes] | None = None,
+    extra_entries: list[tuple] | None = None,
+    strategy_source: bytes | None = None,
+) -> Path:
+    from btc_select.training import MODEL_ENGINE_VERSION, _runtime_versions
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    runtime_versions = _runtime_versions()
+    if builtin is None:
+        builtin = strategy in BUILTIN_STRATEGIES
+    manifest = {
+        "schema_version": 1,
+        "model_version": version,
+        "engine_version": MODEL_ENGINE_VERSION,
+        "label_version": LABEL_VERSION,
+        "acceptance_mode": "standard",
+        "symbol": symbol,
+        "strategy": strategy,
+        "use_czsc": False,
+        "params": {},
+        "sides": {
+            "B": {
+                "status": "trained",
+                "model_file": "side_B/inference.json",
+            },
+            "S": {"status": "insufficient", "model_file": None},
+        },
+    }
+    if manifest_patch:
+        manifest.update(manifest_patch)
+    report = {
+        "schema_version": 1,
+        "model_version": version,
+        "engine_version": MODEL_ENGINE_VERSION,
+        "label_version": LABEL_VERSION,
+        "acceptance_mode": "standard",
+        "versions": runtime_versions,
+        "symbol": symbol,
+        "strategy": strategy,
+        "use_czsc": False,
+        "params": {},
+        "metrics": {
+            side: {str(tier): metric(21 if side == "B" else 0, 30, tier) for tier in TIERS}
+            for side in ("B", "S")
+        },
+        "details": f"details {version}",
+    }
+    if report_patch:
+        report.update(report_patch)
+    files: dict[str, bytes] = {
+        "model/manifest.json": json.dumps(manifest, ensure_ascii=False).encode("utf-8"),
+        "model/report.json": json.dumps(report, ensure_ascii=False).encode("utf-8"),
+        **_portable_test_files(),
+    }
+    if not builtin:
+        files["model/strategy.py"] = (
+            strategy_source
+            if strategy_source is not None
+            else f"# custom strategy {strategy}\n".encode("utf-8")
+        )
+    if file_overrides:
+        files.update(file_overrides)
+    for path in omit:
+        files.pop(path, None)
+    package_files = [
+        {
+            "path": name,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+        for name, data in sorted(files.items())
+    ]
+    package = {
+        "format": "btc-select-model-package",
+        "format_version": 2,
+        "inference_format": "btc-select-xgboost-cpu",
+        "inference_version": 1,
+        "exported_at": "2026-01-01T00:00:00Z",
+        "version": version,
+        "symbol": symbol,
+        "strategy": strategy,
+        "created": created,
+        "engine_version": manifest.get("engine_version"),
+        "label_version": manifest.get("label_version"),
+        "acceptance_mode": manifest.get("acceptance_mode"),
+        "use_czsc": manifest.get("use_czsc"),
+        "params": manifest.get("params"),
+        "dependency_versions": runtime_versions,
+        "versions": runtime_versions,
+        "python_version": platform.python_version(),
+        "platform_system": platform.system(),
+        "platform_machine": platform.machine(),
+        "builtin_strategy": builtin,
+        "files": package_files,
+    }
+    if package_patch:
+        package.update(package_patch)
+    with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "package.json",
+            json.dumps(package, ensure_ascii=False, allow_nan=False).encode("utf-8"),
+        )
+        for name in sorted(files):
+            data = (tamper or {}).get(name, files[name])
+            zf.writestr(name, data)
+        for entry in extra_entries or []:
+            if len(entry) == 3:
+                name, data, external_attr = entry
+                info = zipfile.ZipInfo(name)
+                info.external_attr = external_attr
+                zf.writestr(info, data)
+            else:
+                name, data = entry
+                zf.writestr(name, data)
+    return destination
+
+
+@pytest.mark.asyncio
+async def test_model_package_export_import_roundtrip_preserves_predictions(
+    tmp_path,
+    monkeypatch,
+):
+    import numpy as np
+
+    from test_training import _install_fast_mock_strategy, _make_structured_ohlcv
+    from btc_select.training import predict, train
+
+    _install_fast_mock_strategy(monkeypatch)
+    frame = _make_structured_ohlcv(days=920)
+    version = "BTC-export-v1"
+    source_root = tmp_path / "source"
+    source_root.mkdir()
+    model_dir = source_root / "models" / version
+    report_data = train(
+        frame,
+        symbol="BTC",
+        strategy="Baseline",
+        output=model_dir,
+        trials=1,
+        threads=1,
+        progress=lambda p, m: None,
+    )
+    (model_dir / "checkpoint.json").write_text("{}", encoding="utf-8")
+    (model_dir / "optuna.sqlite3").write_bytes(b"optuna")
+    (model_dir / "train.log").write_text("log", encoding="utf-8")
+    (model_dir / "side_B" / "scratch.tmp").write_text("tmp", encoding="utf-8")
+    (model_dir / "side_B" / "__pycache__").mkdir()
+    (model_dir / "side_B" / "__pycache__" / "junk.pyc").write_bytes(b"pyc")
+    (model_dir / "side_B" / "unknown.bin").write_bytes(b"unknown")
+
+    source = Desktop(source_root)
+    target = Desktop(tmp_path / "target")
+    try:
+        source.store.add_model("BTC", "Baseline", version, 1_700_000_123_456, report_data)
+        input_frame = frame.tail(600).reset_index(drop=True)
+        before = predict(input_frame, "BTC", "Baseline", model_dir)
+        exported = await source.handle(
+            "export_model",
+            dict(symbol="BTC", version=version),
+        )
+        package_path = Path(exported["path"])
+        assert package_path.is_file()
+        assert package_path.parent == source_root / "exports"
+        assert exported["filename"].endswith(".btcmodel.zip")
+        assert exported["size"] == package_path.stat().st_size
+        with zipfile.ZipFile(package_path, "r") as zf:
+            names = set(zf.namelist())
+            assert "package.json" in names
+            assert "model/manifest.json" in names
+            assert "model/report.json" in names
+            assert "model/side_B/inference.json" in names
+            assert "model/side_B/model.json" in names
+            assert not any(name.endswith((".pkl", ".joblib")) for name in names)
+            assert not any(
+                name.endswith(
+                    ("checkpoint.json", "optuna.sqlite3", "train.log", ".tmp", "unknown.bin")
+                )
+                or "__pycache__" in name
+                for name in names
+            )
+            package = json.loads(zf.read("package.json"))
+            assert package["format"] == "btc-select-model-package"
+            assert package["format_version"] == 2
+            assert package["version"] == version
+            assert package["symbol"] == "BTC"
+            assert package["strategy"] == "Baseline"
+            assert package["builtin_strategy"] is True
+            assert package["dependency_versions"] == package["versions"]
+            assert {"python_version", "platform_system", "platform_machine"} <= set(package)
+            assert names == {"package.json", *[item["path"] for item in package["files"]]}
+            for item in package["files"]:
+                data = zf.read(item["path"])
+                assert len(data) == item["size"]
+                assert hashlib.sha256(data).hexdigest() == item["sha256"]
+                assert "\\" not in item["path"] and ".." not in item["path"].split("/")
+        assert model_dir.is_dir() and (model_dir / "report.json").is_file()
+
+        imported = await target.handle("import_model", dict(path=str(package_path)))
+        assert imported == {
+            "version": version,
+            "symbol": "BTC",
+            "strategy": "Baseline",
+            "warnings": [],
+        }
+        record = target.store.get_model("BTC", version)
+        assert record is not None
+        assert record["created"] == 1_700_000_123_456
+        assert record["report"] == report_data
+        imported_dir = target.root / "models" / version
+        assert imported_dir.is_dir()
+        assert not (imported_dir / "checkpoint.json").exists()
+        assert not (imported_dir / "optuna.sqlite3").exists()
+        changes = target.changes()
+        assert "models" in changes
+        listed = next(m for m in changes["models"] if m["version"] == version)
+        assert listed["active"] is False and listed["pending"] is False
+        after = predict(input_frame, "BTC", "Baseline", imported_dir)
+        for side in ("B", "S"):
+            assert np.allclose(
+                before["prob_" + side].to_numpy(),
+                after["prob_" + side].to_numpy(),
+                equal_nan=True,
+            )
+    finally:
+        await target.close()
+        await source.close()
+
+
+@pytest.mark.asyncio
+async def test_model_package_security_validation_and_no_strategy_execution(tmp_path):
+    target = Desktop(tmp_path / "target")
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    try:
+        for index, entry in enumerate(
+            (
+                "../escape.txt",
+                "/btc_select_zip_escape.txt",
+                "C:/btc_select_zip_escape.txt",
+                "model\\..\\escape.txt",
+            )
+        ):
+            package = _build_model_package(
+                packages / f"traversal-{index}.zip",
+                version=f"v-trav-{index}",
+                extra_entries=[(entry, b"bad")],
+            )
+            with pytest.raises(ValueError, match="路径|绝对|盘符|不安全"):
+                await target.handle("import_model", dict(path=str(package)))
+        symlink_package = _build_model_package(
+            packages / "symlink.zip",
+            version="v-symlink",
+            extra_entries=[("model/link", b"target", (stat.S_IFLNK | 0o777) << 16)],
+        )
+        with pytest.raises(ValueError, match="符号链接"):
+            await target.handle("import_model", dict(path=str(symlink_package)))
+
+        tampered = _build_model_package(
+            packages / "tampered.zip",
+            version="v-tampered",
+            tamper={"model/side_B/inference.json": b"fake-cal-X"},
+        )
+        with pytest.raises(ValueError, match="校验|sha256"):
+            await target.handle("import_model", dict(path=str(tampered)))
+
+        missing_cases = (
+            "model/manifest.json",
+            "model/report.json",
+            "model/side_B/inference.json",
+            "model/side_B/model.json",
+        )
+        for index, missing in enumerate(missing_cases):
+            package = _build_model_package(
+                packages / f"missing-{index}.zip",
+                version=f"v-missing-{index}",
+                omit=(missing,),
+            )
+            with pytest.raises(ValueError, match="缺少|必要"):
+                await target.handle("import_model", dict(path=str(package)))
+        missing_strategy = _build_model_package(
+            packages / "missing-strategy.zip",
+            version="v-missing-strategy",
+            strategy="CustomMissingStrategy",
+            builtin=False,
+            omit=("model/strategy.py",),
+        )
+        with pytest.raises(ValueError, match="strategy.py|必要|自定义策略"):
+            await target.handle("import_model", dict(path=str(missing_strategy)))
+
+        future_format = _build_model_package(
+            packages / "future-format.zip",
+            version="v-future-format",
+            package_patch={"format_version": 99},
+        )
+        with pytest.raises(ValueError, match="格式版本"):
+            await target.handle("import_model", dict(path=str(future_format)))
+        future_engine = _build_model_package(
+            packages / "future-engine.zip",
+            version="v-future-engine",
+            manifest_patch={"engine_version": "future-engine-v999"},
+        )
+        with pytest.raises(ValueError, match="engine_version|不兼容"):
+            await target.handle("import_model", dict(path=str(future_engine)))
+
+        marker = tmp_path / "strategy_executed.txt"
+        custom_source = (
+            "from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('executed')\n"
+        ).encode("utf-8")
+        custom_package = _build_model_package(
+            packages / "custom-warning.zip",
+            version="v-custom",
+            strategy="CustomPackage",
+            builtin=False,
+            strategy_source=custom_source,
+            package_patch={
+                "dependency_versions": {"freqtrade": "0.0.0"},
+                "versions": {"freqtrade": "0.0.0"},
+                "python_version": "0.0.0",
+                "platform_system": "Plan9",
+                "platform_machine": "test-arch",
+            },
+        )
+        result = await target.handle("import_model", dict(path=str(custom_package)))
+        assert result["version"] == "v-custom"
+        assert result["warnings"]
+        joined = "；".join(result["warnings"])
+        assert "freqtrade" in joined and "Python" in joined and "操作系统" in joined
+        assert not marker.exists()
+        assert (target.root / "models" / "v-custom" / "strategy.py").is_file()
+        leftovers = [
+            path
+            for path in (target.root / "models").iterdir()
+            if path.name.startswith(".btcmodel-")
+        ]
+        assert leftovers == []
+    finally:
+        await target.close()
+
+
+@pytest.mark.asyncio
+async def test_model_package_import_conflict_overwrite_and_rollback(tmp_path, monkeypatch):
+    target = Desktop(tmp_path / "target")
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    try:
+        base = _build_model_package(packages / "base.zip", version="v-base")
+        result = await target.handle("import_model", dict(path=str(base)))
+        assert result["version"] == "v-base"
+        changes = target.changes()
+        assert "models" in changes
+        assert next(m for m in changes["models"] if m["version"] == "v-base")["active"] is False
+        with pytest.raises(ValueError, match="模型版本已存在"):
+            await target.handle("import_model", dict(path=str(base)))
+
+        target.store.activate("BTC", "v-base", now_ms())
+        with pytest.raises(ValueError, match="待接管"):
+            await target.handle(
+                "import_model",
+                dict(path=str(base), overwrite=True),
+            )
+        with target.store.db:
+            target.store.db.execute(
+                "UPDATE activations SET time=? WHERE symbol=? AND version=?",
+                (now_ms() - STEP_MS, "BTC", "v-base"),
+            )
+        with pytest.raises(ValueError, match="盯盘"):
+            await target.handle(
+                "import_model",
+                dict(path=str(base), overwrite=True),
+            )
+
+        signal_pkg = _build_model_package(packages / "signal.zip", version="v-signal")
+        await target.handle("import_model", dict(path=str(signal_pkg)))
+        with target.store.db:
+            target.store.db.execute(
+                """INSERT INTO signals
+                (symbol,time,side,probability,offline,price,version,atr)
+                VALUES (?,?,?,?,?,?,?,?)""",
+                ("BTC", now_ms(), "B", 0.8, 0, 100.0, "v-signal", 4.0),
+            )
+        with pytest.raises(ValueError, match="历史"):
+            await target.handle(
+                "import_model",
+                dict(path=str(signal_pkg), overwrite=True),
+            )
+
+        history_pkg = _build_model_package(
+            packages / "activation-history.zip",
+            version="v-eth-history",
+            symbol="ETH",
+        )
+        await target.handle("import_model", dict(path=str(history_pkg)))
+        with target.store.db:
+            target.store.db.execute(
+                "INSERT INTO activations VALUES (?,?,?)",
+                ("ETH", 1, "v-eth-history"),
+            )
+            target.store.db.execute(
+                "INSERT INTO activations VALUES (?,?,?)",
+                ("ETH", 2, ""),
+            )
+        with pytest.raises(ValueError, match="历史"):
+            await target.handle(
+                "import_model",
+                dict(path=str(history_pkg), overwrite=True),
+            )
+
+        old_free = _build_model_package(
+            packages / "free-old.zip",
+            version="v-free",
+            file_overrides={"model/side_B/inference.json": _metadata_with_note("free-old")},
+        )
+        await target.handle("import_model", dict(path=str(old_free)))
+        free_dir = target.root / "models" / "v-free"
+        assert (free_dir / "side_B" / "inference.json").read_bytes() == _metadata_with_note("free-old")
+        new_free = _build_model_package(
+            packages / "free-new.zip",
+            version="v-free",
+            report_patch={"details": "replaced details"},
+            file_overrides={"model/side_B/inference.json": _metadata_with_note("free-new")},
+        )
+        await target.handle(
+            "import_model",
+            dict(path=str(new_free), overwrite=True),
+        )
+        assert (free_dir / "side_B" / "inference.json").read_bytes() == _metadata_with_note("free-new")
+        assert target.store.get_model("BTC", "v-free")["report"]["details"] == "replaced details"
+
+        rollback_old = _build_model_package(
+            packages / "rollback-old.zip",
+            version="v-rollback",
+            file_overrides={"model/side_B/inference.json": _metadata_with_note("rollback-old")},
+        )
+        await target.handle("import_model", dict(path=str(rollback_old)))
+        rollback_new = _build_model_package(
+            packages / "rollback-new.zip",
+            version="v-rollback",
+            report_patch={"details": "new rollback details"},
+            file_overrides={"model/side_B/inference.json": _metadata_with_note("rollback-new")},
+        )
+
+        def fail_save(*args, **kwargs):
+            raise RuntimeError("模拟数据库失败")
+
+        monkeypatch.setattr(target.store, "save_imported_model", fail_save)
+        with pytest.raises(RuntimeError, match="模拟数据库失败"):
+            await target.handle(
+                "import_model",
+                dict(path=str(rollback_new), overwrite=True),
+            )
+        rollback_dir = target.root / "models" / "v-rollback"
+        assert (rollback_dir / "side_B" / "inference.json").read_bytes() == _metadata_with_note("rollback-old")
+        assert (
+            target.store.get_model("BTC", "v-rollback")["report"]["details"]
+            == "details v-rollback"
+        )
+        assert not list((target.root / "models").glob(".btcmodel-*"))
+    finally:
+        await target.close()
+
+
+@pytest.mark.asyncio
+async def test_model_export_and_delete_are_serialized(tmp_path, monkeypatch):
+    app = Desktop(tmp_path)
+    release = threading.Event()
+    try:
+        version = "v-lock"
+        model_dir = app.root / "models" / version
+        model_dir.mkdir(parents=True)
+        app.store.add_model("BTC", "Baseline", version, now_ms(), report())
+        entered = threading.Event()
+
+        def slow_export(**kwargs):
+            entered.set()
+            assert release.wait(5)
+            return {"path": str(tmp_path / "x.zip"), "filename": "x.zip", "size": 1}
+
+        monkeypatch.setattr("btc_select.app.export_model_package", slow_export)
+        export_task = asyncio.create_task(
+            app.handle("export_model", dict(symbol="BTC", version=version))
+        )
+        assert await asyncio.to_thread(entered.wait, 2)
+        delete_task = asyncio.create_task(
+            app.handle("delete_model", dict(symbol="BTC", version=version))
+        )
+        await asyncio.sleep(0.05)
+        assert not delete_task.done()
+        release.set()
+        await asyncio.wait_for(export_task, 2)
+        await asyncio.wait_for(delete_task, 2)
+        assert not model_dir.exists()
+    finally:
+        release.set()
+        await app.close()
+
+
 @pytest.mark.asyncio
 async def test_candles_online_preview_without_local_data_leaves_feather_untouched(tmp_path):
     class FakeMarket:
@@ -231,9 +760,142 @@ async def test_candles_online_preview_without_local_data_leaves_feather_untouche
         await app.close()
 
 
+def test_1h_aggregation_uses_complete_utc_hour_windows():
+    assert PERIOD_MS["1h"] == 3_600_000
+    dates = pd.date_range("2026-01-01 00:00", periods=9, freq="15min", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "date": dates,
+            "open": [10.0 + i for i in range(9)],
+            "high": [20.0 + i for i in range(9)],
+            "low": [1.0 + i for i in range(9)],
+            "close": [15.0 + i for i in range(9)],
+            "volume": [1.0] * 9,
+        }
+    )
+    result = aggregate(frame, "1h")
+    # 8 complete 15m bars form two UTC hours; the trailing partial hour is excluded.
+    assert len(result) == 2
+    assert result["date"].tolist() == [
+        pd.Timestamp("2026-01-01 00:00", tz="UTC"),
+        pd.Timestamp("2026-01-01 01:00", tz="UTC"),
+    ]
+    assert result["open"].tolist() == [10.0, 14.0]
+    assert result["high"].tolist() == [23.0, 27.0]
+    assert result["low"].tolist() == [1.0, 5.0]
+    assert result["close"].tolist() == [18.0, 22.0]
+    assert result["volume"].tolist() == [4.0, 4.0]
+
+    bars = to_chart(frame, "1h")
+    assert [bar["time"] for bar in bars] == [1_767_225_600, 1_767_229_200]
+
+
+@pytest.mark.asyncio
+async def test_candles_online_preview_supports_1h_cache_and_pagination(tmp_path):
+    base_ms = 1_767_225_600_000
+    hour_ms = 3_600_000
+    rows = [
+        [
+            base_ms + i * hour_ms,
+            100.0 + i,
+            102.0 + i,
+            99.0 + i,
+            101.0 + i,
+            10.0 + i,
+        ]
+        for i in range(12)
+    ]
+
+    class HourPreviewMarket:
+        def __init__(self):
+            self.calls = []
+            self.now = base_ms + 10 * hour_ms + 30 * 60_000
+
+        def now_ms(self):
+            return self.now
+
+        async def ensure_markets(self):
+            return ["BTC", "DOGE"]
+
+        async def fetch_ohlcv(self, symbol, timeframe="15m", *, since=None, limit=None, params=None):
+            self.calls.append((symbol, timeframe, limit, dict(params or {})))
+            assert timeframe == "1h"
+            p = dict(params or {})
+            until = p.get("until")
+            pool = [row for row in rows if until is None or row[0] < int(until)]
+            cap = 100 if p.get("type") == "HistoryCandles" else min(int(limit or 300), 300)
+            take = min(int(limit or cap), cap)
+            return pool[-take:] if take > 0 else []
+
+        async def run(self, symbols, on_markets, on_quote, on_error):
+            on_markets(["BTC", "DOGE"])
+            await asyncio.Future()
+
+        async def close(self):
+            pass
+
+    market = HourPreviewMarket()
+    app = Desktop(tmp_path, market=market)
+    try:
+        app.set_markets(["BTC", "DOGE"])
+        await app.start()
+        app.set_quote("BTC", dict(price=90000.0, change=1.0, at=market.now, online=True))
+        bars = await app.handle("candles", dict(symbol="DOGE", period="1h"))
+        assert [bar["time"] for bar in bars] == [
+            (base_ms + i * hour_ms) // 1000 for i in range(11)
+        ]
+        assert market.calls and market.calls[-1][1] == "1h"
+        assert "DOGE" not in app.data
+        assert not app.history._feather_path("DOGE").exists()
+
+        call_count = len(market.calls)
+        cached = await app.handle("candles", dict(symbol="DOGE", period="1h"))
+        assert cached == bars
+        assert len(market.calls) == call_count
+
+        older = await app.handle(
+            "candles",
+            dict(
+                symbol="DOGE",
+                period="1h",
+                before=(base_ms + 6 * hour_ms) // 1000,
+                limit=4,
+            ),
+        )
+        assert [bar["time"] for bar in older] == [
+            (base_ms + i * hour_ms) // 1000 for i in range(2, 6)
+        ]
+        assert market.calls[-1][1] == "1h"
+        call_count = len(market.calls)
+        older_cached = await app.handle(
+            "candles",
+            dict(
+                symbol="DOGE",
+                period="1h",
+                before=(base_ms + 6 * hour_ms) // 1000,
+                limit=4,
+            ),
+        )
+        assert older_cached == older
+        assert len(market.calls) == call_count
+        await app.handle(
+            "candles",
+            dict(
+                symbol="DOGE",
+                period="1h",
+                before=(base_ms + 6 * hour_ms) // 1000,
+                limit=4,
+                refresh=True,
+            ),
+        )
+        assert len(market.calls) > call_count
+    finally:
+        await app.close()
+
+
 @pytest.mark.asyncio
 async def test_candles_local_feather_backward_pagination_across_periods(tmp_path):
-    # 960 x 15m bars = 10 days = 60 x 4h bars = 10 x 1d bars
+    # 960 x 15m bars = 10 days = 240 x 1h bars = 60 x 4h bars = 10 x 1d bars
     total_15m = 960
     df = history(bars=total_15m)
     first_ms = int(df["date"].iloc[0].timestamp() * 1000)
@@ -273,6 +935,30 @@ async def test_candles_local_feather_backward_pagination_across_periods(tmp_path
 
         page4 = await app.handle("candles", dict(symbol="BTC", period="15m", before=page3[0]["time"], limit=400))
         assert page4 == []
+
+        # 1h pagination: local complete-hour aggregation, before and limit queries
+        h1_p1 = await app.handle("candles", dict(symbol="BTC", period="1h", limit=100))
+        h1_p2 = await app.handle(
+            "candles",
+            dict(symbol="BTC", period="1h", before=h1_p1[0]["time"], limit=100),
+        )
+        h1_p3 = await app.handle(
+            "candles",
+            dict(symbol="BTC", period="1h", before=h1_p2[0]["time"], limit=100),
+        )
+        h1_p4 = await app.handle(
+            "candles",
+            dict(symbol="BTC", period="1h", before=h1_p3[0]["time"], limit=100),
+        )
+        assert [len(h1_p1), len(h1_p2), len(h1_p3), len(h1_p4)] == [100, 100, 40, 0]
+        first_sec = first_ms // 1000
+        assert h1_p1[-1]["time"] == first_sec + 239 * 3600
+        assert h1_p2[-1]["time"] == first_sec + 139 * 3600
+        assert h1_p3[0]["time"] == first_sec
+        all_h1 = h1_p3 + h1_p2 + h1_p1
+        assert [bar["time"] for bar in all_h1] == [
+            first_sec + i * 3600 for i in range(240)
+        ]
 
         # 4h pagination
         h4_p1 = await app.handle("candles", dict(symbol="BTC", period="4h", limit=25))
@@ -575,3 +1261,394 @@ async def test_fetch_chart_preview_before_ms_exact_and_between_bars(tmp_path):
         )
         == []
     )
+
+
+@pytest.mark.asyncio
+async def test_interrupted_training_checkpoint_discovers_resumes_and_discards(tmp_path):
+    """Restarting Desktop exposes interrupted checkpoints, resumes them, or discards them."""
+    btc_ver = "BTC-1700000000000-aa11bb"
+    eth_ver = "ETH-1700000000001-cc22dd"
+    btc_dir = tmp_path / "models" / btc_ver
+    eth_dir = tmp_path / "models" / eth_ver
+    btc_dir.mkdir(parents=True)
+    eth_dir.mkdir(parents=True)
+
+    (btc_dir / "checkpoint.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "version": btc_ver,
+                "symbol": "BTC",
+                "strategy": "Baseline",
+                "trials": 1,
+                "threads": 1,
+                "created": 1700000000000,
+                "updated": 1700000005000,
+                "stage": "optuna_strategy",
+                "progress": 25.0,
+                "message": "Optuna trial 1/4",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (eth_dir / "checkpoint.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "version": eth_ver,
+                "symbol": "ETH",
+                "strategy": "Baseline",
+                "trials": 2,
+                "threads": 1,
+                "created": 1700000000001,
+                "updated": 1700000006000,
+                "stage": "compare_windows",
+                "progress": 50.0,
+                "message": "Comparing windows",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    app = Desktop(tmp_path)
+    try:
+        path = app.history._feather_path("BTC")
+        path.parent.mkdir(parents=True)
+        history().to_feather(path)
+        app.data["BTC"] = {"count": 120, "status": "synced", "progress": 100, "gaps": 0}
+        app.data["ETH"] = {"count": 120, "status": "synced", "progress": 100, "gaps": 0}
+
+        snap = app.changes(initial=True)
+        assert snap["strategies"] == ["Baseline", "Ma144MacdReversal"]
+        with pytest.raises(ValueError):
+            await app.handle("import_strategy", dict(filename="Ma144MacdReversal.py", source=""))
+        assert snap["jobs"]["train:BTC"]["status"] == "interrupted"
+        assert snap["jobs"]["train:BTC"]["resumable"] is True
+        assert snap["jobs"]["train:BTC"]["progress"] == 25.0
+        assert snap["jobs"]["train:ETH"]["status"] == "interrupted"
+
+        # Discard ETH interrupted checkpoint -> directory deleted and job cleared via delta None.
+        await app.handle("discard_train", {"symbol": "ETH"})
+        assert not eth_dir.exists()
+        delta = app.changes(initial=False)
+        assert delta["jobs"]["train:ETH"] is None
+
+        # Resume BTC interrupted checkpoint -> reuses existing btc_ver directory and completes.
+        await app.handle("resume_train", {"symbol": "BTC", "threads": 1})
+        await asyncio.wait_for(app.jobs.tasks["BTC"], timeout=45)
+        final_snap = app.changes(initial=True)
+        assert final_snap["jobs"]["train:BTC"]["status"] == "done"
+        assert final_snap["jobs"]["train:BTC"]["resumable"] is False
+        assert final_snap["models"][0]["version"] == btc_ver
+        assert not (btc_dir / "checkpoint.json").exists()
+        assert (btc_dir / "report.json").is_file()
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_delete_model_guards_references_and_cleans_safe_directory(tmp_path, monkeypatch):
+    base = 100 * STEP_MS
+    clock = {"now": base - 10}
+    monkeypatch.setattr("btc_select.app.now_ms", lambda: clock["now"])
+    app = Desktop(tmp_path)
+    try:
+        store = app.store
+        sample = report()
+        for version in ("v-free", "v-active", "v-history", "v-signal", "v-running"):
+            store.add_model("BTC", "Baseline", version, base - 20, sample)
+
+        free_dir = tmp_path / "models" / "v-free"
+        free_dir.mkdir(parents=True)
+        (free_dir / "payload.bin").write_bytes(b"free")
+        with store.db:
+            store.db.execute(
+                """INSERT INTO signals
+                (symbol,time,side,probability,offline,price,version,atr)
+                VALUES (?,?,?,?,?,?,?,?)""",
+                ("BTC", base, "B", 0.8, 0, 100.0, "v-signal", 4.0),
+            )
+
+        # A historical activation keeps a deactivated version non-deletable.
+        store.activate("BTC", "v-history", base - 10)  # effective at `base`
+        store.deactivate("BTC", base)  # sentinel at base + STEP_MS
+        clock["now"] = base + STEP_MS
+
+        # A pending version is protected until its activation time arrives.
+        store.activate("BTC", "v-active", clock["now"])
+        rows = {m["version"]: m for m in store.models(clock["now"])}
+        assert rows["v-free"]["deletable"] is True
+        assert rows["v-signal"]["deletable"] is False
+        assert rows["v-history"]["deletable"] is False
+        assert rows["v-active"]["pending"] is True
+        assert rows["v-active"]["deletable"] is False
+
+        with pytest.raises(ValueError, match="待接管"):
+            await app.handle("delete_model", dict(symbol="BTC", version="v-active"))
+        clock["now"] += STEP_MS
+        rows = {m["version"]: m for m in store.models(clock["now"])}
+        assert rows["v-active"]["active"] is True
+        with pytest.raises(ValueError, match="盯盘"):
+            await app.handle("delete_model", dict(symbol="BTC", version="v-active"))
+        with pytest.raises(ValueError, match="历史"):
+            await app.handle("delete_model", dict(symbol="BTC", version="v-history"))
+        with pytest.raises(ValueError, match="历史"):
+            await app.handle("delete_model", dict(symbol="BTC", version="v-signal"))
+
+        # A running job using the version also blocks deletion and directory cleanup.
+        app.jobs.tasks["ETH"] = asyncio.create_task(asyncio.sleep(60))
+        app.jobs.state["train:ETH"] = dict(status="running", version="v-running", strategy="Baseline")
+        try:
+            with pytest.raises(ValueError, match="训练中"):
+                await app.handle("delete_model", dict(symbol="BTC", version="v-running"))
+            assert (tmp_path / "models" / "v-free").is_dir()
+        finally:
+            task = app.jobs.tasks.pop("ETH")
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            app.jobs.state.pop("train:ETH", None)
+
+        app.changes(initial=True)
+        await app.handle("delete_model", dict(symbol="BTC", version="v-free"))
+        assert "v-free" not in [m["version"] for m in store.models(clock["now"])]
+        assert not free_dir.exists()
+        patch = app.changes()
+        assert "models" in patch
+        assert "v-free" not in [m["version"] for m in patch["models"]]
+
+        # Unsafe or missing version paths must never touch anything outside models/.
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep", encoding="utf-8")
+        store.add_model("BTC", "Baseline", "../outside", clock["now"], sample)
+        with pytest.raises(ValueError, match="目录"):
+            await app.handle("delete_model", dict(symbol="BTC", version="../outside"))
+        assert (outside / "keep.txt").read_text(encoding="utf-8") == "keep"
+        with pytest.raises(ValueError, match="找不到"):
+            await app.handle("delete_model", dict(symbol="BTC", version="missing"))
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_deactivate_cancels_pending_or_schedules_sentinel_end_to_end(tmp_path, monkeypatch):
+    base = 100 * STEP_MS
+    clock = {"now": base - 10}
+    monkeypatch.setattr("btc_select.app.now_ms", lambda: clock["now"])
+    app = Desktop(tmp_path)
+    try:
+        store = app.store
+        sample = report()
+        store.add_model("BTC", "Baseline", "v1", base - 20, sample)
+        store.add_model("BTC", "Baseline", "v2", base - 20, sample)
+
+        # A future pending activation is revoked without creating a tombstone.
+        store.activate("BTC", "v1", clock["now"])
+        assert store.models(clock["now"])[0]["pending"] is True
+        app.changes(initial=True)
+        await app.handle("deactivate", dict(symbol="BTC"))
+        assert not [row for row in store.timeline("BTC") if row["version"]]
+        patch = app.changes()
+        assert all(not model["pending"] for model in patch["models"])
+
+        # Activating and deactivating the current model schedules an empty-version tombstone.
+        store.activate("BTC", "v1", clock["now"])
+        clock["now"] = base
+        models = {m["version"]: m for m in store.models(clock["now"])}
+        assert models["v1"]["active"] is True
+        with store.db:
+            store.db.execute(
+                """INSERT INTO signals
+                (symbol,time,side,probability,offline,price,version,atr)
+                VALUES (?,?,?,?,?,?,?,?)""",
+                ("BTC", base, "B", 0.95, 0, 100.0, "v1", 4.0),
+            )
+        assert [s["version"] for s in store.live_signals(base, 70, {"BTC"})] == ["v1"]
+
+        app.changes(initial=True)
+        await app.handle("deactivate", dict(symbol="BTC"))
+        timeline = store.timeline("BTC")
+        assert [row["version"] for row in timeline] == ["v1", ""]
+        assert timeline[-1]["time"] == base + STEP_MS
+        assert timeline[-1]["strategy"] is None and timeline[-1]["report"] is None
+        # The sentinel takes effect only at the next 15-minute close.
+        assert {m["version"]: m for m in store.models(base)}["v1"]["active"] is True
+        assert {m["version"]: m for m in store.models(base)}["v1"]["deletable"] is False
+
+        clock["now"] = base + STEP_MS
+        app.check_boundary(clock["now"])
+        patch = app.changes()
+        assert "models" in patch
+        assert all(not model["active"] for model in patch["models"])
+        after = {m["version"]: m for m in store.models(clock["now"])}
+        assert after["v1"]["active"] is False and after["v1"]["pending"] is False
+        with store.db:
+            store.db.execute(
+                """INSERT INTO signals
+                (symbol,time,side,probability,offline,price,version,atr)
+                VALUES (?,?,?,?,?,?,?,?)""",
+                ("BTC", base + STEP_MS, "B", 0.95, 0, 100.0, "v1", 4.0),
+            )
+        assert store.live_signals(clock["now"], 70, {"BTC"}) == []
+        with pytest.raises(ValueError, match="没有"):
+            await app.handle("deactivate", dict(symbol="BTC"))
+    finally:
+        await app.close()
+
+
+def test_replay_deactivated_interval_uses_baseline_preview_without_alerts(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    df = history(bars=40)
+    ts = close_times(df).tolist()
+    store.add_model("BTC", "Baseline", "v1", ts[0] - 1, report())
+    store.activate("BTC", "v1", ts[0] - 1)  # active at ts[0]
+    store.deactivate("BTC", ts[3] - 1)  # tombstone at ts[3]
+    assert [row["version"] for row in store.timeline("BTC")] == ["v1", ""]
+    predict_calls = []
+    analyze_calls = []
+
+    def fake_predict(frame, symbol, strategy, output):
+        predict_calls.append((strategy, len(frame)))
+        return frame.assign(
+            trend="down",
+            prob_B=0.95,
+            prob_S=0.95,
+            atr_4h=4.0,
+        )
+
+    def fake_analyze(frame, symbol, strategy, *, use_czsc=True, params=None):
+        analyze_calls.append((strategy, use_czsc, len(frame)))
+        return frame.assign(trend="up")
+
+    monkeypatch.setattr("btc_select.training.predict", fake_predict)
+    monkeypatch.setattr("btc_select.strategy.analyze", fake_analyze)
+    cursor, alerts, _ = replay(
+        df,
+        "BTC",
+        tmp_path,
+        store.timeline("BTC"),
+        store.thresholds(),
+        dict(time=0, trend="flat", sent=False),
+        [],
+        ts[5],
+        True,
+    )
+    assert predict_calls and predict_calls[0][0] == store.timeline("BTC")[0]["strategy"]
+    assert alerts and all(alert[1] < ts[3] for alert in alerts)
+    assert analyze_calls == [("Baseline", False, 6)]
+    assert cursor == dict(time=ts[5], trend="up", sent=False)
+    store.db.close()
+
+
+@pytest.mark.asyncio
+async def test_strategy_overwrite_validation_delete_and_builtin_protection(tmp_path):
+    app = Desktop(tmp_path)
+    try:
+        example = Path(__file__).resolve().parents[2] / "examples/ExampleStrategy.py"
+        source = example.read_text(encoding="utf-8")
+        name = await app.handle(
+            "import_strategy",
+            dict(filename="CustomPlugin.py", source=source),
+        )
+        assert name == "CustomPlugin"
+        path = tmp_path / "strategies" / "CustomPlugin.py"
+        assert path.read_text(encoding="utf-8") == source
+        with pytest.raises(ValueError, match="同名"):
+            await app.handle(
+                "import_strategy",
+                dict(filename="CustomPlugin.py", source=source),
+            )
+        with pytest.raises(ValueError, match="Python 策略"):
+            await app.handle(
+                "import_strategy",
+                dict(filename="Baseline.py", source=source, overwrite=True),
+            )
+        # Validation failure during overwrite must leave the existing plugin intact.
+        with pytest.raises(ValueError):
+            await app.handle(
+                "import_strategy",
+                dict(filename="CustomPlugin.py", source="def broken(:\n", overwrite=True),
+            )
+        assert path.read_text(encoding="utf-8") == source
+
+        updated = source + "\n# overwritten safely\n"
+        await app.handle(
+            "import_strategy",
+            dict(filename="CustomPlugin.py", source=updated, overwrite=True),
+        )
+        assert path.read_text(encoding="utf-8") == updated
+        assert sorted(p.name for p in (tmp_path / "strategies").iterdir()) == ["CustomPlugin.py"]
+
+        with pytest.raises(ValueError, match="内置"):
+            await app.handle("delete_strategy", dict(name="Baseline"))
+        with pytest.raises(ValueError, match="名称"):
+            await app.handle("delete_strategy", dict(name="../CustomPlugin"))
+
+        app.jobs.tasks["BTC"] = asyncio.create_task(asyncio.sleep(60))
+        app.jobs.state["train:BTC"] = dict(status="paused", strategy="CustomPlugin")
+        try:
+            with pytest.raises(ValueError, match="训练"):
+                await app.handle("delete_strategy", dict(name="CustomPlugin"))
+            assert path.is_file()
+        finally:
+            task = app.jobs.tasks.pop("BTC")
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            app.jobs.state.pop("train:BTC", None)
+
+        app.changes(initial=True)
+        await app.handle("delete_strategy", dict(name="CustomPlugin"))
+        assert not path.exists()
+        assert app.strategies() == ["Baseline", "Ma144MacdReversal"]
+        patch = app.changes()
+        assert patch["strategies"] == ["Baseline", "Ma144MacdReversal"]
+        assert patch["builtinStrategies"] == ["Baseline", "Ma144MacdReversal"]
+    finally:
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_train_kills_suspended_worker_and_handles_checkpoint(tmp_path):
+    app = Desktop(tmp_path)
+    path = app.history._feather_path("BTC")
+    path.parent.mkdir(parents=True)
+    history().to_feather(path)
+    app.data["BTC"] = {"count": 120, "status": "synced", "progress": 100, "gaps": 0}
+    try:
+        await app.handle(
+            "train",
+            dict(symbol="BTC", strategy="Baseline", trials=100, threads=1),
+        )
+        async with asyncio.timeout(15):
+            while "BTC" not in app.jobs.processes:
+                await asyncio.sleep(0.01)
+        proc = app.jobs.processes["BTC"]
+        await app.handle("pause_train", dict(symbol="BTC"))
+        assert "BTC" in app.jobs.suspended
+        await app.handle("cancel_train", dict(symbol="BTC"))
+        assert "BTC" not in app.jobs.tasks
+        assert "BTC" not in app.jobs.processes
+        assert "BTC" not in app.jobs.manual
+        assert "BTC" not in app.jobs.suspended
+        assert proc.returncode is not None
+        with pytest.raises(psutil.NoSuchProcess):
+            psutil.Process(proc.pid).status()
+        job = app.changes(initial=True)["jobs"]["train:BTC"]
+        assert job["status"] == "interrupted" and job["resumable"] is True
+        version = job["version"]
+        version_dir = tmp_path / "models" / version
+        assert (version_dir / "checkpoint.json").is_file()
+
+        await app.handle("resume_train", dict(symbol="BTC", threads=1))
+        async with asyncio.timeout(15):
+            while "BTC" not in app.jobs.processes:
+                await asyncio.sleep(0.01)
+        proc2 = app.jobs.processes["BTC"]
+        await app.handle("cancel_train", dict(symbol="BTC", discard=True))
+        assert "BTC" not in app.jobs.tasks
+        assert "BTC" not in app.jobs.processes
+        assert proc2.returncode is not None
+        assert not version_dir.exists()
+        assert "train:BTC" not in app.changes(initial=True)["jobs"]
+    finally:
+        await app.close()

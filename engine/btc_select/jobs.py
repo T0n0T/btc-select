@@ -14,9 +14,53 @@ from uuid import uuid4
 
 import psutil
 
+from . import BUILTIN_STRATEGIES
+
+
+CHECKPOINT_FILENAME = "checkpoint.json"
+REPORT_FILENAME = "report.json"
+
 
 def now_ms():
     return time.time_ns() // 1_000_000
+
+
+def _write_checkpoint(output: Path, payload: dict) -> None:
+    text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+    tmp = output / (CHECKPOINT_FILENAME + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, output / CHECKPOINT_FILENAME)
+
+
+def _read_checkpoint(output: Path) -> dict | None:
+    path = output / CHECKPOINT_FILENAME
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _interrupted_job_state(cp: dict, *, status: str = "interrupted", error_message: str | None = None) -> dict:
+    raw_msg = str(cp.get("message") or "").strip()
+    if status == "error":
+        message = error_message or raw_msg or "训练异常，可断点续训"
+    else:
+        detail = f"（{raw_msg}）" if raw_msg else ""
+        message = f"上次训练已中断{detail}，可断点续训"
+    return dict(
+        status=status,
+        progress=float(cp.get("progress") or 0),
+        message=message,
+        version=str(cp["version"]),
+        strategy=str(cp["strategy"]),
+        trials=int(cp["trials"]),
+        threads=int(cp.get("threads") or 1),
+        stage=str(cp.get("stage") or "init"),
+        resumable=True,
+    )
 
 
 def protocol_stream():
@@ -55,9 +99,13 @@ def worker(output, parent, symbol, strategy, trials, threads):
         os.nice(10)
     process.cpu_affinity(sorted(process.cpu_affinity())[-int(threads) :])
 
+    last_value = 0.0
+
     def progress(value, message):
+        nonlocal last_value
+        last_value = float(value)
         print(
-            json.dumps(dict(progress=round(value * 100, 2), message=message)),
+            json.dumps(dict(progress=round(last_value * 100, 2), message=message)),
             file=stream,
         )
 
@@ -72,7 +120,7 @@ def worker(output, parent, symbol, strategy, trials, threads):
         import traceback
 
         traceback.print_exc()
-        progress(0, str(exc) or type(exc).__name__)
+        progress(last_value, str(exc) or type(exc).__name__)
         return 1
     return 0
 
@@ -83,13 +131,63 @@ class Jobs:
         self.store = store
         self.changed = changed
         self.state = {}
+        self.interrupted = {}
         self.processes = {}
         self.windows_groups = {}
         self.tasks = {}
         self.manual = set()
         self.suspended = set()
+        self.cancel_requests = {}
         self.pressure = False
         self.slots = asyncio.Semaphore(2)
+        self._scan_interrupted()
+
+    def _scan_interrupted(self):
+        models_dir = self.root / "models"
+        if not models_dir.is_dir():
+            return
+        latest: dict[str, tuple[float, dict]] = {}
+        for cp_path in models_dir.glob(f"*/{CHECKPOINT_FILENAME}"):
+            model_dir = cp_path.parent
+            if (model_dir / REPORT_FILENAME).is_file():
+                try:
+                    cp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            cp = _read_checkpoint(model_dir)
+            if not cp or cp.get("stage") == "done":
+                continue
+            symbol = str(cp.get("symbol") or "").strip()
+            strategy = str(cp.get("strategy") or "").strip()
+            trials = cp.get("trials")
+            if not symbol or not strategy or not isinstance(trials, (int, float)) or int(trials) < 1:
+                continue
+            if strategy not in BUILTIN_STRATEGIES and not (model_dir / "strategy.py").is_file():
+                continue
+            cp["version"] = model_dir.name
+            cp["trials"] = int(trials)
+            try:
+                stamp = float(cp.get("updated") or cp.get("created") or cp_path.stat().st_mtime * 1000)
+            except OSError:
+                stamp = 0.0
+            prev = latest.get(symbol)
+            if prev is None or stamp > prev[0]:
+                latest[symbol] = (stamp, cp)
+        for symbol, (_, cp) in latest.items():
+            self.interrupted[symbol] = cp
+            self.state["train:" + symbol] = _interrupted_job_state(cp)
+
+    def _discard_interrupted_dir(self, symbol: str) -> bool:
+        cp = self.interrupted.pop(symbol, None)
+        if not cp:
+            return False
+        version = str(cp.get("version") or "")
+        if version:
+            target = self.root / "models" / version
+            if target.is_dir() and not (target / REPORT_FILENAME).is_file():
+                shutil.rmtree(target, ignore_errors=True)
+        return True
 
     def start(self, symbol, strategy, trials, threads):
         if symbol in self.tasks:
@@ -97,14 +195,212 @@ class Jobs:
         if not 1 <= trials <= 1000 or threads < 1:
             raise ValueError("请检查试验次数与线程数")
         threads = min(threads, max(1, len(psutil.Process().cpu_affinity()) - 1))
+        self._discard_interrupted_dir(symbol)
+        version = f"{symbol}-{now_ms()}-{uuid4().hex[:6]}"
+        output = self.root / "models" / version
+        output.mkdir(parents=True)
+        if strategy not in BUILTIN_STRATEGIES:
+            shutil.copyfile(self.root / "strategies" / (strategy + ".py"), output / "strategy.py")
+        created = now_ms()
+        init_msg = f"等待训练资源，最多 {threads} 个 CPU 线程"
+        _write_checkpoint(
+            output,
+            dict(
+                schema_version=1,
+                version=version,
+                symbol=symbol,
+                strategy=strategy,
+                trials=int(trials),
+                threads=int(threads),
+                created=created,
+                updated=created,
+                stage="init",
+                progress=0,
+                message=init_msg,
+            ),
+        )
         job = dict(
             status="running",
             progress=0,
-            message=f"等待训练资源，最多 {threads} 个 CPU 线程",
+            message=init_msg,
+            version=version,
+            strategy=strategy,
+            trials=int(trials),
+            threads=int(threads),
+            stage="init",
+            resumable=False,
         )
         self.state["train:" + symbol] = job
-        self.tasks[symbol] = asyncio.create_task(self.run(symbol, strategy, trials, threads, job))
+        self.tasks[symbol] = asyncio.create_task(
+            self.run(symbol, strategy, version, trials, threads, job, resume=False)
+        )
         self.changed("jobs")
+
+    def resume_interrupted(self, symbol, threads=None):
+        if symbol in self.tasks:
+            raise ValueError("该合约已有训练任务")
+        cp = self.interrupted.get(symbol)
+        if not cp:
+            raise ValueError("找不到可续训的断点任务")
+        version = str(cp["version"])
+        output = self.root / "models" / version
+        if not (output / CHECKPOINT_FILENAME).is_file() or (output / REPORT_FILENAME).is_file():
+            self.interrupted.pop(symbol, None)
+            self.state.pop("train:" + symbol, None)
+            self.changed("jobs")
+            raise ValueError("断点文件已失效，请重新发起训练")
+        strategy = str(cp["strategy"])
+        if strategy not in BUILTIN_STRATEGIES and not (output / "strategy.py").is_file():
+            raise ValueError("断点对应的策略文件缺失，请放弃断点后重新训练")
+        trials = int(cp["trials"])
+        req_threads = int(cp.get("threads") or 1) if threads is None else int(threads)
+        if req_threads < 1:
+            raise ValueError("请检查试验次数与线程数")
+        use_threads = min(req_threads, max(1, len(psutil.Process().cpu_affinity()) - 1))
+        self.interrupted.pop(symbol, None)
+        job = dict(
+            status="running",
+            progress=float(cp.get("progress") or 0),
+            message=f"正在恢复断点续训，最多 {use_threads} 个 CPU 线程",
+            version=version,
+            strategy=strategy,
+            trials=trials,
+            threads=use_threads,
+            stage=str(cp.get("stage") or "init"),
+            resumable=False,
+        )
+        self.state["train:" + symbol] = job
+        self.tasks[symbol] = asyncio.create_task(
+            self.run(symbol, strategy, version, trials, use_threads, job, resume=True)
+        )
+        self.changed("jobs")
+
+    def discard(self, symbol, *, quiet=False):
+        if symbol in self.tasks:
+            if quiet:
+                return
+            raise ValueError("训练正在进行中，无法放弃断点")
+        removed = self._discard_interrupted_dir(symbol)
+        key = "train:" + symbol
+        existing = self.state.get(key)
+        cleared = False
+        if existing and existing.get("status") in ("interrupted", "error"):
+            self.state.pop(key, None)
+            cleared = True
+            self.changed("jobs")
+        if not removed and not cleared and not quiet:
+            raise ValueError("没有可放弃的训练断点")
+
+    def _cleanup_job(self, symbol):
+        self.manual.discard(symbol)
+        self.suspended.discard(symbol)
+        self.processes.pop(symbol, None)
+        group = self.windows_groups.pop(symbol, None)
+        if group is not None:
+            try:
+                close = getattr(group, "Close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
+        self.tasks.pop(symbol, None)
+
+    def _apply_cancel(self, symbol, output, job, discard):
+        if discard or not output.is_dir():
+            self.interrupted.pop(symbol, None)
+            if not (output / REPORT_FILENAME).is_file():
+                shutil.rmtree(output, ignore_errors=True)
+        if discard:
+            self.state.pop("train:" + symbol, None)
+            return
+        checkpoint = _read_checkpoint(output)
+        if (
+            checkpoint is not None
+            and checkpoint.get("stage") != "done"
+            and not (output / REPORT_FILENAME).is_file()
+        ):
+            checkpoint["version"] = output.name
+            self.interrupted[symbol] = checkpoint
+            job.update(_interrupted_job_state(checkpoint))
+            job.update(
+                status="interrupted",
+                message="训练已手动停止，断点已保留，可继续续训",
+                resumable=True,
+            )
+        else:
+            job.update(status="interrupted", message="训练已手动停止", resumable=False)
+
+    async def _terminate_process(self, symbol, proc):
+        pid = proc.pid
+        if symbol in self.suspended:
+            try:
+                psutil.Process(pid).resume()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+            self.suspended.discard(symbol)
+        try:
+            parent = psutil.Process(pid)
+            for child in parent.children(recursive=True):
+                try:
+                    if child.status() == psutil.STATUS_STOPPED:
+                        child.resume()
+                    child.kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+        group = self.windows_groups.pop(symbol, None)
+        if group is not None:
+            try:
+                close = getattr(group, "Close", None)
+                if callable(close):
+                    close()
+            except Exception:
+                pass
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
+
+    async def cancel(self, symbol, discard=False):
+        task = self.tasks.get(symbol)
+        if task is None:
+            raise ValueError("找不到正在运行的训练任务")
+        self.cancel_requests[symbol] = bool(discard)
+        self.manual.discard(symbol)
+        proc = self.processes.get(symbol)
+        if proc is not None and proc.returncode is None:
+            await self._terminate_process(symbol, proc)
+        elif not task.done():
+            task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=10)
+        except asyncio.CancelledError:
+            pass
+        except asyncio.TimeoutError:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        # A task cancelled before its coroutine starts never runs its finally block.
+        if self.cancel_requests.pop(symbol, None) is not None:
+            job = self.state.get("train:" + symbol, {})
+            version = str(job.get("version") or "")
+            if version:
+                self._apply_cancel(
+                    symbol,
+                    self.root / "models" / version,
+                    job,
+                    bool(discard),
+                )
+            else:
+                self.state.pop("train:" + symbol, None)
+            self._cleanup_job(symbol)
+            self.changed("jobs")
 
     def pause(self, symbol, paused):
         if symbol not in self.tasks:
@@ -144,20 +440,21 @@ class Jobs:
             for symbol in self.tasks:
                 self.apply_pause(symbol)
 
-    async def run(self, symbol, name, trials, threads, job):
-        version = f"{symbol}-{now_ms()}-{uuid4().hex[:6]}"
+    async def run(self, symbol, name, version, trials, threads, job, *, resume=False):
         output = self.root / "models" / version
         try:
-            output.mkdir(parents=True)
-            strategy = name
-            if name != "Baseline":
-                strategy = str(output / "strategy.py")
-                shutil.copyfile(self.root / "strategies" / (name + ".py"), strategy)
+            strategy = name if name in BUILTIN_STRATEGIES else str(output / "strategy.py")
             async with self.slots:
                 while symbol in self.manual or self.pressure:
                     self.apply_pause(symbol)
                     await asyncio.sleep(0.25)
-                job.update(message=f"初始化 FreqAI · {threads} 线程")
+                job.update(
+                    message=(
+                        f"恢复 FreqAI 断点续训 · {threads} 线程"
+                        if resume
+                        else f"初始化 FreqAI · {threads} 线程"
+                    )
+                )
                 self.changed("jobs")
                 env = {
                     **os.environ,
@@ -166,7 +463,10 @@ class Jobs:
                     "POLARS_MAX_THREADS": str(threads),
                     "RAYON_NUM_THREADS": str(threads),
                 }
-                with (output / "train.log").open("w", encoding="utf-8") as log:
+                log_mode = "a" if resume else "w"
+                with (output / "train.log").open(log_mode, encoding="utf-8") as log:
+                    if resume:
+                        print(f"\n--- Resume training ({now_ms()}) ---", file=log, flush=True)
                     proc = await asyncio.create_subprocess_exec(
                         sys.executable,
                         "-m",
@@ -195,26 +495,50 @@ class Jobs:
                         print(msg["message"], file=log, flush=True)
                     if await proc.wait():
                         raise RuntimeError(job["message"] + " · 详见 " + str(output / "train.log"))
-                report = json.loads((output / "report.json").read_text(encoding="utf-8"))
+                report = json.loads((output / REPORT_FILENAME).read_text(encoding="utf-8"))
                 self.store.add_model(symbol, name, version, now_ms(), report)
+                self.interrupted.pop(symbol, None)
                 self.changed("models")
                 job.update(
                     status="done",
                     progress=100,
                     message="报告已生成，请查看各方向的验收结果",
+                    stage="done",
+                    resumable=False,
                 )
+        except asyncio.CancelledError:
+            if symbol not in self.cancel_requests:
+                raise
+            self._apply_cancel(symbol, output, job, bool(self.cancel_requests[symbol]))
         except Exception as exc:
-            job.update(status="error", message=str(exc))
+            if symbol in self.cancel_requests:
+                self._apply_cancel(symbol, output, job, bool(self.cancel_requests[symbol]))
+            else:
+                cp = _read_checkpoint(output)
+                if (
+                    cp is not None
+                    and not (output / REPORT_FILENAME).is_file()
+                    and cp.get("stage") != "done"
+                ):
+                    cp["version"] = version
+                    self.interrupted[symbol] = cp
+                    job.update(_interrupted_job_state(cp, status="error", error_message=str(exc)))
+                else:
+                    job.update(status="error", message=str(exc), resumable=False)
         finally:
+            self.cancel_requests.pop(symbol, None)
             self.changed("jobs")
-            proc = self.processes.pop(symbol, None)
+            proc = self.processes.get(symbol)
             if proc and proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-            self.manual.discard(symbol)
-            self.suspended.discard(symbol)
-            self.windows_groups.pop(symbol, None)
-            self.tasks.pop(symbol, None)
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            self._cleanup_job(symbol)
 
 
 if __name__ == "__main__":

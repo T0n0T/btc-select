@@ -14,8 +14,9 @@ ONE_YEAR = pd.Timedelta(days=365)
 THREE_MONTHS = pd.Timedelta(days=90)
 PURGE_WINDOW = pd.Timedelta(hours=24)
 
-TIERS: tuple[str, ...] = ("60", "65", "70", "75", "80")
+TIERS: tuple[str, ...] = ("50", "55", "60", "65", "70", "75", "80")
 DEFAULT_TIER = "70"
+WAVE_DEFAULT_TIER = "50"
 MIN_ALERTS_PASS = 30
 MIN_WILSON_LOW = 0.50
 
@@ -85,8 +86,9 @@ def normalize_ohlcv_frame(frame: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def empty_side_metrics() -> dict[str, dict[str, Any]]:
+def empty_side_metrics(acceptance_mode: str = "standard") -> dict[str, dict[str, Any]]:
     """Return zeroed tier metrics matching signals.evaluate schema."""
+    min_alerts = 8 if acceptance_mode == "wave" else MIN_ALERTS_PASS
     return {
         tier: {
             "hits": 0,
@@ -95,14 +97,24 @@ def empty_side_metrics() -> dict[str, dict[str, Any]]:
             "low": 0.0,
             "high": 0.0,
             "passed": False,
+            "min_alerts": min_alerts,
+            "acceptance_mode": acceptance_mode,
+            "avg_return": None,
+            "total_return": None,
+            "rr": None,
+            "profit_factor": None,
+            "max_drawdown": None,
         }
         for tier in TIERS
     }
 
 
-def empty_metrics() -> dict[str, dict[str, dict[str, Any]]]:
+def empty_metrics(acceptance_mode: str = "standard") -> dict[str, dict[str, dict[str, Any]]]:
     """Return empty B/S tier metrics matching signals.evaluate schema."""
-    return {"B": empty_side_metrics(), "S": empty_side_metrics()}
+    return {
+        "B": empty_side_metrics(acceptance_mode),
+        "S": empty_side_metrics(acceptance_mode),
+    }
 
 
 def compute_brier(y_true: np.ndarray, y_prob: np.ndarray) -> float | None:
@@ -271,40 +283,139 @@ def merge_and_evaluate(
     return evaluate_fn(merged)
 
 
+def _score_wave_side_metrics(
+    side_metrics: dict[str, dict[str, Any]],
+    *,
+    brier: float | None = None,
+    tier: str = WAVE_DEFAULT_TIER,
+) -> float:
+    """Rank rolling-validation performance for low-frequency wave strategies by fee-adjusted PnL + edge."""
+    m = side_metrics.get(tier, {})
+    m55 = side_metrics.get("55", {})
+    total = int(m.get("total", 0))
+    rate = float(m.get("rate", 0.0))
+    raw_avg = m.get("avg_return")
+    avg_ret = float(raw_avg) if (raw_avg is not None and math.isfinite(float(raw_avg))) else None
+    raw_pf = m.get("profit_factor")
+    if raw_pf is not None and math.isfinite(float(raw_pf)):
+        pf = min(float(raw_pf), 3.0)
+    else:
+        pf = 2.0 if (avg_ret is not None and avg_ret > 0.0 and total > 0) else 0.0
+
+    # Small bonus if 55% tier also maintains positive expectancy with meaningful alerts.
+    t55 = int(m55.get("total", 0))
+    a55 = m55.get("avg_return")
+    bonus_55 = 0.0
+    if t55 >= 15 and a55 is not None and math.isfinite(float(a55)) and float(a55) > 0.0:
+        bonus_55 = min(float(a55) * 100.0, 2.0) * 5.0
+
+    brier_val = min(max(float(brier), 0.0), 0.5) if (brier is not None and math.isfinite(brier)) else None
+    target_alerts = MIN_ALERTS_PASS
+    tier_rate = int(tier) / 100.0
+
+    if total >= target_alerts and avg_ret is not None and avg_ret > 0.0 and rate >= tier_rate:
+        # Band 1: full sample sufficiency, hits target win rate, and positive fee-adjusted expectancy.
+        base = (
+            200.0
+            + min(avg_ret * 100.0, 5.0) * 20.0
+            + (rate - tier_rate) * 100.0
+            + pf * 10.0
+            + 0.05 * min(total, 120)
+            + bonus_55
+        )
+        brier_weight = 2.0
+    elif total >= target_alerts and avg_ret is not None and avg_ret > 0.0:
+        # Band 2: >=30 alerts with positive net expectancy via favorable R:R even if rate slightly < tier.
+        base = (
+            120.0
+            + min(avg_ret * 100.0, 5.0) * 25.0
+            + (rate - 0.45) * 60.0
+            + pf * 8.0
+            + 0.03 * min(total, 120)
+            + bonus_55
+        )
+        brier_weight = 4.0
+    elif total >= 10 and avg_ret is not None and avg_ret > 0.0:
+        # Band 3: positive net expectancy with partial sample coverage.
+        credibility = total / float(target_alerts)
+        base = (
+            40.0
+            + credibility * (min(avg_ret * 100.0, 4.0) * 20.0 + pf * 6.0)
+            - 0.8 * float(target_alerts - total)
+        )
+        brier_weight = 8.0
+    elif total < 10:
+        # Band 4: too few alerts at target tier; prefer better calibration (lower Brier).
+        base = -25.0 + 0.5 * total
+        brier_weight = 12.0
+    else:
+        # Band 5: >=10 alerts with negative fee-adjusted expectancy.
+        neg_pct = max(avg_ret * 100.0, -5.0) if avg_ret is not None else -1.0
+        base = -35.0 + neg_pct * 15.0 + min(0.0, (rate - 0.45) * 40.0)
+        brier_weight = 10.0
+
+    if brier_val is not None:
+        base -= brier_weight * brier_val
+    return float(base)
+
+
 def score_side_metrics(
     side_metrics: dict[str, dict[str, Any]],
     *,
     num_folds: int,
     brier: float | None = None,
     tier: str = DEFAULT_TIER,
+    acceptance_mode: str = "standard",
 ) -> float:
-    """Compute scalar ranking score following Spec 5.3: sufficiency -> hit rate -> count/calibration."""
+    """Rank rolling-validation performance: passed -> viable>=30 -> positive-edge -> honest-zero -> overconfident."""
+    if acceptance_mode == "wave":
+        return _score_wave_side_metrics(side_metrics, brier=brier, tier=tier)
     m = side_metrics.get(tier, {})
     m60 = side_metrics.get("60", {})
     hits = int(m.get("hits", 0))
     total = int(m.get("total", 0))
     rate = float(m.get("rate", 0.0))
     low = float(m.get("low", 0.0))
+    passed = bool(m.get("passed", False))
 
     total_60 = int(m60.get("total", 0))
     rate_60 = float(m60.get("rate", 0.0))
 
     # The same minimum applies whether the study has one fold or many.
     target_alerts = MIN_ALERTS_PASS
+    brier_val = min(max(float(brier), 0.0), 0.5) if (brier is not None and math.isfinite(brier)) else None
 
-    if total >= target_alerts:
-        # Even a 0.5 percentage point improvement wins over all tie-breakers.
-        base = 100.0 + rate * 100.0 + low * 0.10 + 0.001 * min(total, 200)
-    elif total > 0:
+    if passed:
+        # Band 1: fully passes sample-count, tier hit-rate, and Wilson lower-bound acceptance.
+        # Even a 0.5 percentage point hit-rate improvement wins over all tie-breakers.
+        base = 200.0 + rate * 100.0 + low * 0.50 + 0.002 * min(total, 200)
+        brier_weight = 0.25
+    elif total >= target_alerts and rate >= MIN_WILSON_LOW:
+        # Band 2: sufficient alerts with genuine positive edge (>= 50%), below full tier acceptance.
+        base = 80.0 + rate * 100.0 + low * 5.0 + 0.01 * min(total, 200)
+        brier_weight = 2.0
+    elif total > 0 and rate >= MIN_WILSON_LOW:
+        # Band 3: positive edge (>= 50%) but fewer than 30 alerts; shrink small-sample rate.
         shortfall = float(target_alerts - total)
-        base = -shortfall + rate * 10.0 + low * 2.0 + 0.02 * hits
-    elif total_60 > 0:
-        base = -float(target_alerts) - 5.0 + rate_60 * 2.0 + 0.01 * total_60
+        credibility = min(total, 15) / 15.0
+        base = 20.0 + credibility * (rate - MIN_WILSON_LOW) * 30.0 + low * 25.0 - 0.8 * shortfall
+        brier_weight = 10.0
+    elif total == 0:
+        # Band 4: conservative/honest zero alerts at target tier (better than sub-50% false alarms).
+        if total_60 > 0 and rate_60 >= MIN_WILSON_LOW:
+            base = -15.0 + (rate_60 - MIN_WILSON_LOW) * 20.0 + 0.05 * min(total_60, 60)
+        else:
+            base = -25.0
+        brier_weight = 10.0
     else:
-        base = -float(target_alerts) - 20.0
+        # Band 5: overconfident sub-50% alerts at target tier; penalize rate deficit and misses.
+        misses = max(0, total - hits)
+        deficit = MIN_WILSON_LOW - rate
+        base = -35.0 - deficit * 60.0 - 0.4 * min(misses, 50)
+        brier_weight = 10.0
 
-    if brier is not None and math.isfinite(brier):
-        base -= 0.10 * brier
+    if brier_val is not None:
+        base -= brier_weight * brier_val
     return float(base)
 
 
@@ -315,6 +426,7 @@ def score_joint_metrics(
     num_folds: int,
     brier_by_side: dict[str, float | None] | None = None,
     tier: str = DEFAULT_TIER,
+    acceptance_mode: str = "standard",
 ) -> float:
     """Aggregate Spec 5.3 optimization scores across active sides."""
     if not active_sides:
@@ -326,6 +438,7 @@ def score_joint_metrics(
             num_folds=num_folds,
             brier=brier_map.get(side),
             tier=tier,
+            acceptance_mode=acceptance_mode,
         )
         for side in active_sides
     ]

@@ -17,6 +17,7 @@ from freqtrade.enums import CandleType, RunMode
 from freqtrade.strategy import IStrategy, IntParameter
 from freqtrade.strategy.parameters import BaseParameter
 
+from . import BUILTIN_STRATEGIES
 from .candles import aggregate
 from .features import (
     STEP_1D,
@@ -28,6 +29,8 @@ from .features import (
     compute_czsc_timeframe_features,
     validate_ohlcv_frame,
 )
+from .ma144_strategy import Ma144MacdReversal
+from .signals import LABEL_SPECS, LABEL_VERSION
 
 VALID_TRENDS: frozenset[str] = frozenset({"up", "down", "flat"})
 _DEFAULT_PAIR_QUOTE = "USDT"
@@ -314,6 +317,13 @@ class Baseline(IStrategy):
         return dataframe
 
 
+BUILTIN_STRATEGY_CLASSES: dict[str, type[IStrategy]] = {
+    "Baseline": Baseline,
+    "Ma144MacdReversal": Ma144MacdReversal,
+}
+assert set(BUILTIN_STRATEGY_CLASSES) == set(BUILTIN_STRATEGIES)
+
+
 def _load_strategy_class(path: str) -> type[IStrategy]:
     """Load and validate an IStrategy v3 class from an absolute .py file path."""
     if not isinstance(path, str) or not path.strip():
@@ -460,12 +470,38 @@ def _extract_param_space(cls: type[IStrategy]) -> dict[str, tuple[int, int]]:
     return space
 
 
+def _resolve_strategy_class(strategy: str) -> type[IStrategy]:
+    if strategy in BUILTIN_STRATEGY_CLASSES:
+        return BUILTIN_STRATEGY_CLASSES[strategy]
+    return _load_strategy_class(strategy)
+
+
 def param_space(strategy: str) -> dict[str, tuple[int, int]]:
-    """Return Optuna integer hyperparameter bounds for 'Baseline' or a validated strategy file."""
-    if strategy == "Baseline":
-        return _extract_param_space(Baseline)
-    cls = _load_strategy_class(strategy)
-    return _extract_param_space(cls)
+    """Return Optuna integer hyperparameter bounds for a built-in strategy or validated strategy file."""
+    return _extract_param_space(_resolve_strategy_class(strategy))
+
+
+def default_params(strategy: str) -> dict[str, int]:
+    """Return default values for all optimizable IntParameters on a strategy class."""
+    cls = _resolve_strategy_class(strategy)
+    defaults: dict[str, int] = {}
+    for attr_name in dir(cls):
+        if attr_name.startswith("__"):
+            continue
+        attr = getattr(cls, attr_name, None)
+        if isinstance(attr, IntParameter) and getattr(attr, "optimize", True):
+            defaults[attr_name] = int(attr.value)
+    return defaults
+
+
+def strategy_label_mode(strategy: str) -> str:
+    """Return validated label mode declared by a strategy class (defaults to standard 24h label)."""
+    try:
+        cls = _resolve_strategy_class(strategy)
+    except ValueError:
+        return LABEL_VERSION
+    mode = getattr(cls, "btc_select_label_mode", LABEL_VERSION)
+    return str(mode) if isinstance(mode, str) and mode in LABEL_SPECS else LABEL_VERSION
 
 
 def validate_strategy(path: str) -> None:
@@ -566,8 +602,8 @@ def analyze(
     pair = _normalize_pair(symbol)
     metadata = {"pair": pair}
 
-    if strategy == "Baseline":
-        cls: type[IStrategy] = Baseline
+    if strategy in BUILTIN_STRATEGY_CLASSES:
+        cls: type[IStrategy] = BUILTIN_STRATEGY_CLASSES[strategy]
     else:
         cls = _load_strategy_class(strategy)
 

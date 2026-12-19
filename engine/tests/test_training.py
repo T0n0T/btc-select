@@ -276,7 +276,9 @@ def test_independent_side_training_and_single_side_insufficient(tmp_path: Path, 
     assert report["metrics"]["S"]["70"]["passed"] is False
 
     # Model files exist and predict() scores B candidates in [0, 1] while S stays NaN.
-    assert (out_dir / "side_B" / "calibrator.joblib").is_file()
+    assert (out_dir / "side_B" / "inference.json").is_file()
+    assert (out_dir / "side_B" / "model.json").is_file()
+    assert not list(out_dir.rglob("*.joblib")) and not list(out_dir.rglob("*.pkl"))
     sealed_slice = frame.tail(365 * 96).reset_index(drop=True)
     scored = predict(sealed_slice, "BTC/USDT:USDT", "Baseline", out_dir)
     assert list(scored.index) == list(range(len(sealed_slice)))
@@ -468,3 +470,264 @@ class CustomReversal(IStrategy):
     scored = predict(frame.tail(1000).reset_index(drop=True), "ETH-USDT-SWAP", str(strat_file), out_dir)
     assert scored.loc[scored["enter_long"].eq(1), "prob_B"].between(0.0, 1.0).all()
     assert scored.loc[scored["enter_short"].eq(1), "prob_S"].between(0.0, 1.0).all()
+
+
+def test_resume_from_optuna_sqlite_and_frozen_cutoff(tmp_path: Path, monkeypatch):
+    """Interrupted Optuna search resumes in isolated optuna.sqlite3 with frozen data range."""
+    import optuna
+    import pytest
+
+    _install_fast_mock_strategy(monkeypatch, sparse_s=False, czsc_helps=True)
+    frame_full = _make_structured_ohlcv(days=922)
+    frame_v1 = frame_full.iloc[:-192].reset_index(drop=True)  # 920 days
+    out_dir = tmp_path / "v_resume_optuna"
+
+    real_run_pair = training_mod._run_rolling_pair
+    optuna_calls = {"count": 0, "fail_once": True}
+
+    def flaky_run_pair(*args, **kwargs):
+        optuna_calls["count"] += 1
+        if optuna_calls["fail_once"] and optuna_calls["count"] == 2:
+            optuna_calls["fail_once"] = False
+            raise RuntimeError("simulated crash during trial 2")
+        return real_run_pair(*args, **kwargs)
+
+    monkeypatch.setattr(training_mod, "_run_rolling_pair", flaky_run_pair)
+
+    with pytest.raises(RuntimeError, match="simulated crash during trial 2"):
+        train(
+            frame_v1,
+            symbol="BTC/USDT:USDT",
+            strategy="Baseline",
+            output=out_dir,
+            trials=3,
+            threads=1,
+            progress=lambda p, m: None,
+        )
+
+    assert (out_dir / training_mod.OPTUNA_DB_FILENAME).is_file()
+    assert (out_dir / training_mod.CHECKPOINT_FILENAME).is_file()
+    assert not (out_dir / training_mod.REPORT_FILENAME).is_file()
+
+    # Simulate a leftover RUNNING trial from an abrupt process kill.
+    storage = training_mod._open_optuna_storage(out_dir)
+    try:
+        study = optuna.load_study(study_name="strategy_search", storage=storage)
+        stale = study.ask()
+        stale.suggest_int("strategy__vol_gate", 100, 300)
+        stale.suggest_int("strategy__body_scale", 1, 3)
+        completed_before = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+        assert len(completed_before) == 1
+    finally:
+        training_mod._dispose_optuna_storage(storage)
+
+    # Resume with 2 extra days appended: frozen cutoff must pin data_range.end to frame_v1.
+    events: list[tuple[float, str]] = []
+    report = train(
+        frame_full,
+        symbol="BTC/USDT:USDT",
+        strategy="Baseline",
+        output=out_dir,
+        trials=3,
+        threads=1,
+        progress=lambda p, m: events.append((p, m)),
+    )
+
+    assert not (out_dir / training_mod.CHECKPOINT_FILENAME).is_file()
+    assert (out_dir / training_mod.REPORT_FILENAME).is_file()
+    assert report["selection"]["optuna_trials_completed"] == 3
+    assert report["data_range"]["total_bars"] == len(frame_v1)
+    assert pd.Timestamp(report["data_range"]["end"]) == frame_v1["date"].iloc[-1]
+    pcts = [p for p, _ in events]
+    assert pcts == sorted(pcts)
+    assert pcts[-1] == 1.0
+
+    storage = training_mod._open_optuna_storage(out_dir)
+    try:
+        study = optuna.load_study(study_name="strategy_search", storage=storage)
+        complete_trials = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+        running_trials = [t for t in study.trials if t.state == optuna.trial.TrialState.RUNNING]
+        assert len(complete_trials) == 3
+        assert len(running_trials) == 0
+    finally:
+        training_mod._dispose_optuna_storage(storage)
+
+
+def test_resume_mid_final_fit_reuses_completed_stages_and_side_b(tmp_path: Path, monkeypatch):
+    """Crash after fitting side_B resumes without re-running Optuna/windows/CZSC/folds/side_B."""
+    import pytest
+
+    _install_fast_mock_strategy(monkeypatch, sparse_s=False, czsc_helps=True)
+    frame = _make_structured_ohlcv(days=920)
+    out_dir = tmp_path / "v_resume_stage6"
+
+    real_fit_side = training_mod._fit_and_calibrate_side
+    fail_state = {"armed": True}
+
+    def fail_on_final_s(*args, **kwargs):
+        if fail_state["armed"] and kwargs.get("side") == "S" and kwargs.get("save_dir") is not None:
+            fail_state["armed"] = False
+            raise RuntimeError("simulated crash during final side_S")
+        return real_fit_side(*args, **kwargs)
+
+    monkeypatch.setattr(training_mod, "_fit_and_calibrate_side", fail_on_final_s)
+
+    with pytest.raises(RuntimeError, match="simulated crash during final side_S"):
+        train(
+            frame,
+            symbol="BTC/USDT:USDT",
+            strategy="Baseline",
+            output=out_dir,
+            trials=2,
+            threads=1,
+            progress=lambda p, m: None,
+        )
+
+    assert (out_dir / "side_B" / "inference.json").is_file()
+    cp = json.loads((out_dir / training_mod.CHECKPOINT_FILENAME).read_text(encoding="utf-8"))
+    assert cp["strategy_search"]["done"] is True
+    assert cp["window_comparison"]["done"] is True
+    assert cp["czsc_comparison"]["done"] is True
+    assert cp["xgb_refinement"]["done"] is True
+    assert cp["rolling_folds"]["done"] is True
+    assert cp["final_models"]["B"]["done"] is True
+
+    # Ensure earlier stages are never re-executed on resume.
+    def _must_not_run(*args, **kwargs):
+        raise AssertionError("Completed checkpoint stage should not re-execute on resume")
+
+    monkeypatch.setattr(training_mod, "_run_optuna_strategy_search", _must_not_run)
+    monkeypatch.setattr(training_mod, "_compare_windows", _must_not_run)
+    monkeypatch.setattr(training_mod, "_compare_czsc", _must_not_run)
+    monkeypatch.setattr(training_mod, "_refine_xgb_per_side", _must_not_run)
+    monkeypatch.setattr(training_mod, "_collect_rolling_folds", _must_not_run)
+
+    fitted_final_sides: list[str] = []
+
+    def track_final_fit(*args, **kwargs):
+        if kwargs.get("save_dir") is not None:
+            fitted_final_sides.append(str(kwargs.get("side")))
+        return real_fit_side(*args, **kwargs)
+
+    monkeypatch.setattr(training_mod, "_fit_and_calibrate_side", track_final_fit)
+
+    report = train(
+        frame,
+        symbol="BTC/USDT:USDT",
+        strategy="Baseline",
+        output=out_dir,
+        trials=2,
+        threads=1,
+        progress=lambda p, m: None,
+    )
+
+    assert fitted_final_sides == ["S"]
+    assert not (out_dir / training_mod.CHECKPOINT_FILENAME).is_file()
+    assert report["sides"]["B"]["status"] == "trained"
+    assert report["sides"]["S"]["status"] == "trained"
+
+    scored = predict(frame.tail(1500).reset_index(drop=True), "BTC/USDT:USDT", "Baseline", out_dir)
+    assert scored.loc[scored["enter_long"].eq(1), "prob_B"].between(0.0, 1.0).all()
+    assert scored.loc[scored["enter_short"].eq(1), "prob_S"].between(0.0, 1.0).all()
+
+
+def test_resume_rejects_mismatched_history_cutoff(tmp_path: Path, monkeypatch):
+    import pytest
+
+    _install_fast_mock_strategy(monkeypatch)
+    frame = _make_structured_ohlcv(days=920)
+    out_dir = tmp_path / "v_mismatch"
+    out_dir.mkdir(parents=True)
+    (out_dir / training_mod.CHECKPOINT_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "version": out_dir.name,
+                "symbol": "BTC",
+                "strategy": "Baseline",
+                "trials": 1,
+                "threads": 1,
+                "stage": "optuna_strategy",
+                "data_cutoff": {
+                    "start": frame["date"].iloc[0].isoformat(),
+                    "end": frame["date"].iloc[-1].isoformat(),
+                    "total_bars": len(frame),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="数据范围不一致"):
+        train(
+            frame.iloc[:-10].reset_index(drop=True),
+            symbol="BTC/USDT:USDT",
+            strategy="Baseline",
+            output=out_dir,
+            trials=1,
+            threads=1,
+            progress=lambda p, m: None,
+        )
+
+
+def test_monotonic_platt_calibrator_never_inverts_ranking():
+    cal = training_mod._MonotonicPlattCalibrator()
+    # Deliberately anti-correlated small calibration labels that would flip unconstrained Platt scaling.
+    p_raw = np.linspace(0.15, 0.85, 24)
+    y_anti = np.array([1] * 12 + [0] * 12, dtype=np.float64)
+    cal.fit_from_probs(p_raw, y_anti)
+    assert cal.slope >= 0.20
+    p_out = cal.transform_probs(p_raw)
+    assert np.all(np.diff(p_out) > 0.0)
+
+
+def test_sparse_calendar_cal_uses_purged_oof_calibration(tmp_path: Path):
+    """Verify low-frequency candidates fall back to purged OOF calibration instead of failing."""
+    n = 1600
+    dates = pd.date_range("2024-01-01", periods=n, freq="15min", tz="UTC")
+    rng = np.random.default_rng(7)
+    df = pd.DataFrame(
+        {
+            "date": dates,
+            "open": 100.0,
+            "high": 101.0,
+            "low": 99.0,
+            "close": 100.0,
+            "volume": 10.0,
+            "trend": "down",
+            "enter_long": 0,
+            "enter_short": 0,
+            "%feat_a": rng.normal(size=n),
+            "%feat_b": rng.normal(size=n),
+            "label_B": np.nan,
+            "label_S": np.nan,
+        }
+    )
+    # Plant 40 sparse B candidates across first 1200 bars, only 3 in last 300 bars (calendar cal sparse).
+    cand_idxs = np.linspace(20, 1180, 37, dtype=int).tolist() + [1300, 1400, 1500]
+    df.loc[cand_idxs, "enter_long"] = 1
+    df.loc[cand_idxs, "label_B"] = [1.0 if df.loc[i, "%feat_a"] > 0 else 0.0 for i in cand_idxs]
+
+    fit_df = df.iloc[:1200].reset_index(drop=True)
+    cal_df = df.iloc[1200:].reset_index(drop=True)  # only 3 candidates -> below MIN_CAL_SAMPLES=8
+
+    bundle, info = training_mod._fit_and_calibrate_side(
+        fit_df,
+        cal_df,
+        side="B",
+        pair="BTC/USDT",
+        feature_cols=["%feat_a", "%feat_b"],
+        xgb_params=training_mod.WAVE_DEFAULT_XGB_PARAMS,
+        threads=1,
+        work_dir=tmp_path / "work",
+        save_dir=tmp_path / "save",
+        full_train_df=df,
+        purge_hours=24,
+    )
+    assert bundle is not None
+    assert info["status"] == "trained"
+    assert info["calibration_mode"] == "purged_oof"
+    assert info["calibration_slope"] >= 0.20
+    assert info["calibration_samples"] >= 20
+    probs = training_mod._score_candidates_with_bundle(df, "B", bundle)
+    assert np.isfinite(probs[cand_idxs]).all()

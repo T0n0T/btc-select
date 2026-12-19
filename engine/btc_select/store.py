@@ -78,22 +78,152 @@ class Store:
                 ),
             )
 
+    def get_model(self, symbol, version):
+        row = self.db.execute(
+            """SELECT version, symbol, strategy, created, report
+            FROM models WHERE symbol=? AND version=?""",
+            (symbol, version),
+        ).fetchone()
+        return {**row, "report": json.loads(row["report"])} if row else None
+
+    def get_model_by_version(self, version):
+        row = self.db.execute(
+            """SELECT version, symbol, strategy, created, report
+            FROM models WHERE version=?""",
+            (version,),
+        ).fetchone()
+        return {**row, "report": json.loads(row["report"])} if row else None
+
     def models(self, now):
         rows = self.db.execute(
             """
             WITH latest AS (
                 SELECT symbol, MAX(time) AS time FROM activations WHERE time<=? GROUP BY symbol
             ), active AS (
-                SELECT version FROM activations JOIN latest USING(symbol,time)
+                SELECT a.symbol, a.version
+                FROM activations a
+                JOIN latest l ON a.symbol=l.symbol AND a.time=l.time
+                WHERE a.version IS NOT NULL AND a.version <> ''
             )
-            SELECT version, symbol, strategy, created,
-                   version IN active AS active,
-                   version IN (SELECT version FROM activations WHERE time>?) AS pending
-            FROM models ORDER BY created DESC, version
+            SELECT m.version, m.symbol, m.strategy, m.created,
+                   EXISTS(
+                       SELECT 1 FROM active a
+                       WHERE a.symbol=m.symbol AND a.version=m.version
+                   ) AS active,
+                   EXISTS(
+                       SELECT 1 FROM activations a
+                       WHERE a.symbol=m.symbol AND a.version=m.version AND a.time>?
+                   ) AS pending,
+                   (
+                       NOT EXISTS(
+                           SELECT 1 FROM activations a WHERE a.version=m.version
+                       )
+                       AND NOT EXISTS(
+                           SELECT 1 FROM signals s WHERE s.version=m.version
+                       )
+                   ) AS unreferenced
+            FROM models m ORDER BY m.created DESC, m.version
             """,
             (now, now),
         )
-        return [{**row, "active": bool(row["active"]), "pending": bool(row["pending"])} for row in rows]
+        return [
+            dict(
+                version=row["version"],
+                symbol=row["symbol"],
+                strategy=row["strategy"],
+                created=row["created"],
+                active=bool(row["active"]),
+                pending=bool(row["pending"]),
+                deletable=not row["active"]
+                and not row["pending"]
+                and bool(row["unreferenced"]),
+            )
+            for row in rows
+        ]
+
+    def _validate_model_removal(self, symbol, version, now, *, action):
+        exists = self.db.execute(
+            "SELECT 1 FROM models WHERE symbol=? AND version=?", (symbol, version)
+        ).fetchone()
+        if not exists:
+            raise ValueError("找不到该合约的模型版本")
+        model = next(
+            (
+                row
+                for row in self.models(now)
+                if row["symbol"] == symbol and row["version"] == version
+            ),
+            None,
+        )
+        if model is None:
+            raise ValueError("找不到该合约的模型版本")
+        if model["active"]:
+            raise ValueError(f"当前正在盯盘的模型版本不可{action}，请先停用盯盘")
+        if model["pending"]:
+            raise ValueError(f"待接管的模型版本不可{action}，请先取消待接管")
+        if not model["deletable"]:
+            raise ValueError(f"该版本存在历史激活或信号记录，不可{action}")
+
+    def delete_model(self, symbol, version, now):
+        self._validate_model_removal(symbol, version, now, action="删除")
+        with self.db:
+            self.db.execute(
+                "DELETE FROM models WHERE symbol=? AND version=?", (symbol, version)
+            )
+
+    def validate_model_replaceable(self, symbol, version, now):
+        existing = self.get_model_by_version(version)
+        if existing is None:
+            return None
+        if existing["symbol"] != symbol:
+            raise ValueError("已存在其他合约的同版本模型，不能覆盖")
+        self._validate_model_removal(symbol, version, now, action="覆盖")
+        return existing
+
+    def save_imported_model(
+        self,
+        symbol,
+        strategy,
+        version,
+        created,
+        report,
+        *,
+        overwrite,
+        now,
+    ):
+        with self.db:
+            existing = self.db.execute(
+                "SELECT symbol FROM models WHERE version=?", (version,)
+            ).fetchone()
+            if existing is not None:
+                if not overwrite:
+                    raise ValueError("模型版本已存在")
+                if existing["symbol"] != symbol:
+                    raise ValueError("已存在其他合约的同版本模型，不能覆盖")
+                self._validate_model_removal(symbol, version, now, action="覆盖")
+                self.db.execute(
+                    """UPDATE models
+                    SET symbol=?, strategy=?, created=?, report=?
+                    WHERE version=?""",
+                    (
+                        symbol,
+                        strategy,
+                        created,
+                        json.dumps(report, allow_nan=False),
+                        version,
+                    ),
+                )
+            else:
+                self.db.execute(
+                    "INSERT INTO models VALUES (?,?,?,?,?)",
+                    (
+                        version,
+                        symbol,
+                        strategy,
+                        created,
+                        json.dumps(report, allow_nan=False),
+                    ),
+                )
 
     def model_metrics(self, symbol):
         with closing(self._reader()) as db:
@@ -117,7 +247,7 @@ class Store:
             raise ValueError("找不到该合约的模型版本")
         metrics = json.loads(model[0])["metrics"]
         tier = str(self.threshold())
-        if not any(side[tier]["passed"] for side in metrics.values()):
+        if not any(side.get(tier, {}).get("passed") for side in metrics.values()):
             raise ValueError(f"该版本在 {tier}% 档没有通过验收的方向")
         with self.db:
             self.db.execute(
@@ -125,13 +255,52 @@ class Store:
                 (symbol, next_close(now), version),
             )
 
+    def deactivate(self, symbol, now):
+        pending = self.db.execute(
+            """SELECT 1 FROM activations
+            WHERE symbol=? AND time>? AND version IS NOT NULL AND version<>''
+            LIMIT 1""",
+            (symbol, now),
+        ).fetchone()
+        if pending:
+            with self.db:
+                self.db.execute(
+                    "DELETE FROM activations WHERE symbol=? AND time>?",
+                    (symbol, now),
+                )
+            return
+        current = self.db.execute(
+            """SELECT version FROM activations
+            WHERE symbol=? AND time<=?
+            ORDER BY time DESC LIMIT 1""",
+            (symbol, now),
+        ).fetchone()
+        if not current or not current[0]:
+            raise ValueError("当前没有正在盯盘或待接管的模型版本")
+        with self.db:
+            # Empty version is a tombstone: no model is active until a later activation.
+            self.db.execute(
+                "INSERT OR REPLACE INTO activations VALUES (?,?,?)",
+                (symbol, next_close(now), ""),
+            )
+
+    def has_future_activation(self, now):
+        return (
+            self.db.execute(
+                "SELECT 1 FROM activations WHERE time>? LIMIT 1", (now,)
+            ).fetchone()
+            is not None
+        )
+
     def timeline(self, symbol):
         return [
             dict(row)
             for row in self.db.execute(
                 """
-            SELECT time, version, strategy, report FROM activations JOIN models USING(version,symbol)
-            WHERE symbol=? ORDER BY time""",
+            SELECT a.time AS time, COALESCE(a.version, '') AS version, m.strategy, m.report
+            FROM activations a
+            LEFT JOIN models m ON m.version=a.version AND m.symbol=a.symbol
+            WHERE a.symbol=? ORDER BY a.time""",
                 (symbol,),
             )
         ]
@@ -161,6 +330,7 @@ class Store:
             SELECT s.* FROM signals s JOIN models m USING(symbol,version)
             WHERE s.time>? AND s.time<=? AND s.result='pending'
               AND s.probability * 100 + 1e-6 >= ?
+              AND s.version <> ''
               AND s.version = (
                   SELECT version FROM activations WHERE symbol=s.symbol AND time<=?
                   ORDER BY time DESC LIMIT 1

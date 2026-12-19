@@ -19,7 +19,7 @@ import {
   Trash2,
   Upload,
 } from '@lucide/vue';
-import { NInputNumber, NPopover, NSwitch } from 'naive-ui';
+import { NInputNumber, NPopconfirm, NPopover, NSwitch } from 'naive-ui';
 import { type Component, computed, onBeforeUnmount, ref } from 'vue';
 import CoinBadge from '@/components/CoinBadge.vue';
 import SegmentedControl from '@/components/SegmentedControl.vue';
@@ -75,6 +75,11 @@ const mainScrollRef = ref<HTMLElement | null>(null);
 const sectionEls = ref<Partial<Record<SettingsSectionId, HTMLElement>>>({});
 const confirmDeleteSymbol = ref<string>('');
 const fileInputRef = ref<HTMLInputElement | null>(null);
+const pendingStrategyOverwrite = ref<{
+  name: string;
+  source: string;
+  filename: string;
+} | null>(null);
 let confirmTimer: number | null = null;
 
 function setSectionRef(id: SettingsSectionId, el: unknown) {
@@ -114,6 +119,11 @@ const allDataSymbols = computed(() => {
 });
 
 const syncableCount = computed(() => store.checkedSymbols.size);
+const builtinStrategySet = computed(() => new Set(store.builtinStrategies));
+
+function isBuiltinStrategy(name: string): boolean {
+  return builtinStrategySet.value.has(name);
+}
 
 function isCheckDisabled(symbol: string): boolean {
   if (!store.watchlist.includes(symbol)) return true;
@@ -158,9 +168,33 @@ async function handleStrategyFileSelected(e: Event) {
   if (!file) return;
   try {
     const source = await file.text();
-    await store.importStrategy(source, file.name);
+    const baseName = file.name.replace(/\.py$/i, '');
+    if (store.strategies.includes(baseName) && !isBuiltinStrategy(baseName)) {
+      pendingStrategyOverwrite.value = { name: baseName, source, filename: file.name };
+      return;
+    }
+    await applyImportedStrategy(source, file.name);
   } finally {
     input.value = '';
+  }
+}
+
+async function applyImportedStrategy(
+  source: string,
+  filename: string,
+  overwrite = false,
+): Promise<void> {
+  const ok = await store.importStrategy(source, filename, overwrite);
+  if (ok) {
+    store.selectedStrategy = filename.replace(/\.py$/i, '');
+  }
+}
+
+async function confirmStrategyOverwrite(): Promise<void> {
+  const pending = pendingStrategyOverwrite.value;
+  pendingStrategyOverwrite.value = null;
+  if (pending) {
+    await applyImportedStrategy(pending.source, pending.filename, true);
   }
 }
 </script>
@@ -554,15 +588,31 @@ async function handleStrategyFileSelected(e: Event) {
               style="display: none"
               @change="handleStrategyFileSelected"
             />
-            <button
-              type="button"
-              class="ui-btn"
-              :disabled="store.isBusy('import_strategy', true)"
-              @click="fileInputRef?.click()"
+            <n-popconfirm
+              trigger="manual"
+              :show="pendingStrategyOverwrite !== null"
+              positive-text="覆盖更新"
+              negative-text="取消"
+              @positive-click="confirmStrategyOverwrite"
+              @negative-click="pendingStrategyOverwrite = null"
+              @update:show="(show: boolean) => { if (!show) pendingStrategyOverwrite = null; }"
             >
-              <Upload :size="12" aria-hidden="true" />
-              <span>导入策略 (.py)</span>
-            </button>
+              <template #trigger>
+                <button
+                  type="button"
+                  class="ui-btn"
+                  :disabled="store.isBusy('import_strategy', true)"
+                  @click="fileInputRef?.click()"
+                >
+                  <Upload :size="12" aria-hidden="true" />
+                  <span>导入策略 (.py)</span>
+                </button>
+              </template>
+              <span v-if="pendingStrategyOverwrite">
+                同名自定义策略 {{ pendingStrategyOverwrite.name }}
+                已存在。覆盖前会重新校验，验证失败不会修改原文件，确认覆盖更新？
+              </span>
+            </n-popconfirm>
           </div>
         </div>
 
@@ -594,7 +644,41 @@ async function handleStrategyFileSelected(e: Event) {
 
           <div class="strategies-row">
             <span class="sub">已加载策略：</span>
-            <span v-for="st in store.strategies" :key="st" class="status-tag dim">{{ st }}</span>
+            <span
+              v-for="st in store.strategies"
+              :key="st"
+              class="strategy-chip"
+              :class="{ custom: !isBuiltinStrategy(st) }"
+            >
+              <span class="mono">{{ st }}</span>
+              <span
+                class="status-tag"
+                :class="isBuiltinStrategy(st) ? 'sky' : 'gold'"
+              >
+                {{ isBuiltinStrategy(st) ? '内置' : '自定义' }}
+              </span>
+              <n-popconfirm
+                v-if="!isBuiltinStrategy(st)"
+                positive-text="确认删除"
+                negative-text="取消"
+                @positive-click="store.deleteStrategy(st)"
+              >
+                <template #trigger>
+                  <button
+                    type="button"
+                    class="ui-link danger strategy-del"
+                    :disabled="store.isBusy(`delete_strategy:${st}`)"
+                    aria-label="删除自定义策略"
+                  >
+                    <Trash2 :size="11" aria-hidden="true" />
+                    <span>删除</span>
+                  </button>
+                </template>
+                <span>
+                  确认删除自定义策略 {{ st }}？正在使用该策略的训练任务需先停止；已训练模型内的策略快照不受影响。
+                </span>
+              </n-popconfirm>
+            </span>
             <span v-if="store.strategies.length === 0" class="sub">暂无</span>
           </div>
         </div>
@@ -888,6 +972,26 @@ async function handleStrategyFileSelected(e: Event) {
   gap: 6px;
   flex-wrap: wrap;
   margin-left: auto;
+}
+
+.strategy-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 5px 2px 7px;
+  border: 1px solid var(--border-edge);
+  border-radius: var(--radius-ui);
+  background: var(--bg-elevated);
+}
+
+.strategy-chip.custom {
+  border-color: var(--gold-border, var(--border-edge));
+}
+
+.strategy-del {
+  gap: 2px;
+  padding: 1px 3px;
+  font-size: 11px;
 }
 
 @media (max-width: 780px) {

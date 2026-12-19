@@ -5,25 +5,26 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
-import joblib
 import numpy as np
 import optuna
 import pandas as pd
 import sklearn
 import xgboost
 from freqtrade import __version__ as FREQTRADE_VERSION
-from freqtrade.freqai.data_drawer import FreqaiDataDrawer
 from freqtrade.freqai.data_kitchen import FreqaiDataKitchen
 from freqtrade.freqai.prediction_models.XGBoostClassifier import XGBoostClassifier
+from scipy.optimize import minimize
+from scipy.special import expit, logit
 from sklearn.base import BaseEstimator, ClassifierMixin
-from sklearn.calibration import CalibratedClassifierCV
-from sklearn.frozen import FrozenEstimator
 
-from .signals import LABEL_VERSION, evaluate, with_labels
-from .strategy import analyze, param_space
+from .portable_model import INFERENCE_FILE, PortableClassifier, save_portable_side
+from .signals import LABEL_VERSION, apply_wave_acceptance, evaluate, label_spec, with_labels
+from .strategy import analyze, default_params, param_space, strategy_label_mode
 from .validation import (
     DEFAULT_TIER,
     MIN_CAL_SAMPLES,
@@ -32,6 +33,7 @@ from .validation import (
     MIN_FIT_SAMPLES,
     ONE_YEAR,
     THREE_MONTHS,
+    WAVE_DEFAULT_TIER,
     WINDOW_SPECS,
     build_rolling_folds,
     compute_brier,
@@ -47,9 +49,12 @@ from .validation import (
 )
 
 SCHEMA_VERSION = 1
-MODEL_ENGINE_VERSION = "freqai-xgb-sigmoid-v1"
+CHECKPOINT_SCHEMA_VERSION = 1
+MODEL_ENGINE_VERSION = "freqai-xgb-portable-v1"
 MANIFEST_FILENAME = "manifest.json"
 REPORT_FILENAME = "report.json"
+CHECKPOINT_FILENAME = "checkpoint.json"
+OPTUNA_DB_FILENAME = "optuna.sqlite3"
 
 SIDE_CONFIG: dict[str, dict[str, str]] = {
     "B": {"signal_col": "enter_long", "label_col": "label_B"},
@@ -66,9 +71,19 @@ DEFAULT_XGB_PARAMS: dict[str, Any] = {
     "reg_lambda": 2.0,
 }
 
+WAVE_DEFAULT_XGB_PARAMS: dict[str, Any] = {
+    "n_estimators": 90,
+    "max_depth": 3,
+    "learning_rate": 0.05,
+    "min_child_weight": 5,
+    "subsample": 0.80,
+    "colsample_bytree": 0.75,
+    "reg_lambda": 4.0,
+}
+
 
 class _FreqAIXGBAdapter(BaseEstimator, ClassifierMixin):
-    """Picklable scikit-learn classifier adapter over a FreqAI XGBoostClassifier."""
+    """In-memory classifier adapter over a FreqAI XGBoostClassifier."""
 
     def __init__(
         self,
@@ -80,19 +95,6 @@ class _FreqAIXGBAdapter(BaseEstimator, ClassifierMixin):
         self.dk = dk
         self.feature_cols = list(feature_cols or [])
         self.classes_ = np.array([0, 1], dtype=np.int64)
-
-    def __getstate__(self) -> dict[str, Any]:
-        # IFreqaiModel.__getstate__ returns {}; persist FreqAI artifacts via FreqaiDataDrawer.
-        return {
-            "feature_cols": list(self.feature_cols),
-            "classes_": self.classes_,
-        }
-
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        self.feature_cols = list(state.get("feature_cols", []))
-        self.classes_ = np.asarray(state.get("classes_", [0, 1]), dtype=np.int64)
-        self.freqai_model = None
-        self.dk = None
 
     def fit(self, X: Any, y: Any = None) -> "_FreqAIXGBAdapter":
         return self
@@ -118,6 +120,72 @@ class _FreqAIXGBAdapter(BaseEstimator, ClassifierMixin):
         return np.column_stack([1.0 - p1, p1])
 
 
+class _MonotonicPlattCalibrator(BaseEstimator, ClassifierMixin):
+    """Strictly monotonic Platt (sigmoid) calibrator with positive slope constraint.
+
+    Minimizes regularized binary log-loss over log-odds with slope bounded strictly > 0 so
+    small or regime-shifted calibration windows can never invert the model's probability ranking.
+    """
+
+    def __init__(
+        self,
+        estimator: Any = None,
+        slope: float = 1.0,
+        intercept: float = 0.0,
+        min_slope: float = 0.20,
+        max_slope: float = 4.0,
+    ) -> None:
+        self.estimator = estimator
+        self.slope = float(slope)
+        self.intercept = float(intercept)
+        self.min_slope = float(min_slope)
+        self.max_slope = float(max_slope)
+        self.classes_ = np.array([0, 1], dtype=np.int64)
+
+    def fit_from_probs(self, p_raw: np.ndarray, y: np.ndarray) -> "_MonotonicPlattCalibrator":
+        p = np.clip(np.asarray(p_raw, dtype=np.float64), 1e-5, 1.0 - 1e-5)
+        z = logit(p)
+        yv = np.asarray(y, dtype=np.float64)
+        n = max(1, int(yv.size))
+        reg_a = 0.02 * (25.0 / max(25.0, float(n)))
+
+        def _loss_and_grad(params: np.ndarray) -> tuple[float, np.ndarray]:
+            a, b = float(params[0]), float(params[1])
+            lin = a * z + b
+            ll = float(np.mean(np.logaddexp(0.0, lin) - yv * lin))
+            pen = reg_a * (a - 1.0) ** 2 + 0.002 * b * b
+            pred = expit(lin)
+            diff = (pred - yv) / float(n)
+            ga = float(np.dot(diff, z) + 2.0 * reg_a * (a - 1.0))
+            gb = float(np.sum(diff) + 0.004 * b)
+            return ll + pen, np.array([ga, gb], dtype=np.float64)
+
+        res = minimize(
+            _loss_and_grad,
+            x0=np.array([1.0, 0.0], dtype=np.float64),
+            jac=True,
+            method="L-BFGS-B",
+            bounds=[(self.min_slope, self.max_slope), (-5.0, 5.0)],
+        )
+        self.slope = float(np.clip(res.x[0], self.min_slope, self.max_slope))
+        self.intercept = float(np.clip(res.x[1], -5.0, 5.0))
+        return self
+
+    def transform_probs(self, p_raw: np.ndarray) -> np.ndarray:
+        p = np.clip(np.asarray(p_raw, dtype=np.float64), 1e-5, 1.0 - 1e-5)
+        return np.clip(expit(self.slope * logit(p) + self.intercept), 0.0, 1.0)
+
+    def predict_proba(self, X: Any) -> np.ndarray:
+        if self.estimator is None:
+            raise RuntimeError("Calibrator estimator must be attached before inference.")
+        raw_p1 = self.estimator.predict_proba(X)[:, 1]
+        p1 = self.transform_probs(raw_p1)
+        return np.column_stack([1.0 - p1, p1])
+
+    def predict(self, X: Any) -> np.ndarray:
+        return (self.predict_proba(X)[:, 1] >= 0.5).astype(np.int64)
+
+
 def _freqai_pair(symbol: str) -> str:
     """Normalize symbol into FreqAI's expected 'BASE/QUOTE' format."""
     if "/" in symbol:
@@ -132,6 +200,24 @@ def _freqai_pair(symbol: str) -> str:
     return f"{symbol}/USDT"
 
 
+def _build_xgb_training_params(threads: int, xgb_params: dict[str, Any]) -> dict[str, Any]:
+    """Build deterministic CPU-only XGBoost training parameters shared by FreqAI and OOF calibration."""
+    return {
+        "n_estimators": int(xgb_params["n_estimators"]),
+        "max_depth": int(xgb_params["max_depth"]),
+        "learning_rate": float(xgb_params["learning_rate"]),
+        "min_child_weight": int(xgb_params["min_child_weight"]),
+        "subsample": float(xgb_params["subsample"]),
+        "colsample_bytree": float(xgb_params["colsample_bytree"]),
+        "reg_lambda": float(xgb_params["reg_lambda"]),
+        "n_jobs": max(1, int(threads)),
+        "tree_method": "hist",
+        "device": "cpu",
+        "random_state": 42,
+        "eval_metric": "logloss",
+    }
+
+
 def _build_freqai_config(
     user_data_dir: Path,
     pair: str,
@@ -141,20 +227,7 @@ def _build_freqai_config(
 ) -> dict[str, Any]:
     """Build CPU-only FreqAI configuration for XGBoostClassifier."""
     worker_threads = max(1, int(threads))
-    training_params = {
-        "n_estimators": int(xgb_params["n_estimators"]),
-        "max_depth": int(xgb_params["max_depth"]),
-        "learning_rate": float(xgb_params["learning_rate"]),
-        "min_child_weight": int(xgb_params["min_child_weight"]),
-        "subsample": float(xgb_params["subsample"]),
-        "colsample_bytree": float(xgb_params["colsample_bytree"]),
-        "reg_lambda": float(xgb_params["reg_lambda"]),
-        "n_jobs": worker_threads,
-        "tree_method": "hist",
-        "device": "cpu",
-        "random_state": 42,
-        "eval_metric": "logloss",
-    }
+    training_params = _build_xgb_training_params(worker_threads, xgb_params)
     return {
         "timeframe": "15m",
         "user_data_dir": Path(user_data_dir).resolve(),
@@ -262,13 +335,53 @@ def _score_candidates_with_bundle(
         return probs
 
     X = cand[feature_cols].to_numpy(dtype=np.float64)
-    calibrator: CalibratedClassifierCV = bundle["calibrator"]
+    calibrator = bundle["calibrator"]
     raw = calibrator.predict_proba(X)
     classes = list(calibrator.classes_)
     pos_idx = classes.index(1) if 1 in classes else -1
     p1 = np.clip(np.asarray(raw[:, pos_idx], dtype=np.float64), 0.0, 1.0)
     probs[pos_mask] = p1
     return probs
+
+
+def _train_freqai_xgb(
+    cand_df: pd.DataFrame,
+    *,
+    pair: str,
+    label_col: str,
+    feature_cols: list[str],
+    xgb_params: dict[str, Any],
+    threads: int,
+    user_data_dir: Path,
+    identifier: str,
+) -> tuple[XGBoostClassifier, FreqaiDataKitchen, _FreqAIXGBAdapter, int]:
+    """Fit a single FreqAI XGBoostClassifier and return its sklearn-compatible adapter."""
+    fit_data: dict[str, Any] = {"date": cand_df["date"].reset_index(drop=True)}
+    for col in feature_cols:
+        fit_data[col] = cand_df[col].to_numpy(dtype=np.float64)
+    fit_data["&-target"] = pd.Series(
+        np.where(cand_df[label_col].to_numpy(dtype=np.float64) >= 0.5, "1", "0"),
+        dtype=object,
+    )
+    fit_input = pd.DataFrame(fit_data)
+
+    user_data_dir.mkdir(parents=True, exist_ok=True)
+    config = _build_freqai_config(user_data_dir, pair, identifier, threads, xgb_params)
+    timestamp_id = int(cand_df["date"].iloc[-1].timestamp())
+
+    freqai_model = XGBoostClassifier(config)
+    freqai_model.live = True
+    dk = FreqaiDataKitchen(config, live=True, pair=pair)
+    dk.set_paths(pair, timestamp_id)
+    dk.set_new_model_names(pair, timestamp_id)
+    dk.find_features(fit_input)
+    dk.find_labels(fit_input)
+    dk.get_unique_classes_from_labels(fit_input)
+
+    xgb_model = freqai_model.train(fit_input, pair, dk)
+    freqai_model.model = xgb_model
+    adapter = _FreqAIXGBAdapter(freqai_model=freqai_model, dk=dk, feature_cols=feature_cols)
+    return freqai_model, dk, adapter, timestamp_id
 
 
 def _fit_and_calibrate_side(
@@ -282,8 +395,10 @@ def _fit_and_calibrate_side(
     threads: int,
     work_dir: Path,
     save_dir: Path | None = None,
+    full_train_df: pd.DataFrame | None = None,
+    purge_hours: int = 24,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Fit FreqAI XGBoostClassifier on fit_df and sigmoid-calibrate on separate cal_df."""
+    """Fit FreqAI XGBoostClassifier and monotonic Platt sigmoid calibrator (holdout or purged OOF)."""
     label_col = SIDE_CONFIG[side]["label_col"]
     fit_cand, _ = _extract_candidates(fit_df, side, feature_cols, require_labels=True)
     cal_cand, _ = _extract_candidates(cal_df, side, feature_cols, require_labels=True)
@@ -303,6 +418,9 @@ def _fit_and_calibrate_side(
         "fit_positives": pos_fit,
         "calibration_samples": n_cal,
         "calibration_positives": pos_cal,
+        "calibration_mode": "holdout",
+        "calibration_slope": None,
+        "calibration_intercept": None,
         "brier_raw": None,
         "brier_calibrated": None,
     }
@@ -310,6 +428,114 @@ def _fit_and_calibrate_side(
     if not feature_cols:
         base_info["reason"] = f"No numeric %-prefixed FreqAI features available for side {side}."
         return None, base_info
+
+    holdout_strong = (
+        n_fit >= MIN_FIT_SAMPLES
+        and pos_fit >= MIN_CLASS_SAMPLES_FIT
+        and neg_fit >= MIN_CLASS_SAMPLES_FIT
+        and n_cal >= 32
+        and pos_cal >= 6
+        and neg_cal >= 6
+    )
+
+    identifier = f"side_{side}"
+    user_data_dir = work_dir / f"freqai_{side}"
+
+    # For low-frequency strategies where a short calendar calibration slice is sparse, use
+    # purged chronological out-of-fold probabilities across the full pre-validation window so
+    # calibration sees all regimes without leaking across future labels or discarding recent data.
+    if not holdout_strong and full_train_df is not None:
+        full_cand, _ = _extract_candidates(full_train_df, side, feature_cols, require_labels=True)
+        n_full = int(len(full_cand))
+        pos_full = int((full_cand[label_col] >= 0.5).sum()) if n_full else 0
+        neg_full = n_full - pos_full
+        if n_full >= MIN_FIT_SAMPLES + MIN_CAL_SAMPLES and pos_full >= 4 and neg_full >= 4:
+            dates = full_cand["date"].to_numpy()
+            X_full = full_cand[feature_cols].to_numpy(dtype=np.float64)
+            y_full = (full_cand[label_col].to_numpy(dtype=np.float64) >= 0.5).astype(np.int64)
+            n_splits = min(4, max(3, n_full // 35))
+            edges = np.linspace(0, n_full, n_splits + 1, dtype=int)
+            purge_td = np.timedelta64(int(max(1, purge_hours)), "h")
+            oof_params = _build_xgb_training_params(threads, xgb_params)
+            oof_p: list[np.ndarray] = []
+            oof_y: list[np.ndarray] = []
+            for k in range(n_splits):
+                lo, hi = int(edges[k]), int(edges[k + 1])
+                if hi <= lo:
+                    continue
+                t_lo, t_hi = dates[lo], dates[hi - 1]
+                tr_mask = (dates < t_lo - purge_td) | (dates > t_hi + purge_td)
+                if int(tr_mask.sum()) < MIN_FIT_SAMPLES:
+                    continue
+                y_tr = y_full[tr_mask]
+                if int(y_tr.sum()) < MIN_CLASS_SAMPLES_FIT or int((1 - y_tr).sum()) < MIN_CLASS_SAMPLES_FIT:
+                    continue
+                try:
+                    oof_clf = xgboost.XGBClassifier(**oof_params)
+                    oof_clf.fit(X_full[tr_mask], y_tr)
+                    oof_p.append(oof_clf.predict_proba(X_full[lo:hi])[:, 1])
+                    oof_y.append(y_full[lo:hi])
+                except Exception:
+                    continue
+
+            if oof_p:
+                p_oof_arr = np.concatenate(oof_p)
+                y_oof_arr = np.concatenate(oof_y)
+                pos_oof = int(y_oof_arr.sum())
+                neg_oof = int(y_oof_arr.size - pos_oof)
+                if (
+                    y_oof_arr.size >= MIN_CAL_SAMPLES
+                    and pos_oof >= MIN_CLASS_SAMPLES_CAL
+                    and neg_oof >= MIN_CLASS_SAMPLES_CAL
+                ):
+                    try:
+                        freqai_model, dk, adapter, _timestamp_id = _train_freqai_xgb(
+                            full_cand,
+                            pair=pair,
+                            label_col=label_col,
+                            feature_cols=feature_cols,
+                            xgb_params=xgb_params,
+                            threads=threads,
+                            user_data_dir=user_data_dir,
+                            identifier=identifier,
+                        )
+                    except Exception as exc:
+                        base_info["reason"] = f"FreqAI XGBoostClassifier training failed for {side}: {exc}"
+                        return None, base_info
+
+                    brier_raw = compute_brier(y_oof_arr.astype(np.float64), p_oof_arr)
+                    calibrator = _MonotonicPlattCalibrator(adapter).fit_from_probs(p_oof_arr, y_oof_arr)
+                    cal_prob = calibrator.transform_probs(p_oof_arr)
+                    brier_cal = compute_brier(y_oof_arr.astype(np.float64), cal_prob)
+
+                    if save_dir is not None:
+                        save_portable_side(
+                            save_dir, model=freqai_model.model, pipeline=dk.feature_pipeline,
+                            calibrator=calibrator, feature_cols=feature_cols, samples=full_cand,
+                        )
+
+                    bundle = {
+                        "calibrator": calibrator,
+                        "feature_cols": list(feature_cols),
+                        "freqai_model": freqai_model,
+                        "dk": dk,
+                    }
+                    base_info.update(
+                        {
+                            "status": "trained",
+                            "reason": "",
+                            "fit_samples": n_full,
+                            "fit_positives": pos_full,
+                            "calibration_samples": int(y_oof_arr.size),
+                            "calibration_positives": pos_oof,
+                            "calibration_mode": "purged_oof",
+                            "calibration_slope": calibrator.slope,
+                            "calibration_intercept": calibrator.intercept,
+                            "brier_raw": brier_raw,
+                            "brier_calibrated": brier_cal,
+                        }
+                    )
+                    return bundle, base_info
 
     if n_fit < MIN_FIT_SAMPLES or pos_fit < MIN_CLASS_SAMPLES_FIT or neg_fit < MIN_CLASS_SAMPLES_FIT:
         base_info["reason"] = (
@@ -325,37 +551,20 @@ def _fit_and_calibrate_side(
         )
         return None, base_info
 
-    fit_input = pd.DataFrame({"date": fit_cand["date"].reset_index(drop=True)})
-    for col in feature_cols:
-        fit_input[col] = fit_cand[col].to_numpy(dtype=np.float64)
-    fit_input["&-target"] = pd.Series(
-        np.where(fit_cand[label_col].to_numpy(dtype=np.float64) >= 0.5, "1", "0"),
-        dtype=object,
-    )
-
-    user_data_dir = save_dir / "freqai" if save_dir is not None else work_dir / f"freqai_{side}"
-    user_data_dir.mkdir(parents=True, exist_ok=True)
-    identifier = f"side_{side}"
-    config = _build_freqai_config(user_data_dir, pair, identifier, threads, xgb_params)
-
-    timestamp_id = int(fit_cand["date"].iloc[-1].timestamp())
-    freqai_model = XGBoostClassifier(config)
-    freqai_model.live = True
-    dk = FreqaiDataKitchen(config, live=True, pair=pair)
-    dk.set_paths(pair, timestamp_id)
-    dk.set_new_model_names(pair, timestamp_id)
-    dk.find_features(fit_input)
-    dk.find_labels(fit_input)
-    dk.get_unique_classes_from_labels(fit_input)
-
     try:
-        xgb_model = freqai_model.train(fit_input, pair, dk)
+        freqai_model, dk, adapter, _timestamp_id = _train_freqai_xgb(
+            fit_cand,
+            pair=pair,
+            label_col=label_col,
+            feature_cols=feature_cols,
+            xgb_params=xgb_params,
+            threads=threads,
+            user_data_dir=user_data_dir,
+            identifier=identifier,
+        )
     except Exception as exc:
         base_info["reason"] = f"FreqAI XGBoostClassifier training failed for {side}: {exc}"
         return None, base_info
-
-    freqai_model.model = xgb_model
-    adapter = _FreqAIXGBAdapter(freqai_model=freqai_model, dk=dk, feature_cols=feature_cols)
 
     X_cal = cal_cand[feature_cols].to_numpy(dtype=np.float64)
     y_cal = (cal_cand[label_col].to_numpy(dtype=np.float64) >= 0.5).astype(np.int64)
@@ -363,35 +572,15 @@ def _fit_and_calibrate_side(
     raw_cal_prob = adapter.predict_proba(X_cal)[:, 1]
     brier_raw = compute_brier(y_cal.astype(np.float64), raw_cal_prob)
 
-    n_cv = max(2, min(5, pos_cal, neg_cal))
-    calibrator = CalibratedClassifierCV(
-        FrozenEstimator(adapter),
-        method="sigmoid",
-        cv=n_cv,
-    )
-    calibrator.fit(X_cal, y_cal)
-
-    cal_prob = np.clip(calibrator.predict_proba(X_cal)[:, 1], 0.0, 1.0)
+    calibrator = _MonotonicPlattCalibrator(adapter).fit_from_probs(raw_cal_prob, y_cal)
+    cal_prob = calibrator.transform_probs(raw_cal_prob)
     brier_cal = compute_brier(y_cal.astype(np.float64), cal_prob)
 
     if save_dir is not None:
-        save_dir.mkdir(parents=True, exist_ok=True)
-        freqai_model.dd.set_pair_dict_info({"pair": pair})
-        freqai_model.dd.pair_dict[pair]["trained_timestamp"] = timestamp_id
-        freqai_model.dd.save_data(xgb_model, pair, dk)
-        bundle_payload = {
-            "calibrator": calibrator,
-            "feature_cols": list(feature_cols),
-            "pair": pair,
-            "side": side,
-            "identifier": identifier,
-            "model_filename": dk.model_filename,
-            "sub_dir": dk.data_path.name,
-            "xgb_params": dict(xgb_params),
-        }
-        tmp_path = save_dir / "calibrator.joblib.tmp"
-        joblib.dump(bundle_payload, tmp_path)
-        os.replace(tmp_path, save_dir / "calibrator.joblib")
+        save_portable_side(
+            save_dir, model=freqai_model.model, pipeline=dk.feature_pipeline,
+            calibrator=calibrator, feature_cols=feature_cols, samples=fit_cand,
+        )
 
     bundle = {
         "calibrator": calibrator,
@@ -403,6 +592,9 @@ def _fit_and_calibrate_side(
         {
             "status": "trained",
             "reason": "",
+            "calibration_mode": "holdout",
+            "calibration_slope": calibrator.slope,
+            "calibration_intercept": calibrator.intercept,
             "brier_raw": brier_raw,
             "brier_calibrated": brier_cal,
         }
@@ -421,6 +613,9 @@ def _evaluate_rolling_side_on_folds(
     xgb_params: dict[str, Any],
     threads: int,
     research_start: pd.Timestamp,
+    label_mode: str = LABEL_VERSION,
+    acceptance_mode: str = "standard",
+    purge_hours: int = 24,
 ) -> dict[str, Any]:
     """Run chronological rolling validation for one side across given folds."""
     scored_slices: list[pd.DataFrame] = []
@@ -447,10 +642,21 @@ def _evaluate_rolling_side_on_folds(
                 (analyzed_research["date"] >= val_start) & (analyzed_research["date"] < val_end)
             ].reset_index(drop=True)
 
-            # Label each bounded slice separately so 24h future outcomes purge at every boundary.
-            fit_labeled = with_labels(fit_raw)
-            cal_labeled = with_labels(cal_raw)
-            val_labeled = with_labels(val_raw)
+            # Label each bounded slice separately so future outcomes purge strictly at every boundary.
+            fit_labeled = with_labels(fit_raw, label_mode=label_mode)
+            cal_labeled = with_labels(cal_raw, label_mode=label_mode)
+            val_labeled = with_labels(val_raw, label_mode=label_mode)
+
+            # Only build combined pre-val frame if calendar calibration slice is sparse.
+            cal_c_mask = cal_labeled[signal_col].eq(1) & cal_labeled[label_col].notna()
+            cal_n = int(cal_c_mask.sum())
+            cal_pos = int((cal_labeled.loc[cal_c_mask, label_col] >= 0.5).sum()) if cal_n else 0
+            full_train_labeled = None
+            if cal_n < 32 or cal_pos < 6 or (cal_n - cal_pos) < 6:
+                full_raw = analyzed_research.loc[
+                    (analyzed_research["date"] >= train_start) & (analyzed_research["date"] < val_start)
+                ].reset_index(drop=True)
+                full_train_labeled = with_labels(full_raw, label_mode=label_mode)
 
             bundle, fit_info = _fit_and_calibrate_side(
                 fit_labeled,
@@ -462,6 +668,8 @@ def _evaluate_rolling_side_on_folds(
                 threads=threads,
                 work_dir=tmp_dir / f"fold_{fold['fold_index']}",
                 save_dir=None,
+                full_train_df=full_train_labeled,
+                purge_hours=purge_hours,
             )
 
             val_probs = _score_candidates_with_bundle(val_labeled, side, bundle)
@@ -469,12 +677,21 @@ def _evaluate_rolling_side_on_folds(
             val_scored["prob_B"] = val_probs if side == "B" else np.nan
             val_scored["prob_S"] = val_probs if side == "S" else np.nan
 
-            fold_eval = evaluate(val_scored)[side]
-            scored_slices.append(
-                val_scored[
-                    ["date", "trend", "enter_long", "enter_short", "prob_B", "prob_S", "label_B", "label_S"]
-                ]
-            )
+            fold_eval = evaluate(val_scored, acceptance_mode=acceptance_mode)[side]
+            slice_cols = [
+                "date",
+                "trend",
+                "enter_long",
+                "enter_short",
+                "prob_B",
+                "prob_S",
+                "label_B",
+                "label_S",
+            ]
+            for extra_col in ("ret_B", "ret_S"):
+                if extra_col in val_scored.columns:
+                    slice_cols.append(extra_col)
+            scored_slices.append(val_scored[slice_cols])
 
             val_cand_mask = val_scored[signal_col].eq(1) & val_scored[label_col].notna()
             val_cand_count = int(val_scored[signal_col].eq(1).sum())
@@ -503,13 +720,17 @@ def _evaluate_rolling_side_on_folds(
                     "reason": fit_info["reason"],
                     "fit_samples": fit_info["fit_samples"],
                     "cal_samples": fit_info["calibration_samples"],
+                    "calibration_mode": fit_info["calibration_mode"],
                     "val_candidates": val_cand_count,
                     "val_labeled_candidates": val_labeled_cand,
                     "metrics": fold_eval,
                 }
             )
 
-    agg_metrics = merge_and_evaluate(scored_slices, evaluate)[side]
+    agg_metrics = merge_and_evaluate(
+        scored_slices,
+        lambda df: evaluate(df, acceptance_mode=acceptance_mode),
+    )[side]
     brier = compute_brier(np.concatenate(all_val_y), np.concatenate(all_val_p)) if all_val_y else None
     return {
         "metrics": agg_metrics,
@@ -522,12 +743,12 @@ def _suggest_xgb_params(trial: optuna.Trial) -> dict[str, Any]:
     """Sample conservative CPU XGBoost hyperparameters for an Optuna trial."""
     return {
         "n_estimators": trial.suggest_int("xgb__n_estimators", 60, 180, step=30),
-        "max_depth": trial.suggest_int("xgb__max_depth", 3, 6),
+        "max_depth": trial.suggest_int("xgb__max_depth", 2, 6),
         "learning_rate": trial.suggest_float("xgb__learning_rate", 0.03, 0.15, log=True),
-        "min_child_weight": trial.suggest_int("xgb__min_child_weight", 1, 8),
+        "min_child_weight": trial.suggest_int("xgb__min_child_weight", 1, 10),
         "subsample": trial.suggest_float("xgb__subsample", 0.7, 1.0),
-        "colsample_bytree": trial.suggest_float("xgb__colsample_bytree", 0.7, 1.0),
-        "reg_lambda": trial.suggest_float("xgb__reg_lambda", 1.0, 5.0),
+        "colsample_bytree": trial.suggest_float("xgb__colsample_bytree", 0.65, 1.0),
+        "reg_lambda": trial.suggest_float("xgb__reg_lambda", 1.0, 8.0),
     }
 
 
@@ -542,6 +763,9 @@ def _run_rolling_pair(
     xgb_s: dict[str, Any],
     threads: int,
     research_start: pd.Timestamp,
+    label_mode: str = LABEL_VERSION,
+    acceptance_mode: str = "standard",
+    purge_hours: int = 24,
 ) -> dict[str, Any]:
     """Evaluate both B and S independently across the same folds."""
     feature_cols = _feature_columns(analyzed_research)
@@ -555,6 +779,9 @@ def _run_rolling_pair(
         xgb_params=xgb_b,
         threads=threads,
         research_start=research_start,
+        label_mode=label_mode,
+        acceptance_mode=acceptance_mode,
+        purge_hours=purge_hours,
     )
     res_s = _evaluate_rolling_side_on_folds(
         analyzed_research,
@@ -566,6 +793,9 @@ def _run_rolling_pair(
         xgb_params=xgb_s,
         threads=threads,
         research_start=research_start,
+        label_mode=label_mode,
+        acceptance_mode=acceptance_mode,
+        purge_hours=purge_hours,
     )
     return {
         "metrics": {"B": res_b["metrics"], "S": res_s["metrics"]},
@@ -598,6 +828,118 @@ def _analyze_cached(
     return cache[key]
 
 
+def _now_ms() -> int:
+    return time.time_ns() // 1_000_000
+
+
+def _optuna_storage_url(output_dir: Path) -> str:
+    db_path = (output_dir / OPTUNA_DB_FILENAME).resolve()
+    return "sqlite:///" + quote(db_path.as_posix(), safe=":/")
+
+
+def _open_optuna_storage(output_dir: Path) -> optuna.storages.RDBStorage:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    return optuna.storages.RDBStorage(
+        url=_optuna_storage_url(output_dir),
+        engine_kwargs={"connect_args": {"timeout": 30}},
+    )
+
+
+def _dispose_optuna_storage(storage: optuna.storages.RDBStorage | None) -> None:
+    if storage is None:
+        return
+    try:
+        storage.remove_session()
+    except Exception:
+        pass
+    try:
+        storage.engine.dispose()
+    except Exception:
+        pass
+
+
+def _fail_stale_running_trials(
+    storage: optuna.storages.RDBStorage,
+    study: optuna.Study,
+) -> int:
+    """Mark leftover RUNNING trials from a killed worker as FAIL and return completed count."""
+    completed = 0
+    for trial in study.trials:
+        if trial.state == optuna.trial.TrialState.RUNNING:
+            storage.set_trial_state_values(trial._trial_id, state=optuna.trial.TrialState.FAIL)
+        elif trial.state == optuna.trial.TrialState.COMPLETE:
+            completed += 1
+    return completed
+
+
+def _load_checkpoint(output_dir: Path) -> dict[str, Any]:
+    path = output_dir / CHECKPOINT_FILENAME
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_checkpoint(output_dir: Path, checkpoint: dict[str, Any]) -> None:
+    checkpoint["schema_version"] = CHECKPOINT_SCHEMA_VERSION
+    checkpoint["updated"] = _now_ms()
+    _atomic_write_json(output_dir / CHECKPOINT_FILENAME, checkpoint)
+
+
+def _clear_checkpoint(output_dir: Path) -> None:
+    try:
+        (output_dir / CHECKPOINT_FILENAME).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _apply_data_cutoff(
+    clean_frame: pd.DataFrame,
+    checkpoint: dict[str, Any],
+) -> pd.DataFrame:
+    """Pin training data bounds in checkpoint on first run and slice identically on resume."""
+    saved = checkpoint.get("data_cutoff")
+    if isinstance(saved, dict) and saved.get("start") and saved.get("end") and saved.get("total_bars"):
+        cut_start = pd.Timestamp(saved["start"])
+        cut_end = pd.Timestamp(saved["end"])
+        if cut_start.tzinfo is None:
+            cut_start = cut_start.tz_localize("UTC")
+        else:
+            cut_start = cut_start.tz_convert("UTC")
+        if cut_end.tzinfo is None:
+            cut_end = cut_end.tz_localize("UTC")
+        else:
+            cut_end = cut_end.tz_convert("UTC")
+        cut_start = cut_start.as_unit("ns")
+        cut_end = cut_end.as_unit("ns")
+
+        sliced = clean_frame.loc[
+            (clean_frame["date"] >= cut_start) & (clean_frame["date"] <= cut_end)
+        ].reset_index(drop=True)
+        expected_bars = int(saved["total_bars"])
+        if (
+            sliced.empty
+            or len(sliced) != expected_bars
+            or sliced["date"].iloc[0] != cut_start
+            or sliced["date"].iloc[-1] != cut_end
+        ):
+            raise ValueError(
+                "本地历史数据已变化，与断点记录的数据范围不一致，请放弃断点后重新训练。"
+            )
+        return sliced
+
+    if not clean_frame.empty:
+        checkpoint["data_cutoff"] = {
+            "start": clean_frame["date"].iloc[0],
+            "end": clean_frame["date"].iloc[-1],
+            "total_bars": int(len(clean_frame)),
+        }
+    return clean_frame
+
+
 def _run_optuna_strategy_search(
     research_df: pd.DataFrame,
     optuna_folds: list[dict[str, Any]],
@@ -611,22 +953,55 @@ def _run_optuna_strategy_search(
     research_start: pd.Timestamp,
     progress: Callable[[float, str], None] | None,
     analyze_cache: dict[tuple[bool, tuple[tuple[str, int], ...]], pd.DataFrame],
+    storage: optuna.storages.RDBStorage,
+    on_trial_complete: Callable[[int, float, str], None] | None = None,
+    label_mode: str = LABEL_VERSION,
+    acceptance_mode: str = "standard",
+    opt_tier: str = DEFAULT_TIER,
+    purge_hours: int = 24,
+    base_xgb: dict[str, Any] | None = None,
 ) -> tuple[dict[str, int], float | None, int]:
     """Optimize strategy param_space on rolling validation folds using Spec 5.3 objective."""
     if n_trials <= 0 or not space:
         return {}, None, 0
 
-    _emit_progress(progress, 0.08, f"Starting Optuna tuning ({n_trials} trials)")
+    xgb_seed = dict(base_xgb or (WAVE_DEFAULT_XGB_PARAMS if acceptance_mode == "wave" else DEFAULT_XGB_PARAMS))
+    search_window = "full" if acceptance_mode == "wave" else "1y"
+
     study = optuna.create_study(
+        study_name="strategy_search",
+        storage=storage,
         direction="maximize",
         sampler=optuna.samplers.TPESampler(seed=42),
+        load_if_exists=True,
     )
-    mid_params = {
-        f"strategy__{name}": int((int(low) + max(int(low), int(high))) // 2)
-        for name, (low, high) in space.items()
-    }
-    study.enqueue_trial(mid_params)
-    completed = 0
+    already_completed = _fail_stale_running_trials(storage, study)
+    if len(study.trials) == 0:
+        try:
+            strat_defaults = default_params(strategy)
+        except Exception:
+            strat_defaults = {}
+        init_params: dict[str, int] = {}
+        for name, (low, high) in space.items():
+            lo_i, hi_i = int(low), max(int(low), int(high))
+            val = strat_defaults.get(name)
+            if val is not None and lo_i <= int(val) <= hi_i:
+                init_params[f"strategy__{name}"] = int(val)
+            else:
+                init_params[f"strategy__{name}"] = int((lo_i + hi_i) // 2)
+        study.enqueue_trial(init_params)
+
+    remaining = max(0, n_trials - already_completed)
+    completed = already_completed
+    if already_completed > 0:
+        resume_frac = 0.08 + 0.37 * (min(already_completed, n_trials) / max(1, n_trials))
+        _emit_progress(
+            progress,
+            resume_frac,
+            f"Resuming Optuna tuning ({already_completed}/{n_trials} completed)",
+        )
+    else:
+        _emit_progress(progress, 0.08, f"Starting Optuna tuning ({n_trials} trials)")
 
     def _objective(trial: optuna.Trial) -> float:
         nonlocal completed
@@ -645,13 +1020,16 @@ def _run_optuna_strategy_search(
         res_pair = _run_rolling_pair(
             analyzed_trial,
             optuna_folds,
-            window_b="1y",
-            window_s="1y",
+            window_b=search_window,
+            window_s=search_window,
             pair=pair,
-            xgb_b=DEFAULT_XGB_PARAMS,
-            xgb_s=DEFAULT_XGB_PARAMS,
+            xgb_b=xgb_seed,
+            xgb_s=xgb_seed,
             threads=worker_threads,
             research_start=research_start,
+            label_mode=label_mode,
+            acceptance_mode=acceptance_mode,
+            purge_hours=purge_hours,
         )
         viable = tuple(
             side for side in ("B", "S") if _side_viable_in_folds(res_pair[side]["fold_records"])
@@ -661,21 +1039,30 @@ def _run_optuna_strategy_search(
             active_sides=viable,
             num_folds=len(optuna_folds),
             brier_by_side=res_pair["brier"],
-            tier=DEFAULT_TIER,
+            tier=opt_tier,
+            acceptance_mode=acceptance_mode,
         )
         completed += 1
-        frac = 0.08 + 0.37 * (completed / max(1, n_trials))
-        _emit_progress(progress, frac, f"Optuna trial {completed}/{n_trials}")
+        frac = 0.08 + 0.37 * (min(completed, n_trials) / max(1, n_trials))
+        msg = f"Optuna trial {completed}/{n_trials}"
+        _emit_progress(progress, frac, msg)
+        if on_trial_complete is not None:
+            on_trial_complete(completed, frac, msg)
         return val_score
 
-    study.optimize(_objective, n_trials=n_trials, n_jobs=1)
+    if remaining > 0:
+        study.optimize(_objective, n_trials=remaining, n_jobs=1)
+
+    complete_trials = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+    if not complete_trials:
+        return {}, None, 0
     best_trial = study.best_trial
     best_params = {
         name: int(best_trial.params[f"strategy__{name}"])
         for name in space
         if f"strategy__{name}" in best_trial.params
     }
-    return best_params, float(best_trial.value), completed
+    return best_params, float(best_trial.value), len(complete_trials)
 
 
 def _compare_windows(
@@ -686,10 +1073,16 @@ def _compare_windows(
     pair: str,
     worker_threads: int,
     research_start: pd.Timestamp,
+    label_mode: str = LABEL_VERSION,
+    acceptance_mode: str = "standard",
+    opt_tier: str = DEFAULT_TIER,
+    purge_hours: int = 24,
+    base_xgb: dict[str, Any] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str | None]]:
     """Compare 1y, 2y, 3y, full history windows on the exact same common folds."""
     window_cmp: dict[str, dict[str, Any]] = {}
     scores_by_side: dict[str, dict[str, float]] = {"B": {}, "S": {}}
+    xgb_seed = dict(base_xgb or (WAVE_DEFAULT_XGB_PARAMS if acceptance_mode == "wave" else DEFAULT_XGB_PARAMS))
 
     for win_name in WINDOW_SPECS:
         elig = eligibility[win_name]
@@ -700,7 +1093,7 @@ def _compare_windows(
                 "required_days": elig["required_days"],
                 "eligible_folds": 0,
                 "common_folds_evaluated": 0,
-                "common_metrics": empty_metrics(),
+                "common_metrics": empty_metrics(acceptance_mode),
                 "calibration_brier": {"B": None, "S": None},
             }
             continue
@@ -711,10 +1104,13 @@ def _compare_windows(
             window_b=win_name,
             window_s=win_name,
             pair=pair,
-            xgb_b=DEFAULT_XGB_PARAMS,
-            xgb_s=DEFAULT_XGB_PARAMS,
+            xgb_b=xgb_seed,
+            xgb_s=xgb_seed,
             threads=worker_threads,
             research_start=research_start,
+            label_mode=label_mode,
+            acceptance_mode=acceptance_mode,
+            purge_hours=purge_hours,
         )
         window_cmp[win_name] = {
             "status": "evaluated",
@@ -731,17 +1127,21 @@ def _compare_windows(
                     res_common["metrics"][side],
                     num_folds=len(common_folds),
                     brier=res_common["brier"][side],
-                    tier=DEFAULT_TIER,
+                    tier=opt_tier,
+                    acceptance_mode=acceptance_mode,
                 )
 
     chosen_window: dict[str, str | None] = {}
     eligible_names = [w for w, info in eligibility.items() if info["status"] == "eligible"]
+    default_fallback = "full" if (acceptance_mode == "wave" and "full" in eligible_names) else (
+        eligible_names[0] if eligible_names else "1y"
+    )
     for side in ("B", "S"):
         cand_scores = scores_by_side[side]
         if cand_scores:
             chosen_window[side] = max(cand_scores, key=lambda w: cand_scores[w])
         else:
-            chosen_window[side] = eligible_names[0] if eligible_names else "1y"
+            chosen_window[side] = default_fallback
     return window_cmp, chosen_window
 
 
@@ -754,12 +1154,18 @@ def _compare_czsc(
     pair: str,
     worker_threads: int,
     research_start: pd.Timestamp,
+    label_mode: str = LABEL_VERSION,
+    acceptance_mode: str = "standard",
+    opt_tier: str = DEFAULT_TIER,
+    purge_hours: int = 24,
+    base_xgb: dict[str, Any] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], bool]:
     """Compare CZSC on vs off across the exact same common rolling folds."""
     czsc_cmp: dict[str, dict[str, Any]] = {}
     czsc_scores: dict[str, float] = {}
-    win_b = chosen_window["B"] or "1y"
-    win_s = chosen_window["S"] or "1y"
+    win_b = chosen_window["B"] or ("full" if acceptance_mode == "wave" else "1y")
+    win_s = chosen_window["S"] or ("full" if acceptance_mode == "wave" else "1y")
+    xgb_seed = dict(base_xgb or (WAVE_DEFAULT_XGB_PARAMS if acceptance_mode == "wave" else DEFAULT_XGB_PARAMS))
 
     for key, use_flag, df_analyzed in (("on", True, analyzed_on), ("off", False, analyzed_off)):
         res = _run_rolling_pair(
@@ -768,10 +1174,13 @@ def _compare_czsc(
             window_b=win_b,
             window_s=win_s,
             pair=pair,
-            xgb_b=DEFAULT_XGB_PARAMS,
-            xgb_s=DEFAULT_XGB_PARAMS,
+            xgb_b=xgb_seed,
+            xgb_s=xgb_seed,
             threads=worker_threads,
             research_start=research_start,
+            label_mode=label_mode,
+            acceptance_mode=acceptance_mode,
+            purge_hours=purge_hours,
         )
         viable = tuple(s for s in ("B", "S") if _side_viable_in_folds(res[s]["fold_records"])) or ("B", "S")
         czsc_scores[key] = score_joint_metrics(
@@ -779,7 +1188,8 @@ def _compare_czsc(
             active_sides=viable,
             num_folds=len(common_folds),
             brier_by_side=res["brier"],
-            tier=DEFAULT_TIER,
+            tier=opt_tier,
+            acceptance_mode=acceptance_mode,
         )
         czsc_cmp[key] = {
             "status": "evaluated",
@@ -793,6 +1203,11 @@ def _compare_czsc(
             "alerts_70": {
                 "B": int(res["metrics"]["B"][DEFAULT_TIER]["total"]),
                 "S": int(res["metrics"]["S"][DEFAULT_TIER]["total"]),
+            },
+            "alerts_target": {
+                "tier": opt_tier,
+                "B": int(res["metrics"]["B"][opt_tier]["total"]),
+                "S": int(res["metrics"]["S"][opt_tier]["total"]),
             },
             "calibration_brier": res["brier"],
             "feature_count": len(_feature_columns(df_analyzed)),
@@ -815,11 +1230,17 @@ def _refine_xgb_per_side(
     worker_threads: int,
     research_start: pd.Timestamp,
     progress: Callable[[float, str], None] | None,
+    storage: optuna.storages.RDBStorage,
+    label_mode: str = LABEL_VERSION,
+    acceptance_mode: str = "standard",
+    opt_tier: str = DEFAULT_TIER,
+    purge_hours: int = 24,
 ) -> dict[str, dict[str, Any]]:
     """Run independent per-side Optuna XGBoost hyperparameter refinement."""
+    seed_xgb = WAVE_DEFAULT_XGB_PARAMS if acceptance_mode == "wave" else DEFAULT_XGB_PARAMS
     xgb_by_side: dict[str, dict[str, Any]] = {
-        "B": dict(DEFAULT_XGB_PARAMS),
-        "S": dict(DEFAULT_XGB_PARAMS),
+        "B": dict(seed_xgb),
+        "S": dict(seed_xgb),
     }
     if not (n_trials >= 2 or (n_trials >= 1 and not has_strategy_space)):
         return xgb_by_side
@@ -827,17 +1248,24 @@ def _refine_xgb_per_side(
     side_trials = max(1, min(n_trials, 5))
     for idx_side, side in enumerate(("B", "S")):
         _emit_progress(progress, 0.72 + 0.04 * idx_side, f"Refining XGBoost params for side {side}")
-        win_side = chosen_window[side] or "1y"
+        win_side = chosen_window[side] or ("full" if acceptance_mode == "wave" else "1y")
         elig_ids = set(eligibility[win_side]["eligible_fold_indices"])
-        eval_folds = [f for f in folds if f["fold_index"] in elig_ids][-4:]
+        # Wave strategies need multi-year folds (up to 12 folds = 3y) so rolling trade counts reach >= 30.
+        max_refine_folds = 12 if acceptance_mode == "wave" else 4
+        eval_folds = [f for f in folds if f["fold_index"] in elig_ids][-max_refine_folds:]
         if not eval_folds:
             continue
 
         side_study = optuna.create_study(
+            study_name=f"xgb_refine_{side}",
+            storage=storage,
             direction="maximize",
             sampler=optuna.samplers.TPESampler(seed=100 + idx_side),
+            load_if_exists=True,
         )
-        side_study.enqueue_trial({f"xgb__{k}": v for k, v in DEFAULT_XGB_PARAMS.items()})
+        already_completed = _fail_stale_running_trials(storage, side_study)
+        if len(side_study.trials) == 0:
+            side_study.enqueue_trial({f"xgb__{k}": v for k, v in seed_xgb.items()})
 
         def _side_objective(
             trial: optuna.Trial,
@@ -856,6 +1284,9 @@ def _refine_xgb_per_side(
                 xgb_params=cand_xgb,
                 threads=worker_threads,
                 research_start=research_start,
+                label_mode=label_mode,
+                acceptance_mode=acceptance_mode,
+                purge_hours=purge_hours,
             )
             if not _side_viable_in_folds(res_s["fold_records"]):
                 return -500.0
@@ -863,11 +1294,15 @@ def _refine_xgb_per_side(
                 res_s["metrics"],
                 num_folds=len(f_list),
                 brier=res_s["brier"],
-                tier=DEFAULT_TIER,
+                tier=opt_tier,
+                acceptance_mode=acceptance_mode,
             )
 
-        side_study.optimize(_side_objective, n_trials=side_trials, n_jobs=1)
-        if side_study.best_value > -500.0:
+        remaining = max(0, side_trials - already_completed)
+        if remaining > 0:
+            side_study.optimize(_side_objective, n_trials=remaining, n_jobs=1)
+        complete_trials = [t for t in side_study.trials if t.state == optuna.trial.TrialState.COMPLETE]
+        if complete_trials and side_study.best_value > -500.0:
             bp = side_study.best_params
             xgb_by_side[side] = {
                 "n_estimators": int(bp["xgb__n_estimators"]),
@@ -895,11 +1330,14 @@ def _collect_rolling_folds(
     best_params: dict[str, int],
     worker_threads: int,
     research_start: pd.Timestamp,
+    label_mode: str = LABEL_VERSION,
+    acceptance_mode: str = "standard",
+    purge_hours: int = 24,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Collect full chronological fold records and aggregated rolling metrics."""
     rolling_by_side: dict[str, dict[str, Any]] = {}
     for side in ("B", "S"):
-        w_side = chosen_window[side] or "1y"
+        w_side = chosen_window[side] or ("full" if acceptance_mode == "wave" else "1y")
         elig_ids = set(eligibility[w_side]["eligible_fold_indices"])
         side_folds = [f for f in folds if f["fold_index"] in elig_ids]
         rolling_by_side[side] = _evaluate_rolling_side_on_folds(
@@ -912,6 +1350,9 @@ def _collect_rolling_folds(
             xgb_params=xgb_by_side[side],
             threads=worker_threads,
             research_start=research_start,
+            label_mode=label_mode,
+            acceptance_mode=acceptance_mode,
+            purge_hours=purge_hours,
         )
 
     fold_map: dict[int, dict[str, Any]] = {
@@ -922,7 +1363,7 @@ def _collect_rolling_folds(
             "is_common_fold": f["fold_index"] in common_fold_ids,
             "use_czsc": chosen_use_czsc,
             "params": best_params,
-            "purge_hours": 24,
+            "purge_hours": int(purge_hours),
             "sides": {},
         }
         for f in folds
@@ -937,23 +1378,46 @@ def _collect_rolling_folds(
 
 
 def _fit_final_models(
-    analyzed_research: pd.DataFrame,
+    analyzed_research: pd.DataFrame | None,
     chosen_window: dict[str, str | None],
     xgb_by_side: dict[str, dict[str, Any]],
     *,
     pair: str,
-    feature_cols: list[str],
+    feature_cols: list[str] | None,
     output_dir: Path,
     research_start: pd.Timestamp,
     sealed_start: pd.Timestamp,
     worker_threads: int,
+    saved_final_models: dict[str, Any] | None = None,
+    on_side_complete: Callable[[str, dict[str, Any]], None] | None = None,
+    label_mode: str = LABEL_VERSION,
+    acceptance_mode: str = "standard",
+    purge_hours: int = 24,
 ) -> tuple[dict[str, dict[str, Any] | None], dict[str, dict[str, Any]]]:
     """Fit and calibrate final per-side models strictly on pre-sealed research history."""
     final_bundles: dict[str, dict[str, Any] | None] = {}
     sides_info: dict[str, dict[str, Any]] = {}
+    saved_map = saved_final_models or {}
 
     for side in ("B", "S"):
-        w_side = chosen_window[side] or "1y"
+        saved_entry = saved_map.get(side)
+        if isinstance(saved_entry, dict) and saved_entry.get("done") and isinstance(saved_entry.get("info"), dict):
+            saved_info = dict(saved_entry["info"])
+            if saved_info.get("status") == "trained":
+                loaded = _load_side_bundle(output_dir, side, saved_info)
+                if loaded is not None:
+                    final_bundles[side] = loaded
+                    sides_info[side] = saved_info
+                    continue
+            else:
+                final_bundles[side] = None
+                sides_info[side] = saved_info
+                continue
+
+        if analyzed_research is None or feature_cols is None:
+            raise RuntimeError(f"Analyzed research frame required to fit side {side}")
+
+        w_side = chosen_window[side] or ("full" if acceptance_mode == "wave" else "1y")
         train_start, cal_start, _ = window_train_bounds(research_start, sealed_start, w_side)
         fit_raw = analyzed_research.loc[
             (analyzed_research["date"] >= train_start) & (analyzed_research["date"] < cal_start)
@@ -962,8 +1426,21 @@ def _fit_final_models(
             (analyzed_research["date"] >= cal_start) & (analyzed_research["date"] < sealed_start)
         ].reset_index(drop=True)
 
-        fit_labeled = with_labels(fit_raw)
-        cal_labeled = with_labels(cal_raw)
+        fit_labeled = with_labels(fit_raw, label_mode=label_mode)
+        cal_labeled = with_labels(cal_raw, label_mode=label_mode)
+
+        sig_col = SIDE_CONFIG[side]["signal_col"]
+        lbl_col = SIDE_CONFIG[side]["label_col"]
+        cal_c_mask = cal_labeled[sig_col].eq(1) & cal_labeled[lbl_col].notna()
+        cal_n = int(cal_c_mask.sum())
+        cal_pos = int((cal_labeled.loc[cal_c_mask, lbl_col] >= 0.5).sum()) if cal_n else 0
+        full_train_labeled = None
+        if cal_n < 32 or cal_pos < 6 or (cal_n - cal_pos) < 6:
+            full_raw = analyzed_research.loc[
+                (analyzed_research["date"] >= train_start) & (analyzed_research["date"] < sealed_start)
+            ].reset_index(drop=True)
+            full_train_labeled = with_labels(full_raw, label_mode=label_mode)
+
         side_dir = output_dir / f"side_{side}"
 
         with tempfile.TemporaryDirectory(prefix=f"btc_select_tmp_{side}_") as tmp_dir:
@@ -977,6 +1454,8 @@ def _fit_final_models(
                 threads=worker_threads,
                 work_dir=Path(tmp_dir),
                 save_dir=side_dir,
+                full_train_df=full_train_labeled,
+                purge_hours=purge_hours,
             )
 
         final_bundles[side] = bundle
@@ -984,8 +1463,8 @@ def _fit_final_models(
             "status": fit_info["status"],
             "reason": fit_info["reason"],
             "available_range": [train_start, sealed_start],
-            "fit_range": [train_start, cal_start],
-            "cal_range": [cal_start, sealed_start],
+            "fit_range": [train_start, sealed_start if fit_info["calibration_mode"] == "purged_oof" else cal_start],
+            "cal_range": [train_start if fit_info["calibration_mode"] == "purged_oof" else cal_start, sealed_start],
             "fit_samples": fit_info["fit_samples"],
             "fit_positives": fit_info["fit_positives"],
             "calibration_samples": fit_info["calibration_samples"],
@@ -995,13 +1474,19 @@ def _fit_final_models(
             "chosen_window": w_side,
             "feature_count": len(feature_cols),
             "features": list(feature_cols),
-            "model_file": f"side_{side}/calibrator.joblib" if bundle is not None else None,
+            "model_file": f"side_{side}/{INFERENCE_FILE}" if bundle is not None else None,
             "calibration": {
                 "method": "sigmoid",
+                "monotonic": True,
+                "mode": fit_info["calibration_mode"],
+                "slope": fit_info["calibration_slope"],
+                "intercept": fit_info["calibration_intercept"],
                 "brier_raw": fit_info["brier_raw"],
                 "brier_calibrated": fit_info["brier_calibrated"],
             },
         }
+        if on_side_complete is not None:
+            on_side_complete(side, sides_info[side])
     return final_bundles, sides_info
 
 
@@ -1015,11 +1500,14 @@ def _evaluate_sealed_holdout(
     chosen_use_czsc: bool,
     params_arg: dict[str, int] | None,
     sealed_start: pd.Timestamp,
+    label_mode: str = LABEL_VERSION,
+    acceptance_mode: str = "standard",
+    rolling_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate frozen candidate models once on the untouched 1-year sealed test set."""
     full_analyzed = analyze(clean_frame, symbol, strategy, use_czsc=chosen_use_czsc, params=params_arg)
     sealed_analyzed = full_analyzed.loc[full_analyzed["date"] >= sealed_start].reset_index(drop=True)
-    sealed_labeled = with_labels(sealed_analyzed)
+    sealed_labeled = with_labels(sealed_analyzed, label_mode=label_mode)
     sealed_scored = sealed_labeled.copy()
 
     for side in ("B", "S"):
@@ -1033,7 +1521,10 @@ def _evaluate_sealed_holdout(
             (sealed_scored[sig_col].eq(1) & sealed_scored[lbl_col].notna()).sum()
         )
 
-    return evaluate(sealed_scored)
+    raw_sealed = evaluate(sealed_scored, acceptance_mode=acceptance_mode)
+    if acceptance_mode == "wave" and rolling_metrics is not None:
+        return apply_wave_acceptance(raw_sealed, rolling_metrics)
+    return raw_sealed
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -1074,9 +1565,13 @@ def _insufficient_report(
     output: Path,
     split: dict[str, Any],
     reason: str,
+    label_mode: str = LABEL_VERSION,
 ) -> dict[str, Any]:
     """Persist and return an honest empty report when history is insufficient."""
-    metrics = empty_metrics()
+    spec = label_spec(label_mode)
+    acceptance_mode = str(spec["acceptance_mode"])
+    purge_hours = int(spec["purge_hours"])
+    metrics = empty_metrics(acceptance_mode)
     sides_info = {
         side: {
             "status": "insufficient",
@@ -1092,7 +1587,7 @@ def _insufficient_report(
             "feature_count": 0,
             "features": [],
             "model_file": None,
-            "calibration": {"method": "sigmoid", "brier_raw": None, "brier_calibrated": None},
+            "calibration": {"method": "sigmoid", "monotonic": True, "brier_raw": None, "brier_calibrated": None},
         }
         for side in ("B", "S")
     }
@@ -1103,7 +1598,7 @@ def _insufficient_report(
             "required_days": int(span.days) if span is not None else 365,
             "eligible_folds": 0,
             "common_folds_evaluated": 0,
-            "common_metrics": empty_metrics(),
+            "common_metrics": empty_metrics(acceptance_mode),
             "calibration_brier": {"B": None, "S": None},
         }
         for w, span in WINDOW_SPECS.items()
@@ -1112,7 +1607,8 @@ def _insufficient_report(
         "schema_version": SCHEMA_VERSION,
         "model_version": output.name,
         "engine_version": MODEL_ENGINE_VERSION,
-        "label_version": LABEL_VERSION,
+        "label_version": label_mode,
+        "acceptance_mode": acceptance_mode,
         "symbol": symbol,
         "strategy": strategy,
         "use_czsc": True,
@@ -1123,7 +1619,8 @@ def _insufficient_report(
         "schema_version": SCHEMA_VERSION,
         "model_version": output.name,
         "engine_version": MODEL_ENGINE_VERSION,
-        "label_version": LABEL_VERSION,
+        "label_version": label_mode,
+        "acceptance_mode": acceptance_mode,
         "versions": _runtime_versions(),
         "symbol": symbol,
         "strategy": strategy,
@@ -1141,7 +1638,7 @@ def _insufficient_report(
             "sealed_start": split["sealed_start"],
             "sealed_end": split["sealed_end"],
             "sealed_bars": int(len(split["sealed"])),
-            "purge_hours": 24,
+            "purge_hours": purge_hours,
         },
         "selection": {
             "chosen_use_czsc": True,
@@ -1157,7 +1654,7 @@ def _insufficient_report(
         "rolling_validation": {
             "total_folds": 0,
             "common_fold_indices": [],
-            "metrics": empty_metrics(),
+            "metrics": empty_metrics(acceptance_mode),
             "window_comparison": window_cmp,
             "czsc_comparison": {
                 "on": {
@@ -1165,14 +1662,14 @@ def _insufficient_report(
                     "reason": reason,
                     "use_czsc": True,
                     "folds_evaluated": 0,
-                    "metrics": empty_metrics(),
+                    "metrics": empty_metrics(acceptance_mode),
                 },
                 "off": {
                     "status": "skipped",
                     "reason": reason,
                     "use_czsc": False,
                     "folds_evaluated": 0,
-                    "metrics": empty_metrics(),
+                    "metrics": empty_metrics(acceptance_mode),
                 },
             },
         },
@@ -1189,6 +1686,7 @@ def _insufficient_report(
     }
     _atomic_write_json(output / MANIFEST_FILENAME, manifest)
     _atomic_write_json(output / REPORT_FILENAME, report)
+    _clear_checkpoint(output)
     return to_json_safe(report)
 
 
@@ -1200,6 +1698,7 @@ def _build_details_summary(
     sides_info: dict[str, dict[str, Any]],
     sealed_metrics: dict[str, dict[str, dict[str, Any]]],
     window_cmp: dict[str, dict[str, Any]],
+    summary_tier: str = DEFAULT_TIER,
 ) -> str:
     skipped_wins = [w for w, info in window_cmp.items() if info["status"] == "skipped"]
     win_desc = f"B={chosen_window['B'] or 'none'}, S={chosen_window['S'] or 'none'}"
@@ -1209,19 +1708,25 @@ def _build_details_summary(
     side_parts: list[str] = []
     for side in ("B", "S"):
         info = sides_info[side]
-        m70 = sealed_metrics[side][DEFAULT_TIER]
+        mt = sealed_metrics[side][summary_tier]
         if info["status"] != "trained":
             side_parts.append(f"{side}: insufficient ({info['reason']})")
         else:
-            status_tag = "PASS" if m70["passed"] else "FAIL"
+            status_tag = "PASS" if mt["passed"] else "FAIL"
+            avg_ret = mt.get("avg_return")
+            pf = mt.get("profit_factor")
+            pnl_part = ""
+            if avg_ret is not None:
+                pf_str = f"{pf:.2f}" if pf is not None else "inf"
+                pnl_part = f", avg={avg_ret * 100:+.2f}%, PF={pf_str}"
             side_parts.append(
-                f"{side}: {m70['hits']}/{m70['total']} ({m70['rate'] * 100:.1f}%, "
-                f"CI [{m70['low'] * 100:.1f}%, {m70['high'] * 100:.1f}%], {status_tag})"
+                f"{side}: {mt['hits']}/{mt['total']} ({mt['rate'] * 100:.1f}%, "
+                f"CI [{mt['low'] * 100:.1f}%, {mt['high'] * 100:.1f}%]{pnl_part}, {status_tag})"
             )
 
     return (
         f"{symbol} | czsc={'on' if chosen_use_czsc else 'off'} | windows={win_desc} | "
-        f"sealed 70%: " + "; ".join(side_parts)
+        f"sealed {summary_tier}%: " + "; ".join(side_parts)
     )
 
 
@@ -1240,9 +1745,50 @@ def train(
     pair = _freqai_pair(symbol)
     worker_threads = max(1, int(threads))
     n_trials = max(0, int(trials))
+    label_mode = strategy_label_mode(strategy)
+    spec = label_spec(label_mode)
+    acceptance_mode = str(spec["acceptance_mode"])
+    purge_hours = int(spec["purge_hours"])
+    opt_tier = WAVE_DEFAULT_TIER if acceptance_mode == "wave" else DEFAULT_TIER
+    base_xgb = WAVE_DEFAULT_XGB_PARAMS if acceptance_mode == "wave" else DEFAULT_XGB_PARAMS
 
-    _emit_progress(progress, 0.02, "Normalizing OHLCV and reserving past 1-year sealed set")
-    clean_frame = normalize_ohlcv_frame(frame)
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    checkpoint = _load_checkpoint(output_dir)
+    is_resume = bool(checkpoint.get("data_cutoff"))
+    checkpoint.setdefault("version", output_dir.name)
+    checkpoint.setdefault("symbol", symbol)
+    checkpoint.setdefault("strategy", strategy)
+    checkpoint["trials"] = n_trials
+    checkpoint["threads"] = worker_threads
+    checkpoint.setdefault("created", _now_ms())
+    checkpoint.setdefault("stage", "init")
+    checkpoint.setdefault("final_models", {})
+
+    last_emitted_pct = 0.0
+
+    def _report_progress(pct: float, message: str, *, stage: str | None = None, persist: bool = False) -> None:
+        nonlocal last_emitted_pct
+        clamped = float(max(0.0, min(1.0, pct)))
+        if clamped < last_emitted_pct:
+            clamped = last_emitted_pct
+        last_emitted_pct = clamped
+        if stage is not None:
+            checkpoint["stage"] = stage
+        checkpoint["progress"] = round(clamped * 100.0, 2)
+        checkpoint["message"] = message
+        if persist:
+            _save_checkpoint(output_dir, checkpoint)
+        _emit_progress(progress, clamped, message)
+
+    init_pct = max(0.02, min(0.95, float(checkpoint.get("progress") or 0.0) / 100.0)) if is_resume else 0.02
+    _report_progress(
+        init_pct,
+        "Resuming from checkpoint and verifying frozen OHLCV range"
+        if is_resume
+        else "Normalizing OHLCV and reserving past 1-year sealed set",
+        stage=str(checkpoint.get("stage") or "init"),
+    )
+    clean_frame = _apply_data_cutoff(normalize_ohlcv_frame(frame), checkpoint)
     split = split_research_and_sealed(clean_frame, sealed_span=ONE_YEAR)
 
     research_df: pd.DataFrame = split["research"]
@@ -1270,118 +1816,332 @@ def train(
             f"(missing ~{missing_days:.1f}d / {int(round(missing_days * 96))} 15m bars)."
         )
         report = _insufficient_report(
-            symbol=symbol, strategy=strategy, output=output_dir, split=split, reason=reason
+            symbol=symbol,
+            strategy=strategy,
+            output=output_dir,
+            split=split,
+            reason=reason,
+            label_mode=label_mode,
         )
         _emit_progress(progress, 1.0, reason)
         return report
+
+    _save_checkpoint(output_dir, checkpoint)
 
     eligibility, common_fold_ids = summarize_window_eligibility(folds, research_start, sealed_start)
     common_folds = [f for f in folds if f["fold_index"] in common_fold_ids]
     optuna_folds = common_folds if len(common_folds) >= 2 else folds[-min(4, len(folds)) :]
 
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
     space = param_space(strategy)
     analyze_cache: dict[tuple[bool, tuple[tuple[str, int], ...]], pd.DataFrame] = {}
-    best_params, optuna_best_value, completed_trials = _run_optuna_strategy_search(
-        research_df,
-        optuna_folds,
-        symbol=symbol,
-        pair=pair,
-        strategy=strategy,
-        space=space,
-        n_trials=n_trials,
-        worker_threads=worker_threads,
-        research_start=research_start,
-        progress=progress,
-        analyze_cache=analyze_cache,
-    )
+    storage: optuna.storages.RDBStorage | None = _open_optuna_storage(output_dir)
 
-    _emit_progress(progress, 0.50, "Comparing 1y/2y/3y/full history windows on common folds")
-    params_arg = best_params if best_params else None
-    analyzed_on = _analyze_cached(
-        analyze_cache, research_df, symbol, strategy, use_czsc=True, params=params_arg
-    )
-    analyzed_off = _analyze_cached(
-        analyze_cache, research_df, symbol, strategy, use_czsc=False, params=params_arg
-    )
+    try:
+        saved_search = checkpoint.get("strategy_search")
+        if isinstance(saved_search, dict) and saved_search.get("done"):
+            best_params = {str(k): int(v) for k, v in (saved_search.get("best_params") or {}).items()}
+            raw_best = saved_search.get("optuna_best_value")
+            optuna_best_value = float(raw_best) if raw_best is not None else None
+            completed_trials = int(saved_search.get("completed_trials") or 0)
+            _report_progress(0.45, f"Restored Optuna search ({completed_trials}/{n_trials} trials)", stage="compare_windows")
+        else:
+            checkpoint["stage"] = "optuna_strategy"
 
-    window_cmp, chosen_window = _compare_windows(
-        analyzed_on,
-        common_folds,
-        eligibility,
-        pair=pair,
-        worker_threads=worker_threads,
-        research_start=research_start,
-    )
+            def _on_strategy_trial(done_count: int, frac: float, msg: str) -> None:
+                checkpoint["stage"] = "optuna_strategy"
+                checkpoint["progress"] = round(float(max(0.0, min(1.0, frac))) * 100.0, 2)
+                checkpoint["message"] = msg
+                checkpoint["strategy_search"] = {
+                    "done": False,
+                    "completed_trials": done_count,
+                }
+                _save_checkpoint(output_dir, checkpoint)
 
-    _emit_progress(progress, 0.65, "Comparing CZSC on/off on common rolling folds")
-    czsc_cmp, chosen_use_czsc = _compare_czsc(
-        analyzed_on,
-        analyzed_off,
-        common_folds,
-        chosen_window,
-        pair=pair,
-        worker_threads=worker_threads,
-        research_start=research_start,
-    )
+            best_params, optuna_best_value, completed_trials = _run_optuna_strategy_search(
+                research_df,
+                optuna_folds,
+                symbol=symbol,
+                pair=pair,
+                strategy=strategy,
+                space=space,
+                n_trials=n_trials,
+                worker_threads=worker_threads,
+                research_start=research_start,
+                progress=lambda p, m: _report_progress(p, m, stage="optuna_strategy"),
+                analyze_cache=analyze_cache,
+                storage=storage,
+                on_trial_complete=_on_strategy_trial,
+                label_mode=label_mode,
+                acceptance_mode=acceptance_mode,
+                opt_tier=opt_tier,
+                purge_hours=purge_hours,
+                base_xgb=base_xgb,
+            )
+            checkpoint["strategy_search"] = {
+                "done": True,
+                "best_params": dict(best_params),
+                "optuna_best_value": optuna_best_value,
+                "completed_trials": completed_trials,
+            }
+            _report_progress(
+                0.48,
+                f"Optuna tuning complete ({completed_trials}/{n_trials})",
+                stage="compare_windows",
+                persist=True,
+            )
 
-    chosen_research_analyzed = analyzed_on if chosen_use_czsc else analyzed_off
-    chosen_feature_cols = _feature_columns(chosen_research_analyzed)
+        params_arg = best_params if best_params else None
 
-    xgb_by_side = _refine_xgb_per_side(
-        chosen_research_analyzed,
-        folds,
-        eligibility,
-        chosen_window,
-        pair=pair,
-        feature_cols=chosen_feature_cols,
-        n_trials=n_trials,
-        has_strategy_space=bool(space),
-        worker_threads=worker_threads,
-        research_start=research_start,
-        progress=progress,
-    )
+        saved_win = checkpoint.get("window_comparison")
+        if isinstance(saved_win, dict) and saved_win.get("done"):
+            window_cmp = saved_win["window_cmp"]
+            chosen_window = saved_win["chosen_window"]
+            _report_progress(0.65, "Restored history window comparison", stage="compare_czsc")
+        else:
+            _report_progress(
+                0.50,
+                "Comparing 1y/2y/3y/full history windows on common folds",
+                stage="compare_windows",
+                persist=True,
+            )
+            analyzed_on = _analyze_cached(
+                analyze_cache, research_df, symbol, strategy, use_czsc=True, params=params_arg
+            )
+            window_cmp, chosen_window = _compare_windows(
+                analyzed_on,
+                common_folds,
+                eligibility,
+                pair=pair,
+                worker_threads=worker_threads,
+                research_start=research_start,
+                label_mode=label_mode,
+                acceptance_mode=acceptance_mode,
+                opt_tier=opt_tier,
+                purge_hours=purge_hours,
+                base_xgb=base_xgb,
+            )
+            checkpoint["window_comparison"] = {
+                "done": True,
+                "window_cmp": window_cmp,
+                "chosen_window": chosen_window,
+            }
+            _report_progress(
+                0.64,
+                "History window comparison complete",
+                stage="compare_czsc",
+                persist=True,
+            )
 
-    _emit_progress(progress, 0.80, "Collecting full rolling fold metrics")
-    ordered_folds, rolling_metrics = _collect_rolling_folds(
-        chosen_research_analyzed,
-        folds,
-        common_fold_ids,
-        eligibility,
-        chosen_window,
-        xgb_by_side,
-        pair=pair,
-        feature_cols=chosen_feature_cols,
-        chosen_use_czsc=chosen_use_czsc,
-        best_params=best_params,
-        worker_threads=worker_threads,
-        research_start=research_start,
-    )
+        saved_czsc = checkpoint.get("czsc_comparison")
+        if isinstance(saved_czsc, dict) and saved_czsc.get("done"):
+            czsc_cmp = saved_czsc["czsc_cmp"]
+            chosen_use_czsc = bool(saved_czsc["chosen_use_czsc"])
+            _report_progress(0.72, "Restored CZSC on/off comparison", stage="refine_xgb")
+        else:
+            _report_progress(
+                0.65,
+                "Comparing CZSC on/off on common rolling folds",
+                stage="compare_czsc",
+                persist=True,
+            )
+            analyzed_on = _analyze_cached(
+                analyze_cache, research_df, symbol, strategy, use_czsc=True, params=params_arg
+            )
+            analyzed_off = _analyze_cached(
+                analyze_cache, research_df, symbol, strategy, use_czsc=False, params=params_arg
+            )
+            czsc_cmp, chosen_use_czsc = _compare_czsc(
+                analyzed_on,
+                analyzed_off,
+                common_folds,
+                chosen_window,
+                pair=pair,
+                worker_threads=worker_threads,
+                research_start=research_start,
+                label_mode=label_mode,
+                acceptance_mode=acceptance_mode,
+                opt_tier=opt_tier,
+                purge_hours=purge_hours,
+                base_xgb=base_xgb,
+            )
+            checkpoint["czsc_comparison"] = {
+                "done": True,
+                "czsc_cmp": czsc_cmp,
+                "chosen_use_czsc": chosen_use_czsc,
+            }
+            _report_progress(
+                0.71,
+                "CZSC comparison complete",
+                stage="refine_xgb",
+                persist=True,
+            )
 
-    _emit_progress(progress, 0.86, "Fitting final calibrated models on pre-sealed research history")
-    final_bundles, sides_info = _fit_final_models(
-        chosen_research_analyzed,
-        chosen_window,
-        xgb_by_side,
-        pair=pair,
-        feature_cols=chosen_feature_cols,
-        output_dir=output_dir,
-        research_start=research_start,
-        sealed_start=sealed_start,
-        worker_threads=worker_threads,
-    )
+        saved_xgb = checkpoint.get("xgb_refinement")
+        saved_folds = checkpoint.get("rolling_folds")
+        saved_final = checkpoint.get("final_models") if isinstance(checkpoint.get("final_models"), dict) else {}
 
-    _emit_progress(progress, 0.93, "Evaluating frozen models on untouched 1-year sealed holdout")
-    sealed_metrics = _evaluate_sealed_holdout(
-        clean_frame,
-        final_bundles,
-        sides_info,
-        symbol=symbol,
-        strategy=strategy,
-        chosen_use_czsc=chosen_use_czsc,
-        params_arg=params_arg,
-        sealed_start=sealed_start,
-    )
+        need_xgb = not (isinstance(saved_xgb, dict) and saved_xgb.get("done"))
+        need_folds = not (isinstance(saved_folds, dict) and saved_folds.get("done"))
+        need_fit = any(
+            not (isinstance(saved_final.get(s), dict) and saved_final[s].get("done"))
+            for s in ("B", "S")
+        )
+
+        chosen_research_analyzed: pd.DataFrame | None = None
+        chosen_feature_cols: list[str] | None = None
+        if need_xgb or need_folds or need_fit:
+            chosen_research_analyzed = _analyze_cached(
+                analyze_cache,
+                research_df,
+                symbol,
+                strategy,
+                use_czsc=chosen_use_czsc,
+                params=params_arg,
+            )
+            chosen_feature_cols = _feature_columns(chosen_research_analyzed)
+
+        if not need_xgb:
+            xgb_by_side = saved_xgb["xgb_by_side"]
+            _report_progress(0.80, "Restored per-side XGBoost parameters", stage="collect_folds")
+        else:
+            xgb_by_side = _refine_xgb_per_side(
+                chosen_research_analyzed,
+                folds,
+                eligibility,
+                chosen_window,
+                pair=pair,
+                feature_cols=chosen_feature_cols,
+                n_trials=n_trials,
+                has_strategy_space=bool(space),
+                worker_threads=worker_threads,
+                research_start=research_start,
+                progress=lambda p, m: _report_progress(p, m, stage="refine_xgb"),
+                storage=storage,
+                label_mode=label_mode,
+                acceptance_mode=acceptance_mode,
+                opt_tier=opt_tier,
+                purge_hours=purge_hours,
+            )
+            checkpoint["xgb_refinement"] = {
+                "done": True,
+                "xgb_by_side": xgb_by_side,
+            }
+            _report_progress(
+                0.79,
+                "XGBoost parameter refinement complete",
+                stage="collect_folds",
+                persist=True,
+            )
+
+        if not need_folds:
+            ordered_folds = saved_folds["ordered_folds"]
+            rolling_metrics = saved_folds["rolling_metrics"]
+            _report_progress(0.86, "Restored full rolling fold metrics", stage="fit_final")
+        else:
+            _report_progress(
+                0.80,
+                "Collecting full rolling fold metrics",
+                stage="collect_folds",
+                persist=True,
+            )
+            ordered_folds, rolling_metrics = _collect_rolling_folds(
+                chosen_research_analyzed,
+                folds,
+                common_fold_ids,
+                eligibility,
+                chosen_window,
+                xgb_by_side,
+                pair=pair,
+                feature_cols=chosen_feature_cols,
+                chosen_use_czsc=chosen_use_czsc,
+                best_params=best_params,
+                worker_threads=worker_threads,
+                research_start=research_start,
+                label_mode=label_mode,
+                acceptance_mode=acceptance_mode,
+                purge_hours=purge_hours,
+            )
+            checkpoint["rolling_folds"] = {
+                "done": True,
+                "ordered_folds": ordered_folds,
+                "rolling_metrics": rolling_metrics,
+            }
+            _report_progress(
+                0.85,
+                "Rolling fold metrics complete",
+                stage="fit_final",
+                persist=True,
+            )
+
+        _report_progress(
+            0.86,
+            "Fitting final calibrated models on pre-sealed research history",
+            stage="fit_final",
+            persist=True,
+        )
+
+        def _on_side_done(side_key: str, side_payload: dict[str, Any]) -> None:
+            fm = checkpoint.setdefault("final_models", {})
+            fm[side_key] = {"done": True, "info": side_payload}
+            pct_side = 0.89 if side_key == "B" else 0.92
+            _report_progress(pct_side, f"Final calibrated model saved for side {side_key}", stage="fit_final", persist=True)
+
+        # If a saved trained bundle is corrupted on disk, ensure analyzed research is available.
+        if chosen_research_analyzed is None:
+            for s in ("B", "S"):
+                entry = saved_final.get(s)
+                if isinstance(entry, dict) and entry.get("done"):
+                    info_s = entry.get("info") or {}
+                    if info_s.get("status") == "trained" and _load_side_bundle(output_dir, s, info_s) is None:
+                        chosen_research_analyzed = _analyze_cached(
+                            analyze_cache,
+                            research_df,
+                            symbol,
+                            strategy,
+                            use_czsc=chosen_use_czsc,
+                            params=params_arg,
+                        )
+                        chosen_feature_cols = _feature_columns(chosen_research_analyzed)
+                        break
+
+        final_bundles, sides_info = _fit_final_models(
+            chosen_research_analyzed,
+            chosen_window,
+            xgb_by_side,
+            pair=pair,
+            feature_cols=chosen_feature_cols,
+            output_dir=output_dir,
+            research_start=research_start,
+            sealed_start=sealed_start,
+            worker_threads=worker_threads,
+            saved_final_models=saved_final,
+            on_side_complete=_on_side_done,
+            label_mode=label_mode,
+            acceptance_mode=acceptance_mode,
+            purge_hours=purge_hours,
+        )
+
+        _report_progress(
+            0.93,
+            "Evaluating frozen models on untouched 1-year sealed holdout",
+            stage="sealed_eval",
+            persist=True,
+        )
+        sealed_metrics = _evaluate_sealed_holdout(
+            clean_frame,
+            final_bundles,
+            sides_info,
+            symbol=symbol,
+            strategy=strategy,
+            chosen_use_czsc=chosen_use_czsc,
+            params_arg=params_arg,
+            sealed_start=sealed_start,
+            label_mode=label_mode,
+            acceptance_mode=acceptance_mode,
+            rolling_metrics=rolling_metrics,
+        )
+    finally:
+        _dispose_optuna_storage(storage)
 
     details = _build_details_summary(
         symbol=symbol,
@@ -1390,6 +2150,7 @@ def train(
         sides_info=sides_info,
         sealed_metrics=sealed_metrics,
         window_cmp=window_cmp,
+        summary_tier=opt_tier,
     )
 
     versions = _runtime_versions()
@@ -1397,7 +2158,8 @@ def train(
         "schema_version": SCHEMA_VERSION,
         "model_version": output_dir.name,
         "engine_version": MODEL_ENGINE_VERSION,
-        "label_version": LABEL_VERSION,
+        "label_version": label_mode,
+        "acceptance_mode": acceptance_mode,
         "versions": versions,
         "symbol": symbol,
         "pair": pair,
@@ -1420,7 +2182,8 @@ def train(
         "schema_version": SCHEMA_VERSION,
         "model_version": output_dir.name,
         "engine_version": MODEL_ENGINE_VERSION,
-        "label_version": LABEL_VERSION,
+        "label_version": label_mode,
+        "acceptance_mode": acceptance_mode,
         "versions": versions,
         "symbol": symbol,
         "strategy": strategy,
@@ -1438,7 +2201,7 @@ def train(
             "sealed_start": sealed_start,
             "sealed_end": split["sealed_end"],
             "sealed_bars": int(len(sealed_df)),
-            "purge_hours": 24,
+            "purge_hours": purge_hours,
         },
         "selection": {
             "chosen_use_czsc": chosen_use_czsc,
@@ -1478,68 +2241,25 @@ def train(
 
     _atomic_write_json(output_dir / MANIFEST_FILENAME, manifest)
     _atomic_write_json(output_dir / REPORT_FILENAME, report)
+    _clear_checkpoint(output_dir)
     _emit_progress(progress, 1.0, "Training and sealed validation complete")
     return to_json_safe(report)
 
 
 def _load_side_bundle(output_dir: Path, side: str, side_meta: dict[str, Any]) -> dict[str, Any] | None:
-    """Reload persisted FreqAI XGBoostClassifier and sklearn sigmoid calibrator for one side."""
-    if side_meta.get("status") != "trained" or not side_meta.get("model_file"):
+    """Load only native CPU XGBoost JSON and versioned numeric inference metadata."""
+    if side_meta.get("status") != "trained":
         return None
-
-    cal_path = output_dir / str(side_meta["model_file"])
-    if not cal_path.is_file():
-        return None
-
-    payload = joblib.load(cal_path)
-    calibrator: CalibratedClassifierCV = payload["calibrator"]
-    pair: str = payload["pair"]
-    identifier: str = payload["identifier"]
-    xgb_params: dict[str, Any] = payload.get("xgb_params", DEFAULT_XGB_PARAMS)
-
-    user_data_dir = cal_path.parent / "freqai"
-    if not user_data_dir.is_dir():
-        return None
-
-    config = _build_freqai_config(user_data_dir, pair, identifier, threads=1, xgb_params=xgb_params)
-    full_path = FreqaiDataKitchen.get_full_models_path(config)
-    if not full_path.is_dir():
-        return None
-    dd = FreqaiDataDrawer(full_path, config)
-    dk = FreqaiDataKitchen(config, live=True, pair=pair)
-
-    if pair in dd.pair_dict:
-        expected_sub = full_path / str(payload["sub_dir"])
-        if expected_sub.is_dir():
-            dd.pair_dict[pair]["data_path"] = str(expected_sub)
-            dd.pair_dict[pair]["model_filename"] = str(payload["model_filename"])
-
-    loaded_model = dd.load_data(pair, dk)
-    if loaded_model is None:
-        return None
-
-    freqai_model = object.__new__(XGBoostClassifier)
-    freqai_model.config = config
-    freqai_model.freqai_info = config["freqai"]
-    freqai_model.model_training_parameters = config["freqai"]["model_training_parameters"]
-    freqai_model.CONV_WIDTH = 1
-    freqai_model.live = True
-    freqai_model.dd = dd
-    freqai_model.model = loaded_model
-
-    for cal_clf in calibrator.calibrated_classifiers_:
-        est = cal_clf.estimator
-        target = est.estimator if isinstance(est, FrozenEstimator) else est
-        if isinstance(target, _FreqAIXGBAdapter):
-            target.freqai_model = freqai_model
-            target.dk = dk
-
-    return {
-        "calibrator": calibrator,
-        "feature_cols": list(payload["feature_cols"]),
-        "freqai_model": freqai_model,
-        "dk": dk,
-    }
+    expected = f"side_{side}/{INFERENCE_FILE}"
+    if side_meta.get("model_file") != expected:
+        raise ValueError("旧模型推理格式已不再支持，请清理旧模型并重新训练")
+    side_dir = Path(output_dir) / f"side_{side}"
+    if side_dir.is_symlink() or side_dir.resolve().parent != Path(output_dir).resolve():
+        raise ValueError("模型推理目录路径不安全")
+    classifier = PortableClassifier(side_dir)
+    if side_meta.get("features") is not None and side_meta["features"] != classifier.feature_cols:
+        raise ValueError("manifest.json 与可移植模型特征列表不一致")
+    return {"calibrator": classifier, "feature_cols": classifier.feature_cols}
 
 
 def predict(
@@ -1559,6 +2279,8 @@ def predict(
         return analyzed
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("engine_version") != MODEL_ENGINE_VERSION or manifest.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError("模型推理格式不兼容，请清理旧模型并重新训练")
     use_czsc = bool(manifest.get("use_czsc", True))
     params = manifest.get("params") or None
 

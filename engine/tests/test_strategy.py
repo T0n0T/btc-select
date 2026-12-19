@@ -536,3 +536,39 @@ class BadTrend(IStrategy):
     unclosed.loc[len(unclosed) - 1, "is_closed"] = False
     with pytest.raises(ValueError):
         analyze(unclosed, "BTC")
+
+
+def test_ma144_macd_reversal_strategy_valid_and_causal() -> None:
+    from btc_select.signals import LABEL_VERSION, WAVE_LABEL_VERSION
+    from btc_select.strategy import default_params, strategy_label_mode
+
+    space = param_space("Ma144MacdReversal")
+    assert set(space) == {
+        "long_dev144_bps",
+        "long_bear_vr_x10",
+        "long_shrink_pct",
+        "short_ma_dist_bps",
+        "short_vol_vr_x10",
+    }
+    defaults = default_params("Ma144MacdReversal")
+    assert defaults["long_dev144_bps"] == 180
+    assert strategy_label_mode("Ma144MacdReversal") == WAVE_LABEL_VERSION
+    assert strategy_label_mode("Baseline") == LABEL_VERSION
+
+    df = _make_15m_waves(1200)
+    full = analyze(df, "BTC", "Ma144MacdReversal", use_czsc=False)
+    feat_cols = [c for c in full.columns if c.startswith("%") and not c.startswith("%%")]
+    assert "%-h1_dev_ma144" in feat_cols
+    assert "%-h1_macd_bot_div" in feat_cols
+    assert "%-h1_macd_top_div" in feat_cols
+    assert set(full["trend"].unique()) <= {"up", "down", "flat"}
+
+    for cut in (961, 964):
+        trunc = analyze(df.iloc[:cut].reset_index(drop=True), "BTC", "Ma144MacdReversal", use_czsc=False)
+        for col in ("trend", "enter_long", "enter_short", "%-h1_dev_ma144", "%-h1_macd_bot_div", "%-h1_macd_top_div"):
+            a = full[col].iloc[:cut].reset_index(drop=True)
+            b = trunc[col].reset_index(drop=True)
+            if pd.api.types.is_numeric_dtype(a):
+                assert np.allclose(a.to_numpy(float), b.to_numpy(float), equal_nan=True)
+            else:
+                assert bool((a == b).all())

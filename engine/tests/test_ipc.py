@@ -7,6 +7,7 @@ import threading
 
 import pytest
 
+from btc_select import BUILTIN_STRATEGIES
 from btc_select.app import Desktop
 from btc_select.candles import STEP_MS
 from btc_select.ipc import encode, serve_commands
@@ -99,6 +100,7 @@ async def test_lightweight_push_no_quote_sql_and_gated_live_signal(tmp_path, mon
         initial = app.changes(initial=True)
         assert len(initial["models"]) == 2
         assert all("report" not in m for m in initial["models"])
+        assert initial["builtinStrategies"] == list(BUILTIN_STRATEGIES)
         assert [s["symbol"] for s in initial["signals"]] == ["BTC"]
         assert initial["signals"][0]["offline"]
         assert len(encode(initial)) < 1500
@@ -117,6 +119,15 @@ async def test_lightweight_push_no_quote_sql_and_gated_live_signal(tmp_path, mon
         assert app.changes() == {"threshold": 75, "signals": []}
         await app.handle("threshold", {"value": 70})
         assert len(app.changes()["signals"]) == 1
+        from test_desktop import _build_model_package
+        from btc_select.model_packages import prepare_model_package_import
+        import shutil
+
+        package = _build_model_package(tmp_path / "fixture.zip", version="BTC", symbol="BTC")
+        staged = tmp_path / "staged"
+        prepare_model_package_import(package, staged)
+        (tmp_path / "models").mkdir(exist_ok=True)
+        shutil.move(str(staged / "model"), str(tmp_path / "models" / "BTC"))
         await app.handle("activate", dict(symbol="BTC", version="BTC"))
         assert any(m["pending"] for m in app.changes()["models"])
         monkeypatch.setattr("btc_select.app.now_ms", lambda: bar + STEP_MS)
@@ -172,15 +183,42 @@ async def test_invalid_import_never_becomes_available(tmp_path, monkeypatch):
     task = asyncio.create_task(app.handle("import_strategy", dict(source="", filename="Demo.py")))
     try:
         assert await asyncio.to_thread(entered.wait, 2)
-        assert app.strategies() == ["Baseline"]
+        assert app.strategies() == list(BUILTIN_STRATEGIES)
         await asyncio.wait_for(app.handle("threshold", dict(value=60)), 2)
         assert app.changes()["threshold"] == 60
         release.set()
         with pytest.raises(ValueError, match="invalid"):
             await task
-        assert app.strategies() == ["Baseline"]
+        assert app.strategies() == list(BUILTIN_STRATEGIES)
     finally:
         release.set()
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_model_and_strategy_control_errors_use_ipc_envelopes(tmp_path):
+    app = Desktop(tmp_path)
+    pipes = Pipes()
+    server = asyncio.create_task(serve_commands(app, pipes, pipes))
+    try:
+        initial = await pipes.receive()
+        assert initial["event"] == "initial"
+        assert initial["data"]["builtinStrategies"] == list(BUILTIN_STRATEGIES)
+        for key, method, params in (
+            (1, "delete_strategy", dict(name="Baseline")),
+            (2, "delete_strategy", dict(name="Missing")),
+            (3, "delete_model", dict(symbol="BTC", version="missing")),
+            (4, "deactivate", dict(symbol="BTC")),
+            (5, "cancel_train", dict(symbol="BTC")),
+            (6, "export_model", dict(symbol="BTC", version="missing")),
+            (7, "import_model", dict(path=str(tmp_path / "missing.btcmodel.zip"))),
+        ):
+            pipes.send(key, method, **params)
+            response = await pipes.receive()
+            assert response["id"] == key and response["error"]
+    finally:
+        pipes.commands.put("")
+        await asyncio.wait_for(server, 3)
         await app.close()
 
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { ModelReport, TierMetric } from '@/types/ipc';
-import { formatRatePercent } from '@/utils/format';
+import { formatProfitFactor, formatRatePercent, formatSignedPercent } from '@/utils/format';
 
 const props = defineProps<{ report: ModelReport; tier: number }>();
 const sides = ['B', 'S'] as const;
@@ -23,7 +23,10 @@ const windows = computed(() => {
 
 function summary(metric?: TierMetric) {
   if (!metric?.total) return '无提醒';
-  return metric.hits + '/' + metric.total + ' · ' + formatRatePercent(metric.rate);
+  const base = metric.hits + '/' + metric.total + ' · ' + formatRatePercent(metric.rate);
+  if (metric.avg_return == null) return base;
+  const pf = formatProfitFactor(metric.profit_factor, metric.hits, metric.total);
+  return `${base} · ${formatSignedPercent(metric.avg_return)} · PF ${pf}`;
 }
 </script>
 
@@ -38,6 +41,7 @@ function summary(metric?: TierMetric) {
         封存起点 {{ range?.sealed_start?.slice(0, 10) }} · 滚动验证
         {{ report.rolling_validation.total_folds }} 折 ·
         {{ report.use_czsc ? '使用 CZSC' : '关闭 CZSC' }}
+        <template v-if="report.label_version"> · 标签 {{ report.label_version }}</template>
       </span>
     </div>
 

@@ -4,12 +4,12 @@ import pandas as pd
 
 STEP = pd.Timedelta(minutes=15)
 STEP_MS = 900_000
-PERIOD_MS = {"15m": STEP_MS, "4h": STEP_MS * 16, "1d": STEP_MS * 96}
+PERIOD_MS = {"15m": STEP_MS, "1h": STEP_MS * 4, "4h": STEP_MS * 16, "1d": STEP_MS * 96}
 COLUMNS = ["date", "open", "high", "low", "close", "volume"]
 
 
 def aggregate(frame: pd.DataFrame, period: str) -> pd.DataFrame:
-    size = {"15m": 1, "4h": 16, "1d": 96}[period]
+    size = {"15m": 1, "1h": 4, "4h": 16, "1d": 96}[period]
     if frame.empty:
         return pd.DataFrame(columns=COLUMNS).astype({"date": "datetime64[ns, UTC]"})
     rows = frame[COLUMNS].drop_duplicates("date", keep="last").sort_values("date")

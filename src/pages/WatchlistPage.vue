@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import {
   AlertTriangle,
-  CandlestickChart,
   CheckCircle2,
   CloudDownload,
   Loader2,
@@ -212,14 +211,6 @@ function getRowSignal(symbol: string) {
             <td>
               <div class="row-actions">
                 <button
-                  class="ui-btn row-kline-btn"
-                  :title="`查看 ${sym} K 线`"
-                  @click.stop="store.openChartModal(sym)"
-                >
-                  <CandlestickChart :size="12" aria-hidden="true" />
-                  <span>K线</span>
-                </button>
-                <button
                   class="ui-link dim"
                   :disabled="store.isBusy(`remove:${sym}`)"
                   :title="`移出 ${sym}`"
@@ -295,12 +286,6 @@ function getRowSignal(symbol: string) {
   align-items: center;
   justify-content: flex-end;
   gap: 10px;
-}
-
-.row-kline-btn {
-  padding: 2px 7px;
-  font-size: 11.5px;
-  gap: 4px;
 }
 
 @media (max-width: 920px) {

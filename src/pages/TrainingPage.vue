@@ -2,15 +2,18 @@
 import {
   AlertTriangle,
   ArrowRight,
+  Download,
   HelpCircle,
   Pause,
   Play,
   RotateCcw,
   ShieldCheck,
+  Square,
+  Trash2,
   Upload,
 } from '@lucide/vue';
 import { NInputNumber, NPopconfirm, NPopover } from 'naive-ui';
-import { computed, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import { formatIpcError, ipcRequest } from '@/api/ipc';
 import CoinBadge from '@/components/CoinBadge.vue';
 import RollingReport from '@/components/RollingReport.vue';
@@ -18,8 +21,10 @@ import { useAppStore } from '@/stores/app';
 import {
   TIERS,
   type Metrics,
+  type ModelExportResult,
   type ModelInfo,
   type ModelReport,
+  type ModelTransferInfo,
   type TierMetric,
   type TierValue,
 } from '@/types/ipc';
@@ -28,7 +33,10 @@ import {
   findTrainingJob,
   formatBeijingTime,
   formatCiRange,
+  formatProfitFactor,
   formatRatePercent,
+  formatRatio,
+  formatSignedPercent,
   getJobState,
   nextQuarterHourMs,
 } from '@/utils/format';
@@ -37,6 +45,18 @@ const store = useAppStore();
 
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const inspectedVersion = ref<string>('');
+const cancelDiscardCheckpoint = ref(false);
+const pendingStrategyOverwrite = ref<{
+  name: string;
+  source: string;
+  filename: string;
+} | null>(null);
+const modelTransferInfo = ref<ModelTransferInfo | null>(null);
+const importPanelOpen = ref(false);
+const selectedImportPath = ref('');
+const allowModelOverwrite = ref(false);
+const importWarnings = ref<string[]>([]);
+const lastExport = ref<ModelExportResult | null>(null);
 
 const symbolOptions = computed(() => {
   return Array.from(
@@ -158,6 +178,15 @@ const trainingJobState = computed(() =>
   trainingJobEntry.value ? getJobState(trainingJobEntry.value.job.status) : 'idle',
 );
 
+const isResumableJob = computed(() => {
+  const entry = trainingJobEntry.value;
+  if (!entry) return false;
+  return (
+    trainingJobState.value === 'interrupted' ||
+    (trainingJobState.value === 'error' && Boolean(entry.job.resumable))
+  );
+});
+
 const otherActiveJobs = computed(() => {
   const currentKey = trainingJobEntry.value?.key;
   return Object.entries(store.jobs)
@@ -180,6 +209,9 @@ function getSymbolAsideBadge(sym: string): { text: string; tone: string } {
     if (st === 'paused') {
       return { text: '暂停', tone: 'sky' };
     }
+    if (st === 'interrupted') {
+      return { text: `断点 ${Math.round(clampProgress(jobEntry.job.progress))}%`, tone: 'gold' };
+    }
   }
   const active = store.models.find((m) => m.symbol === sym && m.active);
   if (active) return { text: active.version, tone: 'ok' };
@@ -188,6 +220,21 @@ function getSymbolAsideBadge(sym: string): { text: string; tone: string } {
   if ((store.dataMap[sym]?.count ?? 0) === 0) return { text: '未同步', tone: 'dim' };
   return { text: '—', tone: 'dim' };
 }
+
+const isWaveReport = computed(
+  () =>
+    report.value?.acceptance_mode === 'wave' ||
+    report.value?.label_version === 'atr-tp25-sl20-72h-v1',
+);
+
+const displayedTiers = computed<TierValue[]>(() => {
+  const m = report.value?.metrics;
+  if (!m) return [...TIERS];
+  const present = TIERS.filter(
+    (t) => Boolean(m.B?.[String(t)] || m.S?.[String(t)]) || t === store.threshold,
+  );
+  return present.length > 0 ? present : [...TIERS];
+});
 
 function getTierMetric(
   model: ModelInfo | null,
@@ -211,15 +258,55 @@ function getTierStatusInfo(
   reason: string;
 } {
   if (!metric) return { label: '无数据', tone: 'dim', reason: '该档位暂无验证指标' };
-  if (metric.total < 30) {
+  if (metric.passed) {
+    if (metric.acceptance_mode === 'wave') {
+      return {
+        label: '通过',
+        tone: 'ok',
+        reason: `联合验收通过：滚动 ${metric.rolling_hits ?? 0}/${metric.rolling_total ?? 0} 正期望，封存 ${metric.hits}/${metric.total} 达标且净期望为正`,
+      };
+    }
+    return { label: '通过', tone: 'ok', reason: '满足样本量、命中率与 Wilson 下限要求' };
+  }
+  if (metric.acceptance_mode === 'wave') {
+    const minSealed = metric.min_alerts ?? 8;
+    const rollTotal = metric.rolling_total ?? 0;
+    if (metric.total < minSealed || (metric.total < 30 && rollTotal < 30)) {
+      return {
+        label: '样本不足',
+        tone: 'gold',
+        reason: `封存 ${metric.total}/${minSealed} 次，滚动样本外 ${rollTotal}/30 次`,
+      };
+    }
+    const reasons: string[] = [];
+    if (metric.rate * 100 < tier) reasons.push(`封存命中率低于 ${tier}%`);
+    if (metric.avg_return != null && metric.avg_return <= 0) reasons.push('封存扣费净期望 ≤ 0');
+    if (metric.profit_factor != null && metric.profit_factor < 1.05) {
+      reasons.push(`封存 PF ${metric.profit_factor.toFixed(2)} < 1.05`);
+    }
+    if (metric.total < 30) {
+      if (metric.rolling_avg_return == null || metric.rolling_avg_return <= 0) {
+        reasons.push('滚动样本外扣费净期望 ≤ 0');
+      } else if (metric.rolling_profit_factor != null && metric.rolling_profit_factor < 1.02) {
+        reasons.push(`滚动 PF ${metric.rolling_profit_factor.toFixed(2)} < 1.02`);
+      }
+      if ((metric.rolling_rate ?? 0) * 100 < Math.max(45, tier - 5)) {
+        reasons.push(`滚动胜率低于 ${Math.max(45, tier - 5)}%`);
+      }
+    }
+    return {
+      label: '未达标',
+      tone: 'danger',
+      reason: reasons.join('，') || '未通过波段联合验收',
+    };
+  }
+  const minAlerts = metric.min_alerts ?? 30;
+  if (metric.total < minAlerts) {
     return {
       label: '样本不足',
       tone: 'gold',
-      reason: `样本数 ${metric.total} < 30 次最低要求`,
+      reason: `样本数 ${metric.total} < ${minAlerts} 次最低要求`,
     };
-  }
-  if (metric.passed) {
-    return { label: '通过', tone: 'ok', reason: '满足样本量、命中率与 Wilson 下限要求' };
   }
   const reasons: string[] = [];
   if (metric.rate * 100 < tier) reasons.push(`命中率低于 ${tier}%`);
@@ -244,8 +331,10 @@ function formatVersionSummary(model: ModelInfo): string {
   const s = metrics.value[model.version]?.S?.[String(t)];
   const fmtSide = (name: string, m?: TierMetric) => {
     if (!m) return `${name} —`;
-    if (m.total < 30) return `${name} ${m.total}次`;
-    return `${name} ${m.passed ? '通过' : '未达'}(${m.hits}/${m.total})`;
+    if (m.passed) return `${name} 通过(${m.hits}/${m.total})`;
+    const minAlerts = m.min_alerts ?? 30;
+    if (m.total < minAlerts) return `${name} ${m.total}次`;
+    return `${name} 未达(${m.hits}/${m.total})`;
   };
   return `${fmtSide('B', b)} · ${fmtSide('S', s)}`;
 }
@@ -280,15 +369,123 @@ async function handleStrategyFileSelected(e: Event) {
   if (!file) return;
   try {
     const source = await file.text();
-    const ok = await store.importStrategy(source, file.name);
-    if (ok && store.strategies.length > 0) {
-      const baseName = file.name.replace(/\.py$/i, '');
-      const matched = store.strategies.find((s) => s === baseName || s.includes(baseName));
-      if (matched) store.selectedStrategy = matched;
+    const baseName = file.name.replace(/\.py$/i, '');
+    if (
+      store.strategies.includes(baseName) &&
+      !store.builtinStrategies.includes(baseName)
+    ) {
+      pendingStrategyOverwrite.value = { name: baseName, source, filename: file.name };
+      return;
     }
+    await applyImportedStrategy(source, file.name);
   } finally {
     input.value = '';
   }
+}
+
+async function applyImportedStrategy(
+  source: string,
+  filename: string,
+  overwrite = false,
+): Promise<void> {
+  const ok = await store.importStrategy(source, filename, overwrite);
+  if (ok) {
+    store.selectedStrategy = filename.replace(/\.py$/i, '');
+  }
+}
+
+async function confirmStrategyOverwrite(): Promise<void> {
+  const pending = pendingStrategyOverwrite.value;
+  pendingStrategyOverwrite.value = null;
+  if (pending) {
+    await applyImportedStrategy(pending.source, pending.filename, true);
+  }
+}
+
+function deleteModelDisabledReason(model: ModelInfo): string {
+  if (model.active) return '当前正在盯盘的版本不可删除，请先停用盯盘';
+  if (model.pending) return '待接管的版本不可删除，请先取消待接管';
+  if (!model.deletable) return '该版本存在历史激活或信号记录，不可删除';
+  return '删除该模型版本及其磁盘文件，操作不可撤销';
+}
+
+async function handleDeleteModel(model: ModelInfo): Promise<void> {
+  const wasInspected = inspectedVersion.value === model.version;
+  const list = modelsForSymbol.value;
+  const index = list.findIndex((item) => item.version === model.version);
+  const remaining = list.filter((item) => item.version !== model.version);
+  const ok = await store.deleteModel(model.symbol, model.version);
+  if (!ok || !wasInspected) return;
+  const next = remaining[Math.min(Math.max(index, 0), remaining.length - 1)];
+  inspectedVersion.value = next?.version ?? '';
+}
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function refreshModelTransferInfo(): Promise<void> {
+  try {
+    const info = await ipcRequest('model_transfer_info', {});
+    modelTransferInfo.value = info;
+    const files = info.importFiles;
+    if (!files.some((file) => file.path === selectedImportPath.value)) {
+      selectedImportPath.value = files[0]?.path ?? '';
+    }
+  } catch (err) {
+    store.setFeedback(formatIpcError(err), 'error');
+  }
+}
+
+async function handleModelImportPanel(show: boolean): Promise<void> {
+  importPanelOpen.value = show;
+  if (show) {
+    allowModelOverwrite.value = false;
+    await refreshModelTransferInfo();
+  }
+}
+
+async function handleExportModel(model: ModelInfo): Promise<void> {
+  const result = await store.exportModel(model.symbol, model.version);
+  if (result) lastExport.value = result;
+}
+
+async function handleImportModel(): Promise<void> {
+  if (!selectedImportPath.value) {
+    store.setFeedback('请先选择导入目录中的模型包文件', 'warning');
+    return;
+  }
+  const result = await store.importModel(selectedImportPath.value, allowModelOverwrite.value);
+  if (!result) return;
+  importWarnings.value = result.warnings;
+  inspectedVersion.value = result.version;
+  importPanelOpen.value = false;
+  allowModelOverwrite.value = false;
+  await nextTick();
+  inspectedVersion.value = result.version;
+  await refreshModelTransferInfo();
+}
+
+async function handleDeactivateActive(symbol: string): Promise<void> {
+  if (pendingModel.value) {
+    const cleared = await store.deactivateModel(symbol);
+    if (!cleared) return;
+  }
+  await store.deactivateModel(symbol);
+}
+
+function onCancelTrainShow(show: boolean): void {
+  if (show) cancelDiscardCheckpoint.value = false;
+}
+
+async function handleCancelTrain(): Promise<void> {
+  if (!currentSymbol.value) return;
+  const discard = cancelDiscardCheckpoint.value;
+  cancelDiscardCheckpoint.value = false;
+  await store.cancelTrain(currentSymbol.value, discard);
 }
 </script>
 
@@ -405,7 +602,7 @@ async function handleStrategyFileSelected(e: Event) {
               <div class="popover-note">
                 <b>FreqAI · CPU · 盯盘优先</b>
                 <p>
-                  基线策略使用本地指标并比较加入 CZSC 前后的表现。每折验证 90 天，最近 365 天封存验收。导入的 Python 文件会以当前用户身份执行，请只导入可信策略。
+                  基线策略使用本地指标并比较加入 CZSC 前后的表现。每折验证 90 天，最近 365 天封存验收。训练进度会独立保存到对应版本的断点库与检查点，退出或中断后支持断点续训。导入的 Python 文件会以当前用户身份执行，请只导入可信策略。
                 </p>
               </div>
             </n-popover>
@@ -419,36 +616,219 @@ async function handleStrategyFileSelected(e: Event) {
               style="display: none"
               @change="handleStrategyFileSelected"
             />
-            <button
-              type="button"
-              class="ui-btn"
-              :disabled="store.isBusy('import_strategy', true)"
-              @click="triggerImportClick"
+            <n-popconfirm
+              trigger="manual"
+              :show="pendingStrategyOverwrite !== null"
+              positive-text="覆盖更新"
+              negative-text="取消"
+              @positive-click="confirmStrategyOverwrite"
+              @negative-click="pendingStrategyOverwrite = null"
+              @update:show="(show: boolean) => { if (!show) pendingStrategyOverwrite = null; }"
             >
-              <Upload :size="12" aria-hidden="true" />
-              <span>导入 (.py)</span>
-            </button>
+              <template #trigger>
+                <button
+                  type="button"
+                  class="ui-btn"
+                  :disabled="store.isBusy('import_strategy', true)"
+                  @click="triggerImportClick"
+                >
+                  <Upload :size="12" aria-hidden="true" />
+                  <span>导入 (.py)</span>
+                </button>
+              </template>
+              <span v-if="pendingStrategyOverwrite">
+                同名自定义策略 {{ pendingStrategyOverwrite.name }}
+                已存在。覆盖前会重新校验，验证失败不会修改原文件，确认覆盖更新？
+              </span>
+            </n-popconfirm>
 
-            <button
-              v-if="trainingJobState === 'running' && currentSymbol"
-              type="button"
-              class="ui-btn"
-              :disabled="store.isBusy(`pause_train:${currentSymbol}`)"
-              @click="store.pauseTrain(currentSymbol)"
+            <n-popover
+              trigger="click"
+              placement="bottom-end"
+              :show="importPanelOpen"
+              :style="{ maxWidth: '500px' }"
+              @update:show="handleModelImportPanel"
             >
-              <Pause :size="12" aria-hidden="true" />
-              <span>暂停训练</span>
-            </button>
-            <button
-              v-else-if="trainingJobState === 'paused' && currentSymbol"
-              type="button"
-              class="ui-btn strong"
-              :disabled="store.isBusy(`resume_train:${currentSymbol}`)"
-              @click="store.resumeTrain(currentSymbol)"
+              <template #trigger>
+                <button
+                  type="button"
+                  class="ui-btn"
+                  :disabled="store.isBusy('import_model') || store.isBusy('export_model', true)"
+                >
+                  <Upload :size="12" aria-hidden="true" />
+                  <span>导入模型包</span>
+                </button>
+              </template>
+              <div class="model-import-panel">
+                <div class="line-between">
+                  <b>导入模型包</b>
+                  <button
+                    type="button"
+                    class="ui-link dim"
+                    @click="importPanelOpen = false"
+                  >
+                    关闭
+                  </button>
+                </div>
+                <p class="model-trust-note">
+                  模型包内策略快照是 Python 代码，只应导入可信来源。
+                </p>
+                  <p class="sub">
+                    仅支持新版 CPU 可移植模型包。导入与启用前会验证特征处理和预测概率，旧模型需重新训练。
+                  </p>
+                <p class="sub">
+                  当前使用应用数据目录方案：请将
+                  <span class="mono">.btcmodel.zip</span>
+                  复制到导入目录后刷新列表，或直接选择下方已有文件。
+                </p>
+                <code class="model-path">{{ modelTransferInfo?.importsDir || '正在读取导入目录…' }}</code>
+                <div class="actions-row" style="justify-content: space-between">
+                  <button
+                    type="button"
+                    class="ui-link"
+                    @click="refreshModelTransferInfo"
+                  >
+                    <RotateCcw :size="11" aria-hidden="true" />
+                    刷新文件列表
+                  </button>
+                  <span class="sub mono">{{ modelTransferInfo?.importFiles.length ?? 0 }} 个文件</span>
+                </div>
+                <select
+                  v-model="selectedImportPath"
+                  class="ui-select model-path-select"
+                  aria-label="选择模型包文件"
+                >
+                  <option v-if="!modelTransferInfo?.importFiles.length" value="">
+                    导入目录中暂无 .zip 模型包
+                  </option>
+                  <option
+                    v-for="file in modelTransferInfo?.importFiles ?? []"
+                    :key="file.path"
+                    :value="file.path"
+                  >
+                    {{ file.filename }} ({{ formatFileSize(file.size) }})
+                  </option>
+                </select>
+                <label class="model-overwrite-check">
+                  <input v-model="allowModelOverwrite" type="checkbox" />
+                  <span>
+                    允许覆盖同版本（仅可删除的空闲版本允许覆盖；active、pending
+                    或存在历史激活/信号引用时请先手动处理）
+                  </span>
+                </label>
+                <p class="sub model-note">
+                  导入后不会自动激活模型，仍需自行同步对应合约的 15m 历史数据才能回放和实时计算。
+                  <br />
+                  默认导出目录：
+                  <span class="mono">{{ modelTransferInfo?.exportsDir || '加载中…' }}</span>
+                </p>
+                <div class="actions-row" style="justify-content: flex-end">
+                  <button
+                    type="button"
+                    class="ui-btn strong"
+                    :disabled="store.isBusy('import_model') || !selectedImportPath"
+                    @click="handleImportModel"
+                  >
+                    <Upload :size="12" aria-hidden="true" />
+                    <span>{{ store.isBusy('import_model') ? '导入中…' : '导入所选模型包' }}</span>
+                  </button>
+                </div>
+              </div>
+            </n-popover>
+
+            <template
+              v-if="
+                (trainingJobState === 'running' || trainingJobState === 'paused') &&
+                currentSymbol
+              "
             >
-              <Play :size="12" aria-hidden="true" />
-              <span>继续训练</span>
-            </button>
+              <button
+                v-if="trainingJobState === 'running'"
+                type="button"
+                class="ui-btn"
+                :disabled="
+                  store.isBusy(`pause_train:${currentSymbol}`) ||
+                  store.isBusy(`cancel_train:${currentSymbol}`)
+                "
+                @click="store.pauseTrain(currentSymbol)"
+              >
+                <Pause :size="12" aria-hidden="true" />
+                <span>暂停训练</span>
+              </button>
+              <button
+                v-else
+                type="button"
+                class="ui-btn strong"
+                :disabled="
+                  store.isBusy(`resume_train:${currentSymbol}`) ||
+                  store.isBusy(`cancel_train:${currentSymbol}`)
+                "
+                @click="store.resumeTrain(currentSymbol)"
+              >
+                <Play :size="12" aria-hidden="true" />
+                <span>继续训练</span>
+              </button>
+              <n-popconfirm
+                positive-text="确认停止"
+                negative-text="取消"
+                @positive-click="handleCancelTrain"
+                @update:show="onCancelTrainShow"
+              >
+                <template #trigger>
+                  <button
+                    type="button"
+                    class="ui-btn subtle-danger"
+                    :disabled="
+                      store.isBusy(`pause_train:${currentSymbol}`) ||
+                      store.isBusy(`resume_train:${currentSymbol}`) ||
+                      store.isBusy(`cancel_train:${currentSymbol}`)
+                    "
+                  >
+                    <Square :size="12" aria-hidden="true" />
+                    <span>停止训练</span>
+                  </button>
+                </template>
+                <div class="cancel-train-confirm">
+                  <p>确认停止 {{ currentSymbol }} 当前的训练任务？</p>
+                  <label class="check-row">
+                    <input v-model="cancelDiscardCheckpoint" type="checkbox" />
+                    <span>同时放弃未完成断点（会清理未完成版本目录，无法续训）</span>
+                  </label>
+                  <p class="sub">
+                    不勾选时仅停止训练并保留断点，之后可点击「断点续训」继续。
+                  </p>
+                </div>
+              </n-popconfirm>
+            </template>
+            <template v-else-if="isResumableJob && currentSymbol">
+              <button
+                type="button"
+                class="ui-btn"
+                :disabled="
+                  store.isBusy(`discard_train:${currentSymbol}`) ||
+                  store.isBusy(`resume_train:${currentSymbol}`)
+                "
+                title="删除未完成的断点目录并清空续训状态"
+                @click="store.discardTrain(currentSymbol)"
+              >
+                <Trash2 :size="12" aria-hidden="true" />
+                <span>放弃断点</span>
+              </button>
+              <button
+                type="button"
+                class="ui-btn strong"
+                :disabled="
+                  !hasLocalData ||
+                  !!symbolData?.gaps ||
+                  store.isBusy(`resume_train:${currentSymbol}`) ||
+                  store.isBusy(`discard_train:${currentSymbol}`)
+                "
+                @click="store.resumeTrain(currentSymbol, store.trainThreads)"
+              >
+                <Play :size="12" aria-hidden="true" />
+                <span>断点续训</span>
+              </button>
+            </template>
             <button
               v-else
               type="button"
@@ -496,6 +876,27 @@ async function handleStrategyFileSelected(e: Event) {
         >
           已启用模型训练于 90 天前，可手动重新训练并比较报告。当前版本继续盯盘。
         </div>
+        <div v-if="lastExport" class="warn-strip">
+          <span class="mono actions-row" style="gap: 6px; align-items: flex-start">
+            <Download :size="13" aria-hidden="true" />
+            <span>最近导出：{{ lastExport.path }}</span>
+          </span>
+          <button type="button" class="ui-link dim" @click="lastExport = null">关闭</button>
+        </div>
+        <div v-if="importWarnings.length > 0" class="warn-strip gold">
+          <span class="actions-row" style="gap: 6px; align-items: flex-start">
+            <AlertTriangle :size="13" aria-hidden="true" />
+            <span>
+              <b>模型兼容性警告：</b>
+              <span class="sub block-note">
+                <span v-for="(warning, idx) in importWarnings" :key="idx">
+                  {{ idx > 0 ? '；' : '' }}{{ warning }}
+                </span>
+              </span>
+            </span>
+          </span>
+          <button type="button" class="ui-link dim" @click="importWarnings = []">关闭</button>
+        </div>
 
         <div v-if="trainingJobEntry && trainingJobState !== 'idle'" class="job-strip">
           <div class="line-between">
@@ -503,7 +904,7 @@ async function handleStrategyFileSelected(e: Event) {
               <span
                 class="status-tag"
                 :class="
-                  trainingJobState === 'running'
+                  trainingJobState === 'running' || trainingJobState === 'interrupted'
                     ? 'gold'
                     : trainingJobState === 'paused'
                       ? 'sky'
@@ -517,15 +918,23 @@ async function handleStrategyFileSelected(e: Event) {
                     ? '训练中'
                     : trainingJobState === 'paused'
                       ? '已暂停'
-                      : trainingJobState === 'error'
-                        ? '训练异常'
-                        : '训练完成'
+                      : trainingJobState === 'interrupted'
+                        ? '可续训'
+                        : trainingJobState === 'error'
+                          ? '训练异常'
+                          : '训练完成'
                 }}
               </span>
               <span>
                 {{
                   Math.round(clampProgress(trainingJobEntry.job.progress, trainingJobState === 'done'))
                 }}%
+              </span>
+              <span
+                v-if="trainingJobEntry.job.strategy && trainingJobEntry.job.trials"
+                class="sub"
+              >
+                {{ trainingJobEntry.job.strategy }} · {{ trainingJobEntry.job.trials }} 试验
               </span>
               <span
                 v-if="trainingJobEntry.job.message"
@@ -589,8 +998,11 @@ async function handleStrategyFileSelected(e: Event) {
                 将在 {{ nextEvalText }} 接管
               </span>
               <span v-else class="status-tag sky">待审核</span>
+              <span v-if="isWaveReport" class="status-tag gold mono">
+                波段 TP 2.5×ATR / SL 2.0×ATR · 72h
+              </span>
 
-              <n-popover trigger="hover" placement="bottom-start" :style="{ maxWidth: '340px' }">
+              <n-popover trigger="hover" placement="bottom-start" :style="{ maxWidth: '380px' }">
                 <template #trigger>
                   <button type="button" class="help-icon-btn" aria-label="验收标准说明">
                     <HelpCircle :size="13" aria-hidden="true" />
@@ -598,8 +1010,11 @@ async function handleStrategyFileSelected(e: Event) {
                 </template>
                 <div class="popover-note">
                   <b>封存测试验收标准</b>
-                  <p>
-                    每个合约、方向与档位至少需要 30 次样本外提醒，实际命中率达到对应档位目标，且 95% Wilson 置信区间下限至少 50%。未达标方向仅显示行情与趋势，不触发 B/S 提醒。
+                  <p v-if="isWaveReport">
+                    低频波段联合验收（扣双边 0.10% 手续费）：多折滚动样本外累计 ≥ 30 次且净期望为正（PF ≥ 1.02），同时最近 1 年封存集 ≥ 8 次、命中率 ≥ 对应档位且净期望为正（PF ≥ 1.05）。
+                  </p>
+                  <p v-else>
+                    标准验收：每个合约、方向与档位在最近 1 年封存集至少需要 30 次样本外提醒，实际命中率达到对应档位目标，且 95% Wilson 置信区间下限至少 50%。未达标方向仅显示行情与趋势，不触发 B/S 提醒。
                   </p>
                 </div>
               </n-popover>
@@ -646,6 +1061,116 @@ async function handleStrategyFileSelected(e: Event) {
                   分钟 K 线收盘（{{ nextEvalText }}）接管盯盘。
                 </span>
               </n-popconfirm>
+
+              <n-popconfirm
+                v-if="inspectedModel.pending"
+                positive-text="确认取消待接管"
+                negative-text="保留"
+                @positive-click="store.deactivateModel(inspectedModel.symbol)"
+              >
+                <template #trigger>
+                  <button
+                    type="button"
+                    class="ui-btn"
+                    :disabled="store.isBusy(`deactivate:${inspectedModel.symbol}`)"
+                  >
+                    取消待接管
+                  </button>
+                </template>
+                <span>
+                  确认取消 {{ inspectedModel.symbol }} {{ inspectedModel.version }}
+                  的待接管安排？当前正在盯盘的版本不受影响。
+                </span>
+              </n-popconfirm>
+
+              <n-popconfirm
+                v-if="inspectedModel.active"
+                positive-text="确认停用盯盘"
+                negative-text="取消"
+                @positive-click="handleDeactivateActive(inspectedModel.symbol)"
+              >
+                <template #trigger>
+                  <button
+                    type="button"
+                    class="ui-btn subtle-danger"
+                    :disabled="store.isBusy(`deactivate:${inspectedModel.symbol}`)"
+                  >
+                    停用盯盘
+                  </button>
+                </template>
+                <span>
+                  确认停用 {{ inspectedModel.symbol }} {{ inspectedModel.version }}？
+                  将在下一根 15 分钟 K 线收盘（{{ nextEvalText }}
+                  ）生效，之后仅恢复基线趋势预览且不再触发 B/S 信号。
+                </span>
+              </n-popconfirm>
+
+              <button
+                type="button"
+                class="ui-btn"
+                :disabled="
+                  store.isBusy(
+                    `export_model:${inspectedModel.symbol}:${inspectedModel.version}`,
+                  ) || store.isBusy('import_model')
+                "
+                title="导出当前模型版本为可迁移的 .btcmodel.zip 模型包（不含行情历史数据）"
+                @click="handleExportModel(inspectedModel)"
+              >
+                <Download :size="12" aria-hidden="true" />
+                <span>
+                  {{
+                    store.isBusy(
+                      `export_model:${inspectedModel.symbol}:${inspectedModel.version}`,
+                    )
+                      ? '导出中…'
+                      : '导出模型'
+                  }}
+                </span>
+              </button>
+
+              <n-popconfirm
+                v-if="inspectedModel.deletable"
+                positive-text="确认删除"
+                negative-text="取消"
+                @positive-click="handleDeleteModel(inspectedModel)"
+              >
+                <template #trigger>
+                  <button
+                    type="button"
+                    class="ui-btn subtle-danger"
+                    :disabled="
+                      store.isBusy(`delete_model:${inspectedModel.symbol}:${inspectedModel.version}`)
+                    "
+                    title="删除该模型版本及其磁盘文件，操作不可撤销"
+                  >
+                    <Trash2 :size="12" aria-hidden="true" />
+                    <span>删除版本</span>
+                  </button>
+                </template>
+                <span>
+                  确认删除模型版本 {{ inspectedModel.symbol }} {{ inspectedModel.version }}？
+                  将同时清理 models/{{ inspectedModel.version }} 磁盘目录，操作不可撤销。
+                </span>
+              </n-popconfirm>
+              <n-popover
+                v-else
+                trigger="hover"
+                placement="top"
+                :style="{ maxWidth: '300px' }"
+              >
+                <template #trigger>
+                  <span
+                    class="disabled-tip"
+                    :title="deleteModelDisabledReason(inspectedModel)"
+                  >
+                    <button type="button" class="ui-btn subtle-danger" disabled>
+                      <Trash2 :size="12" aria-hidden="true" />
+                      <span>删除版本</span>
+                    </button>
+                  </span>
+                </template>
+                <span>{{ deleteModelDisabledReason(inspectedModel) }}</span>
+              </n-popover>
             </div>
           </div>
 
@@ -658,12 +1183,15 @@ async function handleStrategyFileSelected(e: Event) {
                     <th>方向</th>
                     <th>命中 / 提醒</th>
                     <th>实际命中率</th>
-                    <th>95% Wilson 区间</th>
+                    <th>均收 / 累计(1x)</th>
+                    <th>盈亏比 / PF</th>
+                    <th>最大回撤</th>
+                    <th>95% Wilson</th>
                     <th>验收状态</th>
                   </tr>
                 </thead>
                 <tbody>
-                  <template v-for="tier in TIERS" :key="tier">
+                  <template v-for="tier in displayedTiers" :key="tier">
                     <tr
                       v-for="(side, idx) in (['B', 'S'] as const)"
                       :key="`${tier}-${side}`"
@@ -683,7 +1211,13 @@ async function handleStrategyFileSelected(e: Event) {
                         <b>{{ side === 'B' ? 'B 转涨' : 'S 转跌' }}</b>
                       </td>
                       <template v-if="getTierMetric(inspectedModel, side, tier)">
-                        <td>
+                        <td
+                          :title="
+                            getTierMetric(inspectedModel, side, tier)!.rolling_total != null
+                              ? `滚动 OOS: ${getTierMetric(inspectedModel, side, tier)!.rolling_hits}/${getTierMetric(inspectedModel, side, tier)!.rolling_total} (${formatRatePercent(getTierMetric(inspectedModel, side, tier)!.rolling_rate)}), 均收 ${formatSignedPercent(getTierMetric(inspectedModel, side, tier)!.rolling_avg_return)}`
+                              : undefined
+                          "
+                        >
                           {{ getTierMetric(inspectedModel, side, tier)!.hits }} /
                           {{ getTierMetric(inspectedModel, side, tier)!.total }}
                         </td>
@@ -692,6 +1226,72 @@ async function handleStrategyFileSelected(e: Event) {
                             getTierMetric(inspectedModel, side, tier)!.total
                               ? formatRatePercent(getTierMetric(inspectedModel, side, tier)!.rate)
                               : '—'
+                          }}
+                        </td>
+                        <td
+                          v-if="
+                            !getTierMetric(inspectedModel, side, tier)!.total ||
+                            getTierMetric(inspectedModel, side, tier)!.avg_return == null
+                          "
+                          class="dim"
+                        >
+                          —
+                        </td>
+                        <td
+                          v-else
+                          :class="
+                            (getTierMetric(inspectedModel, side, tier)!.avg_return ?? 0) >= 0
+                              ? 'gain'
+                              : 'loss'
+                          "
+                        >
+                          {{
+                            formatSignedPercent(
+                              getTierMetric(inspectedModel, side, tier)!.avg_return,
+                            )
+                          }}
+                          /
+                          {{
+                            formatSignedPercent(
+                              getTierMetric(inspectedModel, side, tier)!.total_return,
+                              1,
+                            )
+                          }}
+                        </td>
+                        <td
+                          v-if="
+                            !getTierMetric(inspectedModel, side, tier)!.total ||
+                            getTierMetric(inspectedModel, side, tier)!.avg_return == null
+                          "
+                          class="dim"
+                        >
+                          —
+                        </td>
+                        <td v-else>
+                          {{ formatRatio(getTierMetric(inspectedModel, side, tier)!.rr) }} /
+                          {{
+                            formatProfitFactor(
+                              getTierMetric(inspectedModel, side, tier)!.profit_factor,
+                              getTierMetric(inspectedModel, side, tier)!.hits,
+                              getTierMetric(inspectedModel, side, tier)!.total,
+                            )
+                          }}
+                        </td>
+                        <td
+                          v-if="
+                            !getTierMetric(inspectedModel, side, tier)!.total ||
+                            getTierMetric(inspectedModel, side, tier)!.max_drawdown == null
+                          "
+                          class="dim"
+                        >
+                          —
+                        </td>
+                        <td v-else class="loss">
+                          {{
+                            formatSignedPercent(
+                              getTierMetric(inspectedModel, side, tier)!.max_drawdown,
+                              1,
+                            )
                           }}
                         </td>
                         <td v-if="!getTierMetric(inspectedModel, side, tier)!.total">—</td>
@@ -724,6 +1324,9 @@ async function handleStrategyFileSelected(e: Event) {
                         </td>
                       </template>
                       <template v-else>
+                        <td class="dim">—</td>
+                        <td class="dim">—</td>
+                        <td class="dim">—</td>
                         <td class="dim">—</td>
                         <td class="dim">—</td>
                         <td class="dim">—</td>
@@ -888,6 +1491,88 @@ async function handleStrategyFileSelected(e: Event) {
 
 .train-cmd-right {
   gap: 8px;
+}
+
+.disabled-tip {
+  display: inline-flex;
+  cursor: not-allowed;
+}
+
+.disabled-tip button {
+  pointer-events: none;
+}
+
+.cancel-train-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 320px;
+  font-size: 12px;
+}
+
+.cancel-train-confirm p {
+  margin: 0;
+}
+
+.model-import-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(460px, 78vw);
+  font-size: 12px;
+}
+
+.model-import-panel p {
+  margin: 0;
+}
+
+.model-trust-note {
+  padding: 7px 9px;
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-ui);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  line-height: 1.5;
+}
+
+.model-path {
+  display: block;
+  padding: 7px 9px;
+  border: 1px solid var(--border-edge);
+  border-radius: var(--radius-ui);
+  background: var(--bg-code);
+  color: var(--text-light);
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-size: 11px;
+}
+
+.model-path-select {
+  width: 100%;
+}
+
+.model-overwrite-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  color: var(--text-light);
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.model-overwrite-check input {
+  margin: 2px 0 0;
+  accent-color: var(--gold);
+}
+
+.model-note {
+  line-height: 1.5;
+}
+
+.block-note {
+  display: block;
+  margin-top: 2px;
+  line-height: 1.5;
 }
 
 .field-inline {

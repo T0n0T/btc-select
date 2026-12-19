@@ -4,17 +4,21 @@ import asyncio
 from collections import OrderedDict
 import os
 import re
+import shutil
 import sys
 import traceback
 from contextlib import AsyncExitStack
 from tempfile import TemporaryDirectory
 from pathlib import Path
+from uuid import uuid4
 
+from . import BUILTIN_STRATEGIES
 from .candles import PERIOD_MS, STEP_MS, to_chart
 from .history import History, fetch_chart_preview
 from .jobs import Jobs, now_ms, protocol_stream
 from .ipc import serve_commands
 from .market import Market
+from .model_packages import export_model_package, prepare_model_package_import, validate_model_inference
 from .replay import close_times, replay
 from .signals import TIERS
 from .store import Store
@@ -53,6 +57,7 @@ class Desktop:
         self.preview_before_cache = OrderedDict()
         self.preview_before_locks = {}
         self.import_lock = asyncio.Lock()
+        self.model_lock = asyncio.Lock()
         self.sync_locks = {}
         self.jobs = Jobs(self.root, self.store, self.mark)
         self.watched = self.store.get("watchlist", ["BTC", "ETH"])
@@ -243,12 +248,14 @@ class Desktop:
             self.mark("data")
 
     def strategies(self):
-        return ["Baseline", *sorted(p.stem for p in self.plugins.glob("*.py"))]
+        builtin = set(BUILTIN_STRATEGIES)
+        plugins = sorted(p.stem for p in self.plugins.glob("*.py") if p.stem not in builtin)
+        return [*BUILTIN_STRATEGIES, *plugins]
 
-    async def import_strategy(self, filename, source):
+    async def import_strategy(self, filename, source, overwrite=False):
         if (
             not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}\.py", filename)
-            or filename == "Baseline.py"
+            or Path(filename).stem in BUILTIN_STRATEGIES
             or len(source.encode()) > 1_000_000
         ):
             raise ValueError("请选择不超过 1 MB 的 Python 策略，使用英文字母、数字和下划线命名")
@@ -262,15 +269,190 @@ class Desktop:
             validate_strategy(str(candidate))
 
         async with self.import_lock:
-            if path.exists():
+            if path.exists() and not overwrite:
                 raise ValueError("同名策略已经存在，请改名后导入")
             with TemporaryDirectory(dir=self.plugins) as tmp:
                 candidate = Path(tmp) / filename
                 await asyncio.to_thread(validate, candidate)
                 # Publish atomically only after validation, without overwriting another import.
-                os.link(candidate, path)
+                if overwrite:
+                    os.replace(candidate, path)
+                else:
+                    os.link(candidate, path)
             self.mark("strategies")
             return path.stem
+
+    async def delete_strategy(self, name):
+        if not isinstance(name, str):
+            raise ValueError("无效的策略名称")
+        if name in BUILTIN_STRATEGIES:
+            raise ValueError("内置策略不可删除")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}", name):
+            raise ValueError("无效的策略名称")
+        path = self.plugins / f"{name}.py"
+        if path.parent.resolve() != self.plugins.resolve():
+            raise ValueError("策略路径超出允许范围")
+        if not path.is_file():
+            raise ValueError("找不到该自定义策略")
+        for symbol in self.jobs.tasks:
+            job = self.jobs.state.get("train:" + symbol, {})
+            if job.get("strategy") == name:
+                raise ValueError(f"策略 {name} 正在用于 {symbol} 的训练任务，请先停止训练")
+        path.unlink()
+        self.mark("strategies")
+
+    def _model_dir(self, version):
+        if (
+            not isinstance(version, str)
+            or not version
+            or version in (".", "..")
+            or Path(version).name != version
+            or Path(version).is_absolute()
+            or Path(version).drive
+        ):
+            raise ValueError("无效的模型版本目录")
+        models_root = (self.root / "models").resolve()
+        target = self.root / "models" / version
+        if target.is_symlink() or target.resolve().parent != models_root:
+            raise ValueError("模型版本目录超出允许范围")
+        return target
+
+    async def delete_model(self, symbol, version):
+        async with self.model_lock:
+            target = self._model_dir(version)
+            for task_symbol in self.jobs.tasks:
+                job = self.jobs.state.get("train:" + task_symbol, {})
+                if job.get("version") == version:
+                    raise ValueError("该版本正在训练中，无法删除")
+            self.store.delete_model(symbol, version, now_ms())
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+            elif target.exists():
+                target.unlink()
+            self.mark("models")
+
+    async def export_model(self, symbol, version, path=None):
+        if not isinstance(symbol, str) or not symbol or not isinstance(version, str) or not version:
+            raise ValueError("缺少有效的模型合约或版本参数")
+        if path is not None and not isinstance(path, (str, os.PathLike)):
+            raise ValueError("无效的模型包导出路径")
+        async with self.model_lock:
+            record = self.store.get_model(symbol, version)
+            if record is None:
+                raise ValueError("找不到该合约的模型版本")
+            return await asyncio.to_thread(
+                export_model_package,
+                root=self.root,
+                symbol=symbol,
+                version=version,
+                record=record,
+                destination=path,
+            )
+
+    async def import_model(self, path, overwrite=False):
+        if isinstance(path, os.PathLike):
+            source_path = Path(path).expanduser()
+        elif isinstance(path, str) and path.strip():
+            source_path = Path(path).expanduser()
+        else:
+            raise ValueError("请选择有效的模型包文件")
+        models_root = self.root / "models"
+        models_root.mkdir(parents=True, exist_ok=True)
+        async with self.model_lock:
+            with TemporaryDirectory(prefix=".btcmodel-import-", dir=models_root) as temp:
+                info = await asyncio.to_thread(
+                    prepare_model_package_import,
+                    source_path,
+                    Path(temp),
+                )
+                version = info["version"]
+                symbol = info["symbol"]
+                strategy = info["strategy"]
+                target = self._model_dir(version)
+                for task_symbol in self.jobs.tasks:
+                    job = self.jobs.state.get("train:" + task_symbol, {})
+                    if job.get("version") == version:
+                        raise ValueError("该版本正在训练中，无法覆盖")
+                existing_record = self.store.get_model_by_version(version)
+                if existing_record is not None or target.exists():
+                    if not overwrite:
+                        if existing_record is not None:
+                            raise ValueError(
+                                "模型版本已存在；仅可删除的空闲版本允许勾选覆盖，否则请先手动删除"
+                            )
+                        raise ValueError("模型版本已存在")
+                    if existing_record is not None:
+                        self.store.validate_model_replaceable(symbol, version, now_ms())
+                staged = Path(temp) / "model"
+                if not staged.is_dir():
+                    raise ValueError("模型包缺少 model 目录")
+                backup_path: Path | None = None
+                installed = False
+                try:
+                    if target.exists():
+                        backup_candidate = models_root / f".btcmodel-backup-{uuid4().hex}"
+                        os.replace(target, backup_candidate)
+                        backup_path = backup_candidate
+                    os.replace(staged, target)
+                    installed = True
+                    self.store.save_imported_model(
+                        symbol,
+                        strategy,
+                        version,
+                        int(info["created"]),
+                        info["report"],
+                        overwrite=overwrite,
+                        now=now_ms(),
+                    )
+                except Exception:
+                    if installed and target.exists():
+                        shutil.rmtree(target, ignore_errors=True)
+                    if backup_path is not None and backup_path.exists():
+                        if target.exists():
+                            shutil.rmtree(target, ignore_errors=True)
+                        os.replace(backup_path, target)
+                    raise
+                else:
+                    if backup_path is not None and backup_path.exists():
+                        shutil.rmtree(backup_path, ignore_errors=True)
+                self.mark("models")
+                return {
+                    "version": version,
+                    "symbol": symbol,
+                    "strategy": strategy,
+                    "warnings": list(info["warnings"]),
+                }
+
+    def model_transfer_info(self):
+        exports_dir = self.root / "exports"
+        imports_dir = self.root / "imports"
+        exports_dir.mkdir(parents=True, exist_ok=True)
+        imports_dir.mkdir(parents=True, exist_ok=True)
+        files = []
+        try:
+            candidates = list(imports_dir.iterdir())
+        except OSError:
+            candidates = []
+        for path in candidates:
+            if path.is_symlink() or not path.is_file() or path.suffix.lower() != ".zip":
+                continue
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            files.append(
+                {
+                    "path": str(path.resolve()),
+                    "filename": path.name,
+                    "size": size,
+                }
+            )
+        files.sort(key=lambda item: item["filename"].lower())
+        return {
+            "exportsDir": str(exports_dir.resolve()),
+            "importsDir": str(imports_dir.resolve()),
+            "importFiles": files[:200],
+        }
 
     def changes(self, initial=False):
         """Called on the event loop. Only changed sections touch SQLite."""
@@ -314,9 +496,10 @@ class Desktop:
             }
         if initial or "models" in fields:
             patch["models"] = self.store.models(now)
-            self.has_pending = any(m["pending"] for m in patch["models"])
+            self.has_pending = self.store.has_future_activation(now)
         if initial or "strategies" in fields:
             patch["strategies"] = self.strategies()
+            patch["builtinStrategies"] = list(BUILTIN_STRATEGIES)
         if "signals" in fields:
             patch["signals"] = self.store.live_signals(now, self.tier, self.watched)
         return patch
@@ -334,7 +517,7 @@ class Desktop:
         )
 
     async def _fetch_remote_preview(self, symbol, period, *, now, need_full, refresh):
-        ttl_ms = {"15m": 20_000, "4h": 45_000, "1d": 60_000}[period]
+        ttl_ms = {"15m": 20_000, "1h": 30_000, "4h": 45_000, "1d": 60_000}[period]
         key = (symbol, period)
         lock = self.preview_locks.setdefault(key, asyncio.Lock())
         async with lock:
@@ -513,7 +696,34 @@ class Desktop:
             self.mark("threshold", "signals")
             return
         if method == "import_strategy":
-            return await self.import_strategy(params["filename"], params["source"])
+            return await self.import_strategy(
+                params["filename"],
+                params["source"],
+                bool(params.get("overwrite", False)),
+            )
+        if method == "delete_strategy":
+            await self.delete_strategy(params["name"])
+            return
+        if method == "delete_model":
+            await self.delete_model(params["symbol"], params["version"])
+            return
+        if method == "export_model":
+            return await self.export_model(
+                params.get("symbol"),
+                params.get("version"),
+                params.get("path"),
+            )
+        if method == "import_model":
+            return await self.import_model(
+                params.get("path"),
+                bool(params.get("overwrite", False)),
+            )
+        if method == "model_transfer_info":
+            return await asyncio.to_thread(self.model_transfer_info)
+        if method == "deactivate":
+            self.store.deactivate(params["symbol"], now_ms())
+            self.mark("models", "signals")
+            return
         if method == "sync":
             symbols = set(params["symbols"])
             if not symbols or not symbols.issubset(set(self.watched) | self.data.keys()):
@@ -566,6 +776,7 @@ class Desktop:
             if symbol in self.downloads or symbol in self.jobs.tasks:
                 raise ValueError("请先暂停同步并等待训练完成")
             self.history.delete(symbol)
+            self.jobs.discard(symbol, quiet=True)
             self.restoring.discard(symbol)
             self.data.pop(symbol, None)
             self.trends.pop(symbol, None)
@@ -588,10 +799,36 @@ class Desktop:
                 int(params["trials"]),
                 int(params["threads"]),
             )
-        elif method in ("pause_train", "resume_train"):
-            self.jobs.pause(symbol, method == "pause_train")
+        elif method == "pause_train":
+            self.jobs.pause(symbol, True)
+        elif method == "resume_train":
+            if symbol in self.jobs.tasks:
+                self.jobs.pause(symbol, False)
+            elif symbol in self.jobs.interrupted:
+                if not self.data.get(symbol, {}).get("count") or self.data[symbol]["gaps"]:
+                    raise ValueError("请先同步连续的 15 分钟历史数据")
+                raw_threads = params.get("threads")
+                self.jobs.resume_interrupted(
+                    symbol, threads=int(raw_threads) if raw_threads is not None else None
+                )
+            else:
+                raise ValueError("找不到训练任务")
+        elif method == "discard_train":
+            self.jobs.discard(symbol)
+        elif method == "cancel_train":
+            await self.jobs.cancel(symbol, discard=bool(params.get("discard", False)))
         elif method == "activate":
-            self.store.activate(symbol, params["version"], now_ms())
+            async with self.model_lock:
+                version = str(params["version"])
+                if self.store.get_model(symbol, version) is None:
+                    raise ValueError("找不到模型版本")
+                target = self.root / "models" / version
+                if target.is_symlink() or target.resolve().parent != (self.root / "models").resolve():
+                    raise ValueError("模型目录路径不安全")
+                manifest = await asyncio.to_thread(validate_model_inference, target)
+                if manifest.get("symbol") != symbol or manifest.get("model_version") != version:
+                    raise ValueError("模型目录与数据库中的版本或合约不一致")
+                self.store.activate(symbol, version, now_ms())
             self.mark("models", "signals")
         else:
             raise ValueError("未知指令")
