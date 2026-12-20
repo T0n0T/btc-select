@@ -6,6 +6,12 @@ if [[ $(dpkg --print-architecture) != amd64 ]]; then
   echo '需要 amd64 构建环境' >&2
   exit 1
 fi
+for required in docs/agent-training.md examples/agent-experiment.json src-tauri/src/bin/btc-select-ctl.rs; do
+  if [[ ! -s $required ]]; then
+    echo "缺少发布所需文件: $required" >&2
+    exit 1
+  fi
+done
 if [[ -z ${RUNTIME_DIR:-} ]]; then
   pnpm install --frozen-lockfile
   pnpm build
@@ -16,13 +22,15 @@ if [[ -z ${RUNTIME_DIR:-} ]]; then
   bash scripts/prepare-runtime.sh "$RUNTIME_DIR"
 fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/src-tauri/target}"
-cargo build --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked
+# Build both binaries explicitly so Cargo and packaging never select the CLI as the desktop app.
+cargo build --manifest-path src-tauri/Cargo.toml --release --features custom-protocol --locked --bin btc-select --bin btc-select-ctl
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage" "${temporary_runtime:-}"' EXIT
 app=$stage/opt/btc-select
-mkdir -p "$app/engine" "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/applications"
+mkdir -p "$app/engine" "$app/scripts" "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/applications" "$stage/usr/share/doc/btc-select"
 install -m755 "$CARGO_TARGET_DIR/release/btc-select" "$app/"
+install -m755 "$CARGO_TARGET_DIR/release/btc-select-ctl" "$stage/usr/bin/btc-select-ctl"
 # mktemp creates the source directory with mode 0700. The installed runtime
 # belongs to root and must remain accessible to the desktop user.
 cp -a "$RUNTIME_DIR" "$app/engine/.venv"
@@ -30,14 +38,25 @@ chmod -R a+rX "$app/engine/.venv"
 cp -a engine/btc_select "$app/engine/"
 cp engine/{pyproject.toml,uv.lock} "$app/engine/"
 cp -a examples "$app/"
+install -m755 scripts/smoke-packaged.py scripts/verify-agent-training.py "$app/scripts/"
 find "$app" -type d -name __pycache__ -prune -exec rm -rf '{}' +
 ln -s /opt/btc-select/btc-select "$stage/usr/bin/btc-select"
 install -Dm644 src-tauri/icons/icon.png "$stage/usr/share/pixmaps/btc-select.png"
 install -Dm644 node_modules/lightweight-charts/LICENSE "$stage/usr/share/doc/btc-select/lightweight-charts.LICENSE"
-install -Dm644 README.md "$stage/usr/share/doc/btc-select/README.md"
+# Keep essential guides outside distributions' optional /usr/share/doc filters.
+install -m644 README.md "$app/README.md"
+cp -a docs "$app/"
 for doc in IMPLEMENTATION_PLAN.md IMPLEMENTATION_SPEC.md VERIFICATION.md btc-select-prototype.html; do
-  install -m644 "$doc" "$stage/usr/share/doc/btc-select/"
+  install -m644 "$doc" "$app/"
 done
+ln -s /opt/btc-select/README.md "$stage/usr/share/doc/btc-select/README.md"
+ln -s /opt/btc-select/docs "$stage/usr/share/doc/btc-select/docs"
+for doc in IMPLEMENTATION_PLAN.md IMPLEMENTATION_SPEC.md VERIFICATION.md btc-select-prototype.html; do
+  ln -s "/opt/btc-select/$doc" "$stage/usr/share/doc/btc-select/$doc"
+done
+ln -s /opt/btc-select/examples "$stage/usr/share/doc/btc-select/examples"
+test -s "$app/docs/agent-training.md"
+test -s "$app/examples/agent-experiment.json"
 cat > "$stage/usr/share/applications/io.btcselect.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
@@ -60,7 +79,7 @@ Section: utils
 Priority: optional
 Architecture: amd64
 Maintainer: BTC Select developers <btc-select@localhost>
-Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64, libgomp1, libstdc++6, libc6 (>= 2.39), libssl3t64, ca-certificates
+Depends: libwebkit2gtk-4.1-0, libgtk-3-0t64, libgomp1, libstdc++6, libc6 (>= 2.39), libssl3t64, libayatana-appindicator3-1, ca-certificates
 Recommends: fonts-noto-cjk
 Installed-Size: $(du -sk "$stage/opt" | cut -f1)
 Description: Local OKX USDT perpetual market monitor and CPU research tools
@@ -69,6 +88,10 @@ EOF
 (
   cd "$app/engine"
   PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 .venv/bin/python -c 'from btc_select import app, training, strategy; print("Freqtrade", training.FREQTRADE_VERSION)'
+)
+(
+  cd "$app"
+  test -x scripts/smoke-packaged.py
 )
 dest=${RELEASE_DIR:-$PWD/release}
 mkdir -p "$dest"

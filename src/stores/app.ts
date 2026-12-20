@@ -31,21 +31,24 @@ export interface FeedbackState {
 
 const TRAIN_PREF_KEY = 'btc-select:train-prefs:v1';
 
-function loadTrainPrefs(): { trials: number; threads: number } {
+type TrainPrefs = { trials: number; threads: number; history_days: number | 'full' };
+function loadTrainPrefs(): TrainPrefs {
   const defaultThreads = Math.max(
     1,
     Math.min(4, Math.floor((typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4) / 2)),
   );
   try {
     const raw = localStorage.getItem(TRAIN_PREF_KEY);
-    if (!raw) return { trials: 20, threads: defaultThreads };
-    const parsed = JSON.parse(raw) as Partial<{ trials: number; threads: number }>;
+    if (!raw) return { trials: 20, threads: defaultThreads, history_days: 1095 };
+    const parsed = JSON.parse(raw) as Partial<TrainPrefs>;
     return {
+      history_days: parsed.history_days === 'full' || (typeof parsed.history_days === 'number' &&
+        Number.isSafeInteger(parsed.history_days) && parsed.history_days >= 820) ? parsed.history_days : 1095,
       trials: typeof parsed.trials === 'number' && parsed.trials >= 1 ? Math.round(parsed.trials) : 20,
       threads: typeof parsed.threads === 'number' && parsed.threads >= 1 ? Math.round(parsed.threads) : defaultThreads,
     };
   } catch {
-    return { trials: 20, threads: defaultThreads };
+    return { trials: 20, threads: defaultThreads, history_days: 1095 };
   }
 }
 
@@ -76,6 +79,7 @@ export const useAppStore = defineStore('app', () => {
   const initialPrefs = loadTrainPrefs();
   const trainTrials = ref<number>(initialPrefs.trials);
   const trainThreads = ref<number>(initialPrefs.threads);
+  const trainHistoryDays = ref(initialPrefs.history_days);
   const selectedStrategy = ref<string>('');
 
   let mode: WindowRole = 'main';
@@ -91,7 +95,7 @@ export const useAppStore = defineStore('app', () => {
     try {
       localStorage.setItem(
         TRAIN_PREF_KEY,
-        JSON.stringify({ trials: trainTrials.value, threads: trainThreads.value }),
+        JSON.stringify({ trials: trainTrials.value, threads: trainThreads.value, history_days: trainHistoryDays.value }),
       );
     } catch {
       // Ignore storage errors
@@ -432,7 +436,7 @@ export const useAppStore = defineStore('app', () => {
     saveTrainPrefs();
     const ok = await runAction(
       `train:${symbol}`,
-      () => ipcRequest('train', { symbol, strategy, trials, threads }),
+      () => ipcRequest('train', { symbol, strategy, trials, threads, history_days: trainHistoryDays.value }),
       `已启动 ${symbol} 训练任务（${strategy}，${trials} 次试验，${threads} 线程），已启用模型继续盯盘。`,
     );
     return ok;
@@ -705,6 +709,7 @@ export const useAppStore = defineStore('app', () => {
     checkedSymbols,
     trainTrials,
     trainThreads,
+    trainHistoryDays,
     selectedStrategy,
     watchlist,
     capacity,

@@ -30,7 +30,9 @@ from .features import (
     validate_ohlcv_frame,
 )
 from .ma144_strategy import Ma144MacdReversal
-from .signals import LABEL_SPECS, LABEL_VERSION
+from .ma_cross_strategy import MaCross4h
+from .price_action_strategies import SqueezeExpansion, SqueezeExpansionRetest, SqueezeTrend4h, SwingBreakoutRetest
+from .signals import DIRECTIONS, LABEL_SPECS, LABEL_VERSION
 
 VALID_TRENDS: frozenset[str] = frozenset({"up", "down", "flat"})
 _DEFAULT_PAIR_QUOTE = "USDT"
@@ -320,6 +322,11 @@ class Baseline(IStrategy):
 BUILTIN_STRATEGY_CLASSES: dict[str, type[IStrategy]] = {
     "Baseline": Baseline,
     "Ma144MacdReversal": Ma144MacdReversal,
+    "SwingBreakoutRetest": SwingBreakoutRetest,
+    "SqueezeExpansion": SqueezeExpansion,
+    "SqueezeExpansionRetest": SqueezeExpansionRetest,
+    "SqueezeTrend4h": SqueezeTrend4h,
+    "MaCross4h": MaCross4h,
 }
 assert set(BUILTIN_STRATEGY_CLASSES) == set(BUILTIN_STRATEGIES)
 
@@ -476,6 +483,37 @@ def _resolve_strategy_class(strategy: str) -> type[IStrategy]:
     return _load_strategy_class(strategy)
 
 
+def strategy_alert_trends(strategy: str) -> dict[str, str]:
+    """Return independent B/S source trends declared by a strategy."""
+    return _alert_trends(_resolve_strategy_class(strategy))
+
+
+def _alert_trends(cls: type[IStrategy]) -> dict[str, str]:
+    value = getattr(cls, "btc_select_alert_trends", DIRECTIONS)
+    if not isinstance(value, dict) or set(value) != {"B", "S"} or set(value.values()) != {"up", "down"}:
+        raise ValueError("btc_select_alert_trends must assign distinct up/down trends to B and S")
+    return dict(value)
+
+
+def declared_int_params(strategy: str) -> dict[str, dict[str, Any]]:
+    """Return declared IntParameter definitions for a built-in strategy or validated strategy file."""
+    cls = _resolve_strategy_class(strategy)
+    definitions: dict[str, dict[str, Any]] = {}
+    for attr_name in dir(cls):
+        if attr_name.startswith("__"):
+            continue
+        attr = getattr(cls, attr_name, None)
+        if isinstance(attr, IntParameter):
+            definitions[attr_name] = {
+                "kind": "int",
+                "low": int(attr.low),
+                "high": int(attr.high),
+                "default": int(attr.value),
+                "optimize": bool(getattr(attr, "optimize", True)),
+            }
+    return definitions
+
+
 def param_space(strategy: str) -> dict[str, tuple[int, int]]:
     """Return Optuna integer hyperparameter bounds for a built-in strategy or validated strategy file."""
     return _extract_param_space(_resolve_strategy_class(strategy))
@@ -507,6 +545,7 @@ def strategy_label_mode(strategy: str) -> str:
 def validate_strategy(path: str) -> None:
     """Validate a local Freqtrade v3 Python strategy file; raise ValueError if incompatible."""
     cls = _load_strategy_class(path)
+    _alert_trends(cls)
 
     n_bars = 384  # 4 days of 15m data -> covers 15m, 4h (24 bars), and 1d (4 bars)
     dates = pd.date_range("2026-01-01", periods=n_bars, freq="15min", tz="UTC")
@@ -699,6 +738,8 @@ def analyze(
     out["enter_short"] = _coerce_signal_column(
         analyzed_df["enter_short"] if "enter_short" in analyzed_df.columns else None, n, "enter_short"
     )
+    for side, source_trend in _alert_trends(cls).items():
+        out[f"alert_eligible_{side}"] = out["trend"].eq(source_trend)
 
     extra_cols: dict[str, np.ndarray] = {}
     for col in analyzed_df.columns:

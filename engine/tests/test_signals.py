@@ -86,6 +86,26 @@ def test_first_crossing_and_new_trend():
     assert not metric(29, 29, 70)["passed"]
 
 
+def test_first_alerts_uses_strategy_eligibility_for_trend_following():
+    frame = pd.DataFrame(
+        {
+            "trend": ["up", "up", "down", "up"],
+            "alert_eligible_B": [True, True, False, True],
+            "alert_eligible_S": [False, False, True, False],
+            "enter_long": [1, 1, 0, 1],
+            "enter_short": [0, 0, 1, 0],
+            "prob_B": [0.8] * 4,
+            "prob_S": [0.8] * 4,
+            "label_B": [1.0] * 4,
+            "label_S": [1.0] * 4,
+        }
+    )
+    assert first_alerts(frame, "B", 0.7).tolist() == [True, False, False, True]
+    assert first_alerts(frame, "S", 0.7).tolist() == [False, False, True, False]
+    assert first_alerts(frame, "B", 0.7, already_sent=True).tolist() == [False, False, False, True]
+    assert evaluate(frame)["B"]["70"]["total"] == 2
+
+
 def test_search_prioritizes_hit_rate_when_sufficient():
     from btc_select.validation import score_side_metrics
 

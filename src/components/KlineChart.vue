@@ -2,6 +2,7 @@
 import {
   CandlestickSeries,
   createChart,
+  CrosshairMode,
   HistogramSeries,
   type IChartApi,
   type ISeriesApi,
@@ -507,6 +508,7 @@ function initChart() {
       locale: 'zh-CN',
     },
     crosshair: {
+      mode: CrosshairMode.Normal,
       vertLine: {
         color: palette.crosshairLine,
         labelBackgroundColor: palette.crosshairLabelBg,

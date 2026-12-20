@@ -1319,7 +1319,7 @@ async def test_interrupted_training_checkpoint_discovers_resumes_and_discards(tm
         app.data["ETH"] = {"count": 120, "status": "synced", "progress": 100, "gaps": 0}
 
         snap = app.changes(initial=True)
-        assert snap["strategies"] == ["Baseline", "Ma144MacdReversal"]
+        assert snap["strategies"] == list(BUILTIN_STRATEGIES)
         with pytest.raises(ValueError):
             await app.handle("import_strategy", dict(filename="Ma144MacdReversal.py", source=""))
         assert snap["jobs"]["train:BTC"]["status"] == "interrupted"
@@ -1599,10 +1599,10 @@ async def test_strategy_overwrite_validation_delete_and_builtin_protection(tmp_p
         app.changes(initial=True)
         await app.handle("delete_strategy", dict(name="CustomPlugin"))
         assert not path.exists()
-        assert app.strategies() == ["Baseline", "Ma144MacdReversal"]
+        assert app.strategies() == list(BUILTIN_STRATEGIES)
         patch = app.changes()
-        assert patch["strategies"] == ["Baseline", "Ma144MacdReversal"]
-        assert patch["builtinStrategies"] == ["Baseline", "Ma144MacdReversal"]
+        assert patch["strategies"] == list(BUILTIN_STRATEGIES)
+        assert patch["builtinStrategies"] == list(BUILTIN_STRATEGIES)
     finally:
         await app.close()
 

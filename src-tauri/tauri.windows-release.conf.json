@@ -1,4 +1,5 @@
 {
+  "mainBinaryName": "btc-select",
   "bundle": {
     "active": true,
     "targets": ["nsis"],
@@ -6,6 +7,14 @@
     "resources": {
       "target/windows-bundle/engine/": "engine/",
       "target/windows-bundle/examples/": "examples/",
+      "target/windows-bundle/docs/": "docs/",
+      "target/windows-bundle/scripts/": "scripts/",
+      "target/windows-bundle/btc-select-ctl.exe": "btc-select-ctl.exe",
+      "target/windows-bundle/README.md": "README.md",
+      "target/windows-bundle/IMPLEMENTATION_PLAN.md": "IMPLEMENTATION_PLAN.md",
+      "target/windows-bundle/IMPLEMENTATION_SPEC.md": "IMPLEMENTATION_SPEC.md",
+      "target/windows-bundle/VERIFICATION.md": "VERIFICATION.md",
+      "target/windows-bundle/btc-select-prototype.html": "btc-select-prototype.html",
       "target/windows-bundle/lightweight-charts.LICENSE": "lightweight-charts.LICENSE"
     },
     "windows": {

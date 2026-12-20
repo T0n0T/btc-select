@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Download,
+  FlaskConical,
   HelpCircle,
   Pause,
   Play,
@@ -16,8 +17,11 @@ import { NInputNumber, NPopconfirm, NPopover } from 'naive-ui';
 import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import { formatIpcError, ipcRequest } from '@/api/ipc';
 import CoinBadge from '@/components/CoinBadge.vue';
+import ResearchPanel from '@/components/ResearchPanel.vue';
 import RollingReport from '@/components/RollingReport.vue';
+import TrainingHistory from '@/components/TrainingHistory.vue';
 import { useAppStore } from '@/stores/app';
+import { historyPreview } from '@/utils/researchConfig';
 import {
   TIERS,
   type Metrics,
@@ -57,6 +61,7 @@ const selectedImportPath = ref('');
 const allowModelOverwrite = ref(false);
 const importWarnings = ref<string[]>([]);
 const lastExport = ref<ModelExportResult | null>(null);
+const researchOpen = ref(false);
 
 const symbolOptions = computed(() => {
   return Array.from(
@@ -567,6 +572,11 @@ async function handleCancelTrain(): Promise<void> {
               </select>
             </label>
 
+            <div class="field-inline">
+              <span class="sub">历史</span>
+              <TrainingHistory v-model="store.trainHistoryDays" @update:model-value="store.saveTrainPrefs" />
+            </div>
+
             <label class="field-inline">
               <span class="sub">试验</span>
               <n-input-number
@@ -602,13 +612,22 @@ async function handleCancelTrain(): Promise<void> {
               <div class="popover-note">
                 <b>FreqAI · CPU · 盯盘优先</b>
                 <p>
-                  基线策略使用本地指标并比较加入 CZSC 前后的表现。每折验证 90 天，最近 365 天封存验收。训练进度会独立保存到对应版本的断点库与检查点，退出或中断后支持断点续训。导入的 Python 文件会以当前用户身份执行，请只导入可信策略。
+                  默认近 3 年，可自定至少 820 天。历史范围包含训练、滚动验证和封存。断点续训沿用原区间。基线策略会比较加入 CZSC 前后的表现。每折验证 90 天，最近 365 天封存验收。训练进度会独立保存到对应版本的断点库与检查点，退出或中断后支持断点续训。策略提供入场候选、特征与趋势，训练按策略声明使用 24 小时方向或 72 小时 ATR 波段标签，不执行策略文件中的出场规则。退出净收益与杠杆风险仍在独立研究回放中验证。导入的 Python 文件会以当前用户身份执行，请只导入可信策略。
                 </p>
               </div>
             </n-popover>
           </div>
 
           <div class="actions-row train-cmd-right">
+            <button
+              type="button"
+              class="ui-btn"
+              title="创建研究、授权外部 Agent、查看实验与人工发起冻结验收"
+              @click="researchOpen = true"
+            >
+              <FlaskConical :size="12" aria-hidden="true" />
+              <span>研究 / 授权</span>
+            </button>
             <input
               ref="fileInputRef"
               type="file"
@@ -819,7 +838,6 @@ async function handleCancelTrain(): Promise<void> {
                 class="ui-btn strong"
                 :disabled="
                   !hasLocalData ||
-                  !!symbolData?.gaps ||
                   store.isBusy(`resume_train:${currentSymbol}`) ||
                   store.isBusy(`discard_train:${currentSymbol}`)
                 "
@@ -837,7 +855,6 @@ async function handleCancelTrain(): Promise<void> {
                 !currentSymbol ||
                 !store.selectedStrategy ||
                 !hasLocalData ||
-                !!symbolData?.gaps ||
                 store.isBusy(`train:${currentSymbol}`)
               "
               @click="handleStartTrain"
@@ -849,6 +866,9 @@ async function handleCancelTrain(): Promise<void> {
           </div>
         </div>
 
+        <div v-if="hasLocalData && !isResumableJob && symbolData?.end" class="sub" style="margin-top: 7px">
+          新训练预计范围 · {{ historyPreview(symbolData, store.trainHistoryDays) }}
+        </div>
         <div v-if="currentSymbol && !hasLocalData" class="warn-strip">
           <span class="gold actions-row" style="gap: 6px">
             <AlertTriangle :size="13" aria-hidden="true" />
@@ -861,7 +881,7 @@ async function handleCancelTrain(): Promise<void> {
         </div>
         <div v-else-if="symbolData && symbolData.gaps > 0" class="warn-strip">
           <span class="gold">
-            {{ currentSymbol }} 缺少 {{ symbolData.gaps }} 根 K 线，请先到数据管理补齐。
+            {{ currentSymbol }} 全部历史缺少 {{ symbolData.gaps }} 根 K 线。仅当所选区间内有缺口时需补齐。
           </span>
         </div>
         <div
@@ -935,6 +955,9 @@ async function handleCancelTrain(): Promise<void> {
                 class="sub"
               >
                 {{ trainingJobEntry.job.strategy }} · {{ trainingJobEntry.job.trials }} 试验
+                <template v-if="trainingJobEntry.job.history_days">
+                  · {{ trainingJobEntry.job.history_days === 'full' ? '全部历史' : '近 ' + trainingJobEntry.job.history_days + ' 天' }}
+                </template>
               </span>
               <span
                 v-if="trainingJobEntry.job.message"
@@ -998,6 +1021,9 @@ async function handleCancelTrain(): Promise<void> {
                 将在 {{ nextEvalText }} 接管
               </span>
               <span v-else class="status-tag sky">待审核</span>
+              <span v-if="report.data_range?.start && report.data_range.end" class="sub mono">
+                UTC {{ report.data_range.start.slice(0, 10) }} 至 {{ report.data_range.end.slice(0, 10) }}
+              </span>
               <span v-if="isWaveReport" class="status-tag gold mono">
                 波段 TP 2.5×ATR / SL 2.0×ATR · 72h
               </span>
@@ -1352,6 +1378,7 @@ async function handleCancelTrain(): Promise<void> {
         <RollingReport :report="report" :tier="store.threshold" />
       </section>
     </div>
+    <ResearchPanel v-model:open="researchOpen" />
   </div>
 </template>
 
@@ -1486,6 +1513,7 @@ async function handleCancelTrain(): Promise<void> {
 }
 
 .train-cmd-left {
+  flex-wrap: wrap;
   gap: 10px;
 }
 

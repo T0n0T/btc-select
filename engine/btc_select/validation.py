@@ -25,6 +25,35 @@ MIN_CAL_SAMPLES = 8
 MIN_CLASS_SAMPLES_FIT = 2
 MIN_CLASS_SAMPLES_CAL = 2
 
+# Total history includes the unchanged final 365-day holdout. A fold's fit window
+# is a separate choice and must stay within this history.
+DEFAULT_HISTORY_DAYS = 3 * ONE_YEAR.days
+MIN_HISTORY_DAYS = (2 * ONE_YEAR + THREE_MONTHS).days
+
+
+def validate_history_days(value):
+    if value == "full" or (type(value) is int and value >= MIN_HISTORY_DAYS):
+        return value
+    raise ValueError(f"history_days 必须是至少 {MIN_HISTORY_DAYS} 的整数或 full（含最近 365 天封存）")
+
+
+def history_start(first, end_exclusive, days):
+    """Cap the requested range by data availability before computing a timedelta."""
+    if validate_history_days(days) == "full" or days >= (end_exclusive - first).days + 1:
+        return first
+    return max(first, end_exclusive - pd.Timedelta(days=days))
+
+
+def training_history(frame, days, *, research_boundary=None):
+    """Apply the same trailing limit to full and physically separated research inputs."""
+    validate_history_days(days)
+    if frame.empty:
+        return frame
+    end = frame.date.iloc[-1] + STEP if research_boundary is None else research_boundary + ONE_YEAR
+    start = history_start(frame.date.iloc[0], end, days)
+    return frame.loc[frame.date >= start].reset_index(drop=True)
+
+
 WINDOW_SPECS: dict[str, pd.Timedelta | None] = {
     "1y": pd.Timedelta(days=365),
     "2y": pd.Timedelta(days=730),
@@ -227,16 +256,20 @@ def summarize_window_eligibility(
     folds: list[dict[str, Any]],
     research_start: pd.Timestamp | None,
     sealed_start: pd.Timestamp | None,
+    *,
+    windows: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[int]]:
-    """Determine eligible folds per window and common folds shared across all eligible windows."""
+    """Determine eligible folds per window and common folds shared across eligible windows."""
     max_pre_days = 0.0
     if research_start is not None and sealed_start is not None and folds:
         max_pre_days = max((f["val_start"] - research_start).total_seconds() / 86400.0 for f in folds)
 
+    selected_windows = list(WINDOW_SPECS) if windows is None else list(windows)
     eligibility: dict[str, dict[str, Any]] = {}
     eligible_sets: list[set[int]] = []
 
-    for win_name, win_span in WINDOW_SPECS.items():
+    for win_name in selected_windows:
+        win_span = WINDOW_SPECS[win_name]
         req_days = int(win_span.days) if win_span is not None else int(ONE_YEAR.days)
         fold_ids = [f["fold_index"] for f in folds if win_name in f["eligible_windows"]]
         if not fold_ids:

@@ -1,0 +1,131 @@
+name: Installed package integration
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Ubuntu 24.04 installed package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.19.0'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: '11.22.0'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.13.12'
+      - name: Select stable Rust
+        run: rustup default stable
+      - name: Install Ubuntu build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev libgomp1 ca-certificates xvfb dbus-x11 fonts-noto-cjk
+      - name: Prepare Python
+        run: uv python install 3.12.9
+      - name: Build Debian package
+        run: bash scripts/build-deb.sh
+      - name: Install and verify package without a source checkout
+        run: |
+          sudo apt-get install -y ./release/*.deb
+          test -x /usr/bin/btc-select
+          test -x /usr/bin/btc-select-ctl
+          test -s /opt/btc-select/examples/agent-experiment.json
+          test -s /opt/btc-select/docs/agent-training.md
+          for run in 1 2; do
+            (cd /tmp && /opt/btc-select/engine/.venv/bin/python /opt/btc-select/scripts/smoke-packaged.py)
+          done
+          (cd release && sha256sum -c ./*.sha256)
+      - name: Run isolated synthetic research lifecycle
+        env:
+          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          python=/opt/btc-select/engine/.venv/bin/python
+          fixture="$RUNNER_TEMP/research-fixture.feather"
+          output="$RUNNER_TEMP/研究验证"
+          "$python" scripts/make-research-fixture.py "$fixture"
+          cd "$RUNNER_TEMP"
+          unset PYTHONPATH
+          xvfb-run -a dbus-run-session -- "$python" /opt/btc-select/scripts/verify-agent-training.py --history "$fixture" --output "$output" --engine /opt/btc-select/engine --app /usr/bin/btc-select --cli /usr/bin/btc-select-ctl
+
+  windows:
+    name: Windows x64 installed package
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.19.0'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: '11.22.0'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.13.12'
+      - name: Select stable Rust
+        run: rustup default stable
+      - name: Install frontend and Python
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv python install 3.12.9
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Prepare standalone runtime and CLI
+        run: |
+          $python = (uv python find --managed-python 3.12.9).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python scripts/prepare-windows-runtime.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build NSIS installer
+        run: |
+          pnpm exec tauri build --ci --bundles nsis --config src-tauri/tauri.windows-release.conf.json -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install and verify package without a source checkout
+        run: |
+          $installers = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe)
+          if ($installers.Count -ne 1) { throw "Expected exactly one NSIS installer, found $($installers.Count)" }
+          $installer = $installers[0].FullName
+          $installDir = Join-Path $env:TEMP 'btc-select-installed-smoke'
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+          $setup = Start-Process -FilePath $installer -ArgumentList '/S', "/D=$installDir" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installer exited with $($setup.ExitCode)" }
+          if (!(Test-Path "$installDir/btc-select.exe")) { throw 'Installed executable missing' }
+          if (!(Test-Path "$installDir/btc-select-ctl.exe")) { throw 'Installed CLI missing' }
+          if (!(Test-Path "$installDir/examples/agent-experiment.json")) { throw 'Installed example config missing' }
+          if (!(Test-Path "$installDir/docs/agent-training.md")) { throw 'Installed agent guide missing' }
+          Push-Location $env:TEMP
+          try {
+            foreach ($run in 1..2) {
+              & "$installDir/engine/.venv/python.exe" "$installDir/scripts/smoke-packaged.py"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } finally { Pop-Location }
+      - name: Run isolated synthetic research lifecycle
+        run: |
+          $installDir = Join-Path $env:TEMP 'btc-select-installed-smoke'
+          $python = Join-Path $installDir 'engine/.venv/python.exe'
+          $fixture = Join-Path $env:RUNNER_TEMP 'research-fixture.feather'
+          $output = Join-Path $env:RUNNER_TEMP '研究验证'
+          & $python scripts/make-research-fixture.py $fixture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+          Push-Location $env:RUNNER_TEMP
+          try {
+            & $python "$installDir/scripts/verify-agent-training.py" --history $fixture --output $output --engine "$installDir/engine" --app "$installDir/btc-select.exe" --cli "$installDir/btc-select-ctl.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }

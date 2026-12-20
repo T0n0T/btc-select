@@ -57,7 +57,10 @@ jobs:
         run: |
           sudo apt-get install -y ./release/*.deb
           test -x /usr/bin/btc-select
-          python3 scripts/smoke-packaged.py /opt/btc-select/engine
+          test -x /usr/bin/btc-select-ctl
+          test -s /opt/btc-select/examples/agent-experiment.json
+          test -s /opt/btc-select/docs/agent-training.md
+          (cd /tmp && /opt/btc-select/engine/.venv/bin/python /opt/btc-select/scripts/smoke-packaged.py)
           (cd release && sha256sum -c ./*.sha256)
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -127,8 +130,14 @@ jobs:
           $setup = Start-Process -FilePath $installer -ArgumentList '/S', "/D=$installDir" -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "Installer exited with $($setup.ExitCode)" }
           if (!(Test-Path "$installDir/btc-select.exe")) { throw 'Installed executable missing' }
-          python scripts/smoke-packaged.py "$installDir/engine"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (!(Test-Path "$installDir/btc-select-ctl.exe")) { throw 'Installed CLI missing' }
+          if (!(Test-Path "$installDir/examples/agent-experiment.json")) { throw 'Installed example config missing' }
+          if (!(Test-Path "$installDir/docs/agent-training.md")) { throw 'Installed agent guide missing' }
+          Push-Location $env:TEMP
+          try {
+            & "$installDir/engine/.venv/python.exe" "$installDir/scripts/smoke-packaged.py"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
           $file = Get-Item $installer
           $hash = (Get-FileHash -Algorithm SHA256 $file.FullName).Hash.ToLowerInvariant()
           [System.IO.File]::WriteAllText("$($file.FullName).sha256", "$hash  $($file.Name)`n", [System.Text.Encoding]::ASCII)

@@ -10,3 +10,17 @@ src-tauri/gen/
 release/
 *.log
 *.tsbuildinfo
+
+# Local credentials, market data, model outputs and offline experiment runs.
+.env
+.env.*
+!.env.example
+/data/
+/models/
+/research/
+/evaluations/
+/artifacts/
+*.feather
+*.parquet
+*.sqlite3
+*.sqlite3-*

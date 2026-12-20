@@ -1,0 +1,21 @@
+{
+  "start_inclusive": "2022-01-01T00:00:00Z",
+  "end_exclusive": "2026-12-20T04:00:00Z",
+  "fit_start": "2023-01-01T00:00:00Z",
+  "followup_days": 14,
+  "fit_window": "full",
+  "strategy": "MaCross4h",
+  "crossings": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+  "resources": {"threads": 2, "max_runtime_seconds": 1200, "max_disk_bytes": 2147483648},
+  "risk": {"leverage": 20, "maintenance_rate": 0.004, "taker_fee": 0.0005},
+  "policies": {
+    "4h_ma48": {"period": "4h", "ma": 48},
+    "4h_ma48_24h_1pct": {"period": "4h", "ma": 48, "stagnation_bars": 6, "min_move_pct": 1}
+  },
+  "xgb": {
+    "n_estimators": 90, "max_depth": 2, "learning_rate": 0.05,
+    "min_child_weight": 5, "subsample": 0.8, "colsample_bytree": 0.8, "reg_lambda": 5
+  },
+  "seed": 20261220,
+  "random_draws": 10000
+}

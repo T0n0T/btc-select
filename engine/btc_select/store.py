@@ -65,8 +65,15 @@ class Store:
                 (next_close(now), tier),
             )
 
-    def add_model(self, symbol, strategy, version, created, report):
+    def record_holdout_use(self, symbol, version, report):
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='holdout_usage'").fetchone():
+            from .research_store import record_previous
+            record_previous(self.db, symbol, version, report)
+
+    def add_model(self, symbol, strategy, version, created, report, *, record_holdout=True):
         with self.db:
+            if record_holdout:
+                self.record_holdout_use(symbol, version, report)
             self.db.execute(
                 "INSERT INTO models VALUES (?,?,?,?,?)",
                 (
@@ -192,6 +199,7 @@ class Store:
         now,
     ):
         with self.db:
+            self.record_holdout_use(symbol, version, report)
             existing = self.db.execute(
                 "SELECT symbol FROM models WHERE version=?", (version,)
             ).fetchone()

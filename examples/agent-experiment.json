@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "hypothesis": "用近 900 天历史、关闭 CZSC 并固定 B 深度，验证配置生效与研究调用流程",
+  "history_days": 900,
+  "features": { "czsc": false },
+  "windows": ["1y"],
+  "xgb": { "B": { "max_depth": 3 } },
+  "search": { "strategy_trials": 0, "xgb_trials": { "B": 0, "S": 0 }, "seed": 42 },
+  "resources": { "threads": 1, "max_runtime_seconds": 600, "max_disk_bytes": 100000000 }
+}

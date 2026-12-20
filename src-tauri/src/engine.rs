@@ -33,6 +33,7 @@ struct Session {
     cache: Mutex<Cache>,
 }
 
+#[derive(Clone)]
 pub struct Engine {
     pub data: PathBuf,
     status: watch::Receiver<Status>,
@@ -284,6 +285,16 @@ impl Engine {
     pub async fn stop(&self) {
         self.shutdown.send_replace(true);
         let _ = timeout(Duration::from_secs(5), self.shutdown.closed()).await;
+    }
+
+    /// Current Python engine connection state for endpoint discovery.
+    pub fn status(&self) -> &'static str {
+        let state = self.status.borrow();
+        match &*state {
+            None => "starting",
+            Some(Ok(_)) => "running",
+            Some(Err(_)) => "error",
+        }
     }
 }
 

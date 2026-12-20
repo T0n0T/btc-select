@@ -220,17 +220,32 @@ def metric(
     )
 
 
+def alert_eligibility(frame: pd.DataFrame, side: str) -> pd.Series:
+    """Read strategy eligibility, falling back to the original reversal convention."""
+    eligibility_col = f"alert_eligible_{side}"
+    if eligibility_col in frame.columns:
+        return frame[eligibility_col].fillna(False).astype(bool)
+    return frame.trend.eq(DIRECTIONS[side])
+
+
 def first_alerts(frame: pd.DataFrame, side: str, threshold, already_sent=False) -> pd.Series:
-    """Keep only the first qualified candidate in each continuous source trend."""
-    trend = frame.trend.eq(DIRECTIONS[side])
-    runs = (~trend).cumsum()
+    """Keep only the first qualified candidate in each continuous eligible trend."""
     score = frame["prob_" + side]
-    qualified = trend & score.ge(threshold) & score.le(1)
+    return first_qualified(frame, side, score.ge(threshold) & score.le(1), already_sent=already_sent)
+
+
+def first_qualified(frame: pd.DataFrame, side: str, qualifies: pd.Series, *, already_sent=False) -> pd.Series:
+    """Apply the shared candidate and trend gates to a decision made without future labels."""
+    eligible = alert_eligibility(frame, side)
+    runs = (~eligible).cumsum()
+    qualified = eligible & qualifies.fillna(False)
     column = "enter_long" if side == "B" else "enter_short"
     if column in frame:
         qualified &= frame[column].eq(1)
     if already_sent:
-        qualified &= runs.gt(0)
+        if not eligible.empty and bool(eligible.iloc[0]):
+            first_run = runs.iloc[0]
+            qualified &= runs.ne(first_run)
     return qualified & (qualified.groupby(runs, sort=False).cumsum() == 1)
 
 

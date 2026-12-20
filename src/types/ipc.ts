@@ -128,6 +128,7 @@ export interface JobInfo {
   version?: string;
   strategy?: string;
   trials?: number;
+  history_days?: number | 'full';
   threads?: number;
   stage?: string;
   resumable?: boolean;
@@ -233,7 +234,7 @@ export interface IpcRequestMap {
     result: Candle[];
   };
   train: {
-    params: { symbol: string; strategy: string; trials: number; threads: number };
+    params: { symbol: string; strategy: string; trials: number; threads: number; history_days?: number | 'full' };
     result: unknown;
   };
   pause_train: {
@@ -286,6 +287,10 @@ export interface IpcRequestMap {
   };
   delete_strategy: {
     params: { name: string };
+    result: unknown;
+  };
+  research: {
+    params: { action: string; [key: string]: unknown };
     result: unknown;
   };
 }

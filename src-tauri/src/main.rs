@@ -3,16 +3,19 @@
     windows_subsystem = "windows"
 )]
 
-mod engine;
-mod state;
-use engine::Engine;
+use btc_select::{
+    control::{ControlConfig, ControlServer, EngineDispatcher},
+    engine::Engine,
+    instance::InstanceLock,
+    runtime,
+};
 use serde_json::{json, Value};
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 use tauri::{
@@ -310,7 +313,19 @@ fn capacity(window: &WebviewWindow) -> usize {
         .unwrap_or(16)
 }
 
+struct ControlState(Mutex<Option<ControlServer>>);
+
+fn stop_control(app: &AppHandle) {
+    if let Some(state) = app.try_state::<ControlState>() {
+        let server = state.0.lock().unwrap().take();
+        if let Some(mut server) = server {
+            server.shutdown();
+        }
+    }
+}
+
 fn stop_engine_once(app: &AppHandle) {
+    stop_control(app);
     if !STOPPED.swap(true, Ordering::SeqCst) {
         tauri::async_runtime::block_on(app.state::<Engine>().stop());
     }
@@ -342,6 +357,7 @@ fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
             save_ticker_position(app);
             let handle = app.clone();
             tauri::async_runtime::spawn(async move {
+                stop_control(&handle);
                 if !STOPPED.swap(true, Ordering::SeqCst) {
                     handle.state::<Engine>().stop().await;
                 }
@@ -458,13 +474,29 @@ fn show_ticker_context_menu(app: AppHandle) -> Result<(), String> {
 }
 
 fn main() {
+    let data = match runtime::resolve_default_data_dir() {
+        Ok(data) => data,
+        Err(error) => {
+            eprintln!("BTC Select 启动失败: {error}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = fs::create_dir_all(&data) {
+        eprintln!("BTC Select 启动失败: 无法创建数据目录: {error}");
+        std::process::exit(1);
+    }
+    // Acquire the OS-held instance lock before Tauri or any data writes.
+    let _instance_lock = match InstanceLock::acquire(&data) {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("BTC Select 启动失败: {error}");
+            std::process::exit(1);
+        }
+    };
+
     let app = tauri::Builder::default()
         .on_menu_event(handle_menu_event)
-        .setup(|app| {
-            let data = std::env::var_os("BTC_SELECT_DATA")
-                .map(PathBuf::from)
-                .unwrap_or(app.path().app_local_data_dir()?);
-            fs::create_dir_all(&data)?;
+        .setup(move |app| {
             let prefs = UiPrefs::load(&data);
             let initial_theme = prefs.theme.clone();
             let initial_visible = prefs.visible;
@@ -473,11 +505,29 @@ fn main() {
 
             app.manage(PrefsState(Mutex::new(prefs)));
             let handle = app.handle().clone();
-            app.manage(Engine::new(data, move |label, frame| {
+            let engine = Engine::new(data.clone(), move |label, frame| {
                 if let Err(error) = handle.emit_to(label, "btc-select:state", frame) {
                     eprintln!("无法向 {label} 发送状态更新: {error}");
                 }
-            }));
+            });
+            let status_engine = engine.clone();
+            let control = ControlServer::start(
+                ControlConfig::default(),
+                &data,
+                Arc::new(EngineDispatcher {
+                    engine: engine.clone(),
+                }),
+                move || status_engine.status(),
+            );
+            let control = match control {
+                Ok(server) => Some(server),
+                Err(error) => {
+                    eprintln!("本机接入服务未启动: {error}");
+                    None
+                }
+            };
+            app.manage(ControlState(Mutex::new(control)));
+            app.manage(engine);
 
             // System tray: left-click toggles main window; right-click opens menu.
             let show_item = MenuItemBuilder::with_id("show", "显示主界面").build(app)?;

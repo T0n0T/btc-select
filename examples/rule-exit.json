@@ -1,0 +1,6 @@
+{
+  "timeframe": "1h",
+  "ma_hours": 48,
+  "momentum_hours": 3,
+  "momentum_return_pct": 2.0
+}

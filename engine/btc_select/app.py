@@ -22,6 +22,7 @@ from .model_packages import export_model_package, prepare_model_package_import, 
 from .replay import close_times, replay
 from .signals import TIERS
 from .store import Store
+from .validation import DEFAULT_HISTORY_DAYS, training_history, validate_history_days
 
 
 def coverage(frame):
@@ -667,7 +668,20 @@ class Desktop:
             merged[bar["time"]] = bar
         return [merged[ts] for ts in sorted(merged)][-page_limit:]
 
+    def research_service(self):
+        if not hasattr(self, "research"):
+            from .research import Research
+            self.research = Research(self)
+        return self.research
+
     async def handle(self, method, params):
+        if method == "agent_request":
+            return await self.research_service().agent_request(params)
+        if method == "research":
+            action = params.get("action")
+            if not isinstance(action, str):
+                raise ValueError("缺少研究动作")
+            return await self.research_service().handle(action, {k: v for k, v in params.items() if k != "action"})
         # SQLite writes and other short mutations never yield. Only sync controls
         # on the same symbol need serialization with one another.
         if method in ("sync", "pause_sync", "resume_sync", "delete_data"):
@@ -789,8 +803,13 @@ class Desktop:
             self.mark("trends", "data")
             self.store.put("data", self.data)
         elif method == "train":
-            if not self.data.get(symbol, {}).get("count") or self.data[symbol]["gaps"]:
+            days = validate_history_days(params.get("history_days", DEFAULT_HISTORY_DAYS))
+            if not self.data.get(symbol, {}).get("count"):
                 raise ValueError("请先同步连续的 15 分钟历史数据")
+            if self.data[symbol]["gaps"]:
+                selected = training_history(await asyncio.to_thread(self.history.read, symbol), days)
+                if selected.empty or coverage(selected)["gaps"]:
+                    raise ValueError("所选训练区间存在行情缺口，请先补齐 15 分钟数据")
             if params["strategy"] not in self.strategies():
                 raise ValueError("策略不存在")
             self.jobs.start(
@@ -798,6 +817,7 @@ class Desktop:
                 params["strategy"],
                 int(params["trials"]),
                 int(params["threads"]),
+                history_days=days,
             )
         elif method == "pause_train":
             self.jobs.pause(symbol, True)
@@ -805,7 +825,7 @@ class Desktop:
             if symbol in self.jobs.tasks:
                 self.jobs.pause(symbol, False)
             elif symbol in self.jobs.interrupted:
-                if not self.data.get(symbol, {}).get("count") or self.data[symbol]["gaps"]:
+                if not self.data.get(symbol, {}).get("count"):
                     raise ValueError("请先同步连续的 15 分钟历史数据")
                 raw_threads = params.get("threads")
                 self.jobs.resume_interrupted(
@@ -835,6 +855,8 @@ class Desktop:
 
     async def close(self):
         self._started = False
+        if hasattr(self, "research"):
+            await self.research.jobs.close()
         tasks = [*self.background, *self.downloads.values(), *self.jobs.tasks.values()]
         for task in tasks:
             task.cancel()

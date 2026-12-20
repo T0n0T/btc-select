@@ -23,6 +23,7 @@ import { NInputNumber, NPopconfirm, NPopover, NSwitch } from 'naive-ui';
 import { type Component, computed, onBeforeUnmount, ref } from 'vue';
 import CoinBadge from '@/components/CoinBadge.vue';
 import SegmentedControl from '@/components/SegmentedControl.vue';
+import TrainingHistory from '@/components/TrainingHistory.vue';
 import { useAppStore } from '@/stores/app';
 import { usePrefsStore } from '@/stores/prefs';
 import { TIERS } from '@/types/ipc';
@@ -412,7 +413,7 @@ async function confirmStrategyOverwrite(): Promise<void> {
                           @click="confirmDelete(sym)"
                         >
                           <Trash2 :size="12" aria-hidden="true" />
-                          确认删除
+                          确认删除历史（保留研究快照）
                         </button>
                         <button
                           v-else
@@ -617,6 +618,10 @@ async function confirmStrategyOverwrite(): Promise<void> {
         </div>
 
         <div class="train-inline-bar">
+          <div class="pref-row-inline">
+            <span class="pref-title">默认训练历史</span>
+            <TrainingHistory v-model="store.trainHistoryDays" @update:model-value="store.saveTrainPrefs" />
+          </div>
           <div class="pref-row-inline">
             <span class="pref-title">默认 CPU 线程</span>
             <n-input-number

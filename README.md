@@ -1,12 +1,16 @@
-# BTC Select · 0.1.1
+# BTC Select · 0.1.1-rc.1
 
 在桌面上盯 OKX USDT 本位永续合约。主窗口管理自选、数据、策略、训练与历史记录，独立悬浮条显示报价、趋势和经过验收的 B/S。只接入公共行情，无需交易所密钥，没有实盘或模拟盘交易功能。
 
-[实施规格](IMPLEMENTATION_SPEC.md) · [T01–T16 任务拆分](IMPLEMENTATION_PLAN.md) · [交互原型](btc-select-prototype.html) · [验证记录](VERIFICATION.md)
+[训练方式](docs/model-training.md) · [研究索引](docs/research/README.md) · [实施规格](IMPLEMENTATION_SPEC.md) · [T01–T16 任务拆分](IMPLEMENTATION_PLAN.md) · [交互原型](btc-select-prototype.html) · [验证记录](VERIFICATION.md)
+
+当前源码版本为 `0.1.1-rc.1`。`release/` 中已有的本地安装包可能早于当前源码，新增功能请重新构建后使用。下面 `0.1.1` 的命令保留为已有稳定包示例。
+
+外部 Agent 研究支持独立资源、特征、窗口、策略参数及 B/S 超参配置，提供发布版本机 CLI、预算授权、研究比较和人工验收。使用方法见[Agent 使用说明](docs/agent-training.md)，阶段范围见[实施计划](docs/agent-training-implementation-plan.md)，已验证环境见[验证记录](VERIFICATION.md)。
 
 ## 运行
 
-Ubuntu 24.04 x86_64 可直接安装 release 下的包。Python、Freqtrade、CZSC 和 CPU 版 XGBoost 已经随包提供。系统需要 GTK 3、WebKitGTK 4.1 和 libgomp，apt 会按需安装。离线安装需要提前准备好系统库。
+Ubuntu 24.04 x86_64 可直接安装 release 下的包。Python、Freqtrade、CZSC 和 CPU 版 XGBoost 已经随包提供。系统需要 GTK 3、WebKitGTK 4.1、libgomp 和 Ayatana AppIndicator，apt 会按需安装。离线安装需要提前准备好系统库。
 
 ~~~sh
 (cd release && sha256sum -c btc-select_0.1.1_amd64.deb.sha256)
@@ -24,11 +28,11 @@ BTC_SELECT_PROXY=http://127.0.0.1:7890 ./src-tauri/target/debug/btc-select
 
 1. 默认关注 BTC、ETH。添加自选只订阅报价。行情条左侧可拖动，点合约回到主窗口。关闭主窗口会停止所有任务，最小化可继续盯盘。
 2. 在「设置 → 数据管理」勾选合约，手动下载历史。初次按 15 分钟向前分页，后续可暂停、继续、重试和清理。移除自选保留本地行情。只有完成初始化的合约才在盯盘时自动追赶最新收盘。
-3. 在「训练验证」选择合约与策略。首次建议先运行 1 次试验检查数据和依赖。滚动验证至少需要 820 天连续数据，窗口不足时不开放对应比较。最多同时运行两个合约任务。训练中可暂停和继续，关闭应用会终止未完成的训练，已写入的行情保留。
+3. 在「训练验证」选择合约、策略和历史范围。默认近 3 年（1095 天），也可选近 4 年、近 5 年、自定天数或全部历史。首次建议先运行 1 次试验检查数据和依赖。滚动验证至少需要 820 天连续数据，窗口不足时不开放对应比较。最多同时运行两个合约任务。训练中可暂停和继续，关闭应用会终止未完成的训练，已写入的行情保留。
 4. 先看滚动结果、封存年各档命中率和样本数，再手动启用。新版本从下一次 15 分钟收盘生效。默认 70% 档，方向独立验收，至少 30 次、命中率达到所选档位、95% Wilson 下限至少 50%。未通过时不会发出该方向提醒。模型训练超过 90 天会显示提示。
 5. 同一趋势每方向只提醒一次，下一次收盘从行情条清除。历史保留原信号、离线补算标记和结果。24 小时标签从信号收盘开始每隔 4 小时观察一次，六次中至少四次在有利方向，最后一次至少移动信号时 4 小时 ATR 的一半。
 
-## 目标项目结构
+## 项目结构
 
 ~~~text
 btc-select/
@@ -38,6 +42,10 @@ btc-select/
 ├── IMPLEMENTATION_PLAN.md    分阶段任务
 ├── VERIFICATION.md           实测范围与已知限制
 ├── btc-select-prototype.html 交互原型
+├── docs/
+│   ├── model-training.md      当前训练入口、标签、验证与配置职责
+│   ├── agent-training.md      授权、CLI、预算与候选验收
+│   └── research/              离线研究索引、报告与复现结果
 ├── package.json              前端和 Tauri 命令
 ├── pnpm-lock.yaml            前端依赖锁
 ├── src/                      Vue 3、TypeScript、Pinia、Naive UI
@@ -52,6 +60,8 @@ btc-select/
 ├── src-tauri/
 │   ├── src/main.rs           窗口、屏幕容量、IPC 和退出处理
 │   ├── src/engine.rs         Tokio 子进程、并发请求、超时与重连
+│   ├── src/control.rs        本机授权控制通道
+│   ├── src/bin/btc-select-ctl.rs  安装版独立 CLI
 │   ├── src/state.rs          共享缓存、窗口投影和事件版本
 │   ├── tauri.conf.json       主窗口与悬浮窗口
 │   ├── capabilities/         Tauri 窗口权限
@@ -71,6 +81,10 @@ btc-select/
 │   │   ├── signals.py        标签、去重、Wilson 区间和档位验收
 │   │   ├── training.py       Optuna、FreqAI、XGBoost、概率校准
 │   │   ├── validation.py     时间切分、窗口比较与排序
+│   │   ├── experiment_config.py  特征、窗口、超参与资源配置
+│   │   ├── research.py       授权研究、实验比较与冻结验收
+│   │   ├── research_jobs.py  研究子进程、预算与恢复
+│   │   ├── snapshots.py      固定数据快照与内容校验
 │   │   ├── replay.py         在线评估、离线补算、到期结算
 │   │   └── store.py          SQLite 状态、信号与版本时间线
 │   └── tests/                行情、特征、训练与桌面集成测试
@@ -111,9 +125,17 @@ Python 每 150 毫秒合并一批状态变化，空闲 10 秒发送心跳。IPC 
 
 ## 策略和训练
 
+「设置」和「训练验证」共用新任务的历史范围偏好。最近 365 天留作封存，默认近 3 年通常有 730 天用于研究、最多 4 个 90 天验证期。每折再从所选区间内比较符合长度条件的拟合窗口。所有历史文件继续保留，断点沿用原始区间。[Agent 研究](docs/agent-training.md#调整总区间)支持用 `history_days` 缩短已授权的快照。
+
+内置 `SqueezeTrend4h` 新增 4 小时收缩突破、1 小时确认和日线环境特征。应用仍训练原有 24 小时方向概率。另见 [BTC 20 倍逐仓研究](docs/research/2026-12-20-isolated-trend-4h.md)，提供可复现的规则退出与收益回归实验，不会启用模型或下单。
+
+内置 `MaCross4h` 支持 4 小时价格穿越 MA48、MA96、MA144、MA200 及六组均线交叉，`crossing_id` 默认 0，即价格穿越 MA48。入场插件、退出与逐仓风险在研究中分别配置。[2022 年起的均线穿越研究](docs/research/2026-12-20-ma-cross-4h.md)包含累积训练、近一年滚动对照与同阶段随机基准。当前桌面训练不会执行策略文件中的出场方法，退出净收益回归仍通过独立离线脚本验证。
+
 内置 Baseline 是可替换的起点。15 分钟快慢 EMA 价差和收盘位置定义趋势，RSI 极值回转及当根涨跌产生候选。4 小时与日线只在收盘后加入概率特征。CZSC 逐根观察分型、笔和中枢，使用状态列区分结构尚未形成。相同历史前缀可复用计算结果。训练按 365 天和 90 天近似年和季度，比较 1、2、3 年及全量窗口。拟合、校准、滚动验证与封存集分别生成标签，剔除跨界结果。
 
 采用 Freqtrade 的 IStrategy、IntParameter 和 FreqAI XGBoostClassifier。使用 Optuna 调参，直接回放去重提醒，按样本充足性和命中率排序。每个合约的 B/S 分开拟合并用独立时间段做 sigmoid 校准。同一份历史反复试验会削弱封存测试的独立性，报告只说明该次训练中保留的时间段。
+
+完整流程见[模型训练方式](docs/model-training.md)。标准策略预测未来 24 小时方向，`Ma144MacdReversal` 保留已有 72 小时 ATR 波段标签，两者分别验收。普通训练与授权研究共用分类训练器，离线研究另行评估规则退出净收益和逐仓风险。通过命中率验收不能单独证明费后稳定超额。
 
 导入单文件 Freqtrade v3 Python 策略时，提供 populate_indicators、populate_entry_trend、数值型 % 特征、enter_long 或 enter_short。推荐提供 trend 列，值为 up、down 或 flat，省略时使用 EMA 回退。支持整数参数和本地特征钩子。示例见 [ExampleStrategy.py](examples/ExampleStrategy.py)。插件会以当前用户权限执行，请仅导入可信代码。自行编写的插件仍需检查未来数据泄漏。
 

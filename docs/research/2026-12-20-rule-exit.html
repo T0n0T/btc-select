@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BTC 规则退出复算</title>
+<style>
+:root {color-scheme:light dark; --fg:var(--foreground,light-dark(#15263a,#dae2ec)); --sub:var(--muted-foreground,light-dark(#53647b,#a0b1c4)); --line:var(--border,light-dark(#dce3eb,#37485d)); --pos:var(--success,light-dark(#087765,#4eccae)); --neg:var(--destructive,light-dark(#bd3f34,#f88277)); --blue:var(--primary,light-dark(#275bc4,#8eafff))}
+*{box-sizing:border-box}
+body{font:14px/1.5 var(--font-sans,system-ui,sans-serif);color:var(--fg);margin:0; font-variant-numeric:tabular-nums}
+main {margin:0 auto;max-width:880px}
+nav,.tabs,.filters{display:flex;align-items:center;flex-wrap:wrap;gap:4px}
+nav{justify-content:space-between;gap:8px;margin-bottom:12px}
+button {border-radius:6px;border:1px solid transparent;padding:6px 10px;background:none;color:var(--sub);font:inherit;cursor:pointer;font-size:13px}
+button:hover,button[aria-pressed=true]{background:color-mix(in srgb,var(--blue) 10%,transparent);color:var(--fg)}
+button[aria-pressed=true]{font-weight:600;border-color:color-mix(in srgb,var(--blue) 30%,transparent)}
+.filters{border-bottom:1px solid var(--line);gap:8px}
+.filters button {padding:6px 4px 7px;border:0;border-radius:0;border-bottom:2px solid transparent}
+.filters button[aria-pressed=true]{border-color:var(--blue);background:none}
+table{border-collapse:collapse;width:100%;table-layout:fixed}
+th,td {font-size:13px;text-align:center;vertical-align:middle}
+thead th{font-size:12px;color:var(--sub);font-weight:500;padding:5px 1px 9px}
+tr>*:first-child{width:27%;text-align:left}
+tr>*:nth-child(2){width:7%}
+tbody tr{border-top:1px solid color-mix(in srgb,var(--line) 52%,transparent)}
+tbody tr:nth-child(odd){border-top:1px solid var(--line)}
+tbody th{font-weight:500;padding:11px 0}
+td {padding:5px}
+.label{display:inline-block;width:16px;font:600 12px var(--font-mono,monospace);color:var(--sub)}
+.count {color:var(--sub);font-size:12px}
+small{display:block;line-height:1.25}
+.cell{display:flex;align-items:center;gap:5px;justify-content:space-between}
+.cell b{font:600 12px/1.6 var(--font-mono,monospace);letter-spacing:-.4px;width:57px;text-align:right;color:color-mix(in srgb,currentColor 60%,var(--fg))}
+.cell i{display:block;flex:1;height:8px;position:relative;background:color-mix(in srgb,var(--line) 33%,transparent);border-radius:2px}
+.cell i:after{content:'';position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:var(--sub);opacity:.65}
+.cell span{position:absolute;height:8px;top:0;border-radius:2px}
+.cell.rate i:after{left:69.23%}
+.cell.rate i{background:color-mix(in srgb,var(--line) 54%,transparent)}
+.cell.rate b{width:42px}
+p{font-size:12px;color:var(--sub);line-height:1.7;margin:8px 0 0}
+#note{min-height:52px;border-top:1px solid var(--line);padding-top:10px}
+@media(max-width:620px){
+  nav{gap:6px;justify-content:flex-start}button{padding:4px 8px}
+  th,td{font-size:12px}thead th{font-size:11px}
+  tr>*:first-child{width:26%}tr>*:nth-child(2){width:8%}
+  .cell{flex-direction:column;gap:3px}.cell b,.cell.rate b{font-size:11px;text-align:center;width:100%}
+  td{padding:6px 3px}
+  .cell i{flex:none;width:91%;height:5px}.cell span{height:5px}
+  .label{width:13px}.extra{display:none}
+}
+</style>
+</head>
+<body>
+<main>
+<nav>
+<div class="filters" role="group" aria-label="比较口径"><button data-mode="paired" aria-pressed="true">同批进出场</button><button data-mode="net" aria-pressed="false">匹配随机</button><button data-mode="funded" aria-pressed="false">含估算资金费</button><button data-mode="stable" aria-pressed="false">稳定性</button></div>
+<div class="tabs" role="group" aria-label="提醒方式"><button data-arm="model" aria-pressed="true">原模型</button><button data-arm="regression" aria-pressed="false">收益回归</button><button data-arm="rule" aria-pressed="false">原规则</button></div>
+</nav>
+<table aria-label="BTC 单次提醒费后收益均值"><thead id="head"></thead><tbody id="rows"></tbody></table>
+<p id="note" aria-live="polite"></p>
+<p>OKX BTC-USDT 永续 · 2023-09-09 至 2026-11-21（UTC）· 13 个 90 天验证期。双边手续费共 0.10%，未计点差与滑点。单次收益可能来自重叠持仓。</p>
+</main>
+<script>
+const records=[{"side":"B","label":"MA144","rule":{"paired":[65,-0.005477324058608703,-0.002331644509452593,0.003790947047770908],"net":[67,0.004678791743871346,0.0071191314543435765,-0.0024403397104722302],"funded":[67,0.003913031316991853,0.00607238260727461,-0.0021593512902827574],"stable":[67,12,6,5]},"model":{"paired":[36,-0.0065096270717405575,0.0021828890662930153,0.013607309062518376],"net":[37,0.013635500726739863,0.006700321087602762,0.0069351796391371005],"funded":[37,0.012905391751868564,0.005963468693506439,0.006941923058362125],"stable":[37,8,5,4]},"regression":{"paired":[33,-0.01064504204910628,-0.008953928792983318,-0.005044771989179783],"net":[34,-0.004465502206006456,0.00042865304056128044,-0.004894155246567737],"funded":[34,-0.004641875604008464,-3.5062537391489826e-05,-0.0046068130666169745],"stable":[34,7,3,2]}},{"side":"S","label":"MA144","rule":{"paired":[93,-0.0036307441252412496,-0.00040595730351113943,-0.0030938984894448174],"net":[93,-0.0030938984894448174,-0.0001305101962697698,-0.0029633882931750476],"funded":[93,-0.0027178164557957376,0.000304883512903652,-0.0030226999686993896],"stable":[93,13,4,7]},"model":{"paired":[6,8.74276866488372e-06,-0.0036299246245738576,-0.0028763564551706907],"net":[6,-0.0028763564551706907,0.004042443032147397,-0.0069187994873180884],"funded":[6,-0.002637105387334703,0.0043796970006255865,-0.00701680238796029],"stable":[6,2,0,1]},"regression":{"paired":[41,-0.0006664572151795029,0.00019450705857312645,0.0017730099216435246],"net":[41,0.0017730099216435246,0.0015769420732972812,0.00019606784834624337],"funded":[41,0.002212945687063382,0.002016838402289664,0.00019610728477371811],"stable":[41,12,5,5]}},{"side":"B","label":"收缩突破","rule":{"paired":[40,0.0031404271818745917,0.006927711439910575,0.004413822074240951],"net":[40,0.004413822074240951,-0.007535483384995575,0.011949305459236526],"funded":[40,0.003429766807791875,-0.00833118422148748,0.011760951029279355],"stable":[40,13,6,8]},"model":{"paired":[35,0.002392101666421968,0.007164590854608423,0.0023068088356278894],"net":[35,0.0023068088356278894,-0.008366574489167016,0.010673383324794904],"funded":[35,0.0012758418094201923,-0.009215558968595343,0.010491400778015535],"stable":[35,11,5,7]},"regression":{"paired":[31,5.424163134131112e-05,0.007656927266707617,0.010003226140440306],"net":[31,0.010003226140440306,-0.006841798547257892,0.016845024687698197],"funded":[31,0.009001669678003804,-0.007692935064537937,0.01669460474254174],"stable":[31,13,6,8]}},{"side":"S","label":"收缩突破","rule":{"paired":[41,-0.008067040380794054,-0.005301789445777384,-0.014773057441814227],"net":[41,-0.014773057441814227,-0.009322883899419052,-0.005450173542395175],"funded":[41,-0.01439832660849578,-0.008876432227823371,-0.005521894380672408],"stable":[41,13,2,6]},"model":{"paired":[29,-0.01043427780413325,-0.002971566369605595,-0.01734082339219526],"net":[29,-0.01734082339219526,-0.013163241145624284,-0.004177582246570976],"funded":[29,-0.0169177207791905,-0.012675480538833985,-0.0042422402403565155],"stable":[29,10,1,3]},"regression":{"paired":[25,-0.00143264039369616,-0.0004746154483660489,-0.009998505493525154],"net":[25,-0.009998505493525154,-0.01209725719942608,0.0020987517059009256],"funded":[25,-0.00960594579636754,-0.011670013563437996,0.002064067767070455],"stable":[25,11,3,6]}},{"side":"B","label":"摆动回踩","rule":{"paired":[47,-0.001158434924293194,0.004001260955661485,0.00446724032946665],"net":[47,0.00446724032946665,-0.006877375960940739,0.01134461629040739],"funded":[47,0.0034415548966180132,-0.0076962154513115,0.011137770347929513],"stable":[47,13,4,8]},"model":{"paired":[33,0.00021330426304562496,-8.04194617183843e-05,-0.004030329653285734],"net":[33,-0.004030329653285734,-0.009190051316732714,0.0051597216634469804],"funded":[33,-0.004767351954790801,-0.009695810793426306,0.004928458838635506],"stable":[33,9,3,5]},"regression":{"paired":[39,-0.0002950851095752861,0.004217462487813726,0.004645021426440769],"net":[39,0.004645021426440769,-0.005550076521485283,0.010195097947926052],"funded":[39,0.0037255871489541045,-0.006381740725877047,0.010107327874831151],"stable":[39,12,5,6]}},{"side":"S","label":"摆动回踩","rule":{"paired":[40,-0.0029681710005171878,0.0005894803812070568,-0.005922330303543869],"net":[40,-0.005922330303543869,-0.008268862972700422,0.002346532669156553],"funded":[40,-0.005428299477136373,-0.007778185098167706,0.0023498856210313326],"stable":[40,12,3,6]},"model":{"paired":[36,-0.001736417192693172,0.002847299765600029,-0.005017666041404469],"net":[36,-0.005017666041404469,-0.009177853538576286,0.004160187497171817],"funded":[36,-0.004490512680792685,-0.008633955484927168,0.004143442804134484],"stable":[36,12,4,7]},"regression":{"paired":[26,0.004108316449147179,0.0022703143016204364,0.0008465676801807699],"net":[26,0.0008465676801807699,-0.0057981350517137716,0.006644702731894541],"funded":[26,0.0012952355409831817,-0.005292509835313549,0.006587745376296731],"stable":[26,12,5,7]}},{"side":"B","label":"收缩回踩","rule":{"paired":[42,-0.003938498856966736,-0.0001780373295533657,0.0009509792490054877],"net":[42,0.0009509792490054877,-0.006776362568994378,0.007727341817999865],"funded":[42,-2.9475164660394482e-05,-0.0076076231928457645,0.00757814802818537],"stable":[42,13,4,5]},"model":{"paired":[42,-0.003708394291779441,-0.0009239040667509148,0.00024651417926187594],"net":[42,0.00024651417926187594,-0.006776362568994378,0.007022876748256254],"funded":[42,-0.0007390767149937852,-0.0076076231928457645,0.006868546477851979],"stable":[42,13,4,5]},"regression":{"paired":[26,-0.0025818155000592873,-0.003330327285536676,-0.010595150726165493],"net":[26,-0.010595150726165493,-0.005638216307997969,-0.0049569344181675246],"funded":[26,-0.011361294115802762,-0.006505137433967698,-0.0048561566818350645],"stable":[26,11,4,4]}},{"side":"S","label":"收缩回踩","rule":{"paired":[39,-0.00185414868833598,-0.00039889784053096097,-0.008432260571505363],"net":[39,-0.008432260571505363,-0.008504512069736535,7.22514982311722e-05],"funded":[39,-0.008020109702825672,-0.008070746742582525,5.063703975685327e-05],"stable":[39,13,4,7]},"model":{"paired":[20,-0.002830985793619351,-0.0006087540680052377,-0.017751370709490358],"net":[20,-0.017751370709490358,-0.008346970577463673,-0.009404400132026685],"funded":[20,-0.01742495331816793,-0.007945043261272707,-0.009479910056895222],"stable":[20,6,0,1]},"regression":{"paired":[16,0.009621388938216083,0.00010398973846492384,0.014209642484259755],"net":[16,0.014209642484259755,-0.007590082279790442,0.021799724764050198],"funded":[16,0.014796202960996666,-0.0071556373082159695,0.021951840269212635],"stable":[16,10,7,8]}}]
+let arm='model', mode='paired'
+function cell(x,unit){
+ const color=x>=0?'var(--pos)':'var(--neg)'
+ const value=(x<0?'−':'+')+Math.abs(x*100).toFixed(3)+unit
+ const width=Math.abs(x)*100*50/2.3
+ return '<td><div class="cell" style="color:'+color+'"><i aria-hidden="true"><span style="'+(x<0?'right':'left')+':50%;background:'+color+';width:'+width+'%"></span></i><b>'+value+'</b></div></td>'
+}
+function rate(n){
+ return '<td><div class="cell rate"><i aria-hidden="true"><span style="left:0;background:var(--chart-1,var(--blue));width:'+n/13*100+'%"></span></i><b>'+n+'/13</b></div></td>'
+}
+function paint(){
+ const paired=mode==='paired'
+ const stable=mode==='stable'
+ const titles=stable?['有结算<small>的期数</small>','均值为正<small>的期数</small>','胜过随机<small>的期数</small>']:paired?['原信号<small>后 24h</small>','次日开盘<small>后 24h</small>','次日开盘<small>规则退出</small>']:['单次均值','匹配随机','超额<small>百分点</small>']
+ document.querySelector('#head').innerHTML='<tr><th>方向 · 策略</th><th>次数</th>'+titles.map(x=>'<th>'+x+'</th>').join('')+'</tr>'
+ document.querySelector('#rows').innerHTML=records.map(row=>{
+  const a=row[arm][mode]
+  return '<tr><th><span class="label">'+row.side+'</span>'+row.label+'</th><td class="count">'+a[0]+'</td>'+a.slice(1).map((v,i)=>stable?rate(v):cell(v, !paired&&i===2?'':'%')).join('')+'</tr>'
+ }).join('')
+ document.querySelector('#note').textContent=stable?'按规则退出并扣手续费。后两列各需至少 9 期达标，竖线标出 9/13。无提醒的时期保留在分母中。':paired?'每行比较同一批提醒的单次费后均值。前两列之差反映入场时点影响，后两列之差反映退出方式影响。':'次日开盘入场，按规则退出，可跨验证期。随机对照匹配方向、趋势资格和期内次数，每趋势段最多一次，重复 10,000 次。'+(mode==='funded'?' 资金费按结算时点的 15 分钟收盘价估算。':'')
+ document.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.arm?b.dataset.arm===arm:b.dataset.mode===mode)))
+}
+document.querySelectorAll('button').forEach(b=>b.onclick=()=>{if(b.dataset.mode)mode=b.dataset.mode;else arm=b.dataset.arm;paint()})
+paint()
+</script>
+</body>
+</html>

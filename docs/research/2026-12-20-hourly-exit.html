@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BTC 小时退出 · 首要原因和单次收益</title>
+<style>
+:root{color-scheme:light dark;--fg:var(--foreground,light-dark(#132031,#ecf0fa));--dim:var(--muted-foreground,light-dark(#485669,#a4afc1));--ln:var(--border,light-dark(#dbe0e9,#394252));--ma:var(--chart-1,light-dark(#2e5ecc,#80acff));--tm:var(--chart-3,light-dark(#18816e,#59bea1))}
+*{box-sizing:border-box}
+body{margin:0;color:var(--fg);font:13px/1.5 var(--font-sans,system-ui,sans-serif);font-variant-numeric:tabular-nums}
+main{margin:0 auto;max-width:900px}
+nav,.select,.legend,.counts,.keys{display:flex;align-items:center}
+nav,.legend{flex-wrap:wrap;justify-content:space-between;gap:8px}
+.select,.keys{gap:4px}
+button{cursor:pointer;background:transparent;color:var(--dim);font:inherit;border:1px solid transparent;border-radius:6px;padding:5px 9px}
+button:hover,button[aria-pressed="true"]{color:var(--fg);background:color-mix(in srgb,var(--ma) 9%,transparent)}
+button[aria-pressed="true"]{font-weight:600;border-color:color-mix(in srgb,var(--ma) 32%,transparent)}
+.legend{font-size:12px;color:var(--dim);margin:16px 0 7px}
+i{display:inline-block;width:11px;height:8px;border-radius:2px;background:var(--ma)}
+i.time{background:var(--tm);margin-left:12px}
+table{width:100%;border-collapse:collapse;table-layout:fixed}
+th{text-align:right;font-weight:500}
+th:first-child{text-align:left;width:21%}
+thead th{font-size:12px;color:var(--dim);line-height:1.4;padding:6px 0 9px}
+th:nth-child(2){width:7%}
+th:nth-child(3){width:30%;text-align:center}
+td,tbody th{padding:11px 0;text-align:right;border-top:1px solid var(--ln)}
+td.val{font:600 13px var(--font-mono,monospace);letter-spacing:-.4px}
+.up{color:color-mix(in srgb,var(--success,#009e74) 62%,var(--fg))}
+.down{color:color-mix(in srgb,var(--destructive,#ee3a4b) 65%,var(--fg))}
+.counts{justify-content:center;gap:5px;margin-left:10%;margin-right:3%}
+.counts b{font:500 12px var(--font-mono,monospace);min-width:1.4em;text-align:right}
+.counts b:last-child{text-align:left}
+.bar{display:flex;flex:1;height:10px;overflow:hidden;border-radius:3px;background:var(--tm)}
+.bar em{background:var(--ma);display:block}
+.side{color:var(--dim);font-family:var(--font-mono,monospace);margin-right:7px}
+p{margin:0;font-size:12px;color:var(--dim);line-height:1.7}
+#note{padding-top:10px;min-height:54px;border-top:1px solid var(--ln)}
+@media(max-width:570px){
+  nav{gap:5px}button{font-size:12px;padding:4px 7px}
+  .legend{margin:10px 0 5px;font-size:11px;gap:3px}
+  th:first-child{width:21%}th:nth-child(3){width:22%}th:last-child{width:13%}
+  .side{margin-right:4px}
+  th,td,thead th{font-size:11px}
+  td.val{font-size:clamp(9px,2.95vw,11px)}
+  .counts{margin:0 7%;gap:2px;display:grid;grid-template-columns:1fr 1fr}
+  .counts b,.counts b:last-child{font-size:10px;text-align:left}
+  .counts b:last-child{text-align:right}
+  .bar{grid-area:2/1/3/3;height:6px}
+  td,tbody th{padding:9px 0}
+}
+</style>
+</head>
+<body>
+<main>
+<nav>
+<div class="select" role="group" aria-label="提醒方式">
+<button data-arm="model">原概率模型</button><button data-arm="regression">收益回归</button><button data-arm="rule">入场规则</button>
+</div>
+<div class="select" role="group" aria-label="比较内容">
+<button data-mode="net">费后收益</button><button data-mode="funded">含资金费估计</button><button data-mode="only">拆分退出条件</button>
+</div>
+</nav>
+<div class="legend"><span class="keys"><i></i>MA48 退出<i class="time"></i>前 3h 浮盈均 ≤ 2%</span><span>BTC 永续 · 13 个 90 天验证期</span></div>
+<table aria-label="各策略按首要退出原因统计的提醒数与方向收益">
+<thead><tr><th>方向与策略</th><th>次数</th><th>退出原因分布</th><th id="col1"></th><th id="col2"></th><th id="col3"></th></tr></thead><tbody></tbody>
+</table>
+<p id="note" aria-live="polite"></p>
+<p>每次扣 0.10% 双边手续费，未计点差和滑点。两条规则同时触发时优先计入 MA48。持有期可能重叠。</p>
+</main>
+<script>
+const data=[{"name":"收缩突破","side":"B","rule":{"n":40,"timeout":36,"h":5.85,"net":[0.0013665216358685005,-0.002532722048298775],"funded":[0.0012810114966434669,-0.002539734832678746],"only":[0.005460848390442545,0.0013665216358685005],"late":3,"pos":6,"beat":10},"model":{"n":35,"timeout":31,"h":6.257142857142857,"net":[0.0013930892262660583,-0.002816238378319677],"funded":[0.0012953633528660204,-0.002822905390555353],"only":[0.007428633820506409,0.0013930892262660583],"late":3,"pos":5,"beat":9},"regression":{"n":31,"timeout":27,"h":6.225806451612903,"net":[2.7740580298401835e-05,-0.0029542280706852495],"funded":[-7.888423388666646e-05,-0.00296192170903908],"only":[0.004598876017462607,2.7740580298401835e-05],"late":4,"pos":5,"beat":9}},{"name":"收缩突破","side":"S","rule":{"n":41,"timeout":40,"h":3.268292682926829,"net":[-0.0005262913755187633,-0.0021318513351474165],"funded":[-0.0005256047172300179,-0.002130125986710422],"only":[-0.007239591033455859,-0.0005262913755187633],"late":1,"pos":5,"beat":8},"model":{"n":29,"timeout":28,"h":3.3793103448275863,"net":[-0.0031851128806766136,-0.0017085751946658509],"funded":[-0.0031841420879235595,-0.001706285285049313],"only":[-0.00832835535109118,-0.0031851128806766136],"late":1,"pos":3,"beat":5},"regression":{"n":22,"timeout":22,"h":3.0,"net":[-0.006560863709218525,-0.0018756840470360075],"funded":[-0.006560863709218525,-0.0018747249569459506],"only":[-0.009203734058257976,-0.006560863709218525],"late":0,"pos":2,"beat":4}},{"name":"MA144","side":"B","rule":{"n":67,"timeout":6,"h":1.6417910447761195,"net":[-0.0006356533760887098,0.00097182146287223],"funded":[-0.0006463899773149858,0.0009652946389644726],"only":[-0.00040705016665624566,-0.0006356533760887098],"late":1,"pos":5,"beat":2},"model":{"n":37,"timeout":5,"h":1.2702702702702702,"net":[-0.0017272769246837127,0.0010486033419732639],"funded":[-0.001728483030694939,0.001040266262770079],"only":[-0.0011749948252278864,-0.0017272769246837127],"late":0,"pos":2,"beat":0},"regression":{"n":26,"timeout":3,"h":1.2307692307692308,"net":[-0.00142890009717205,0.0009781382278072099],"funded":[-0.001429380309412547,0.0009721202122264547],"only":[-0.002004911198639878,-0.00142890009717205],"late":0,"pos":5,"beat":3}},{"name":"MA144","side":"S","rule":{"n":93,"timeout":27,"h":2.6989247311827955,"net":[-0.001389054131279004,0.0006066292335414243],"funded":[-0.0013779490272037614,0.0006162132014062597],"only":[-0.002491342079668967,-0.001389054131279004],"late":2,"pos":5,"beat":3},"model":{"n":6,"timeout":2,"h":1.6666666666666667,"net":[-0.003494537247405975,0.001010668830126795],"funded":[-0.003494537247405975,0.0010150487626660876],"only":[-0.005618450765161179,-0.003494537247405975],"late":0,"pos":0,"beat":0},"regression":{"n":48,"timeout":18,"h":1.875,"net":[-0.0019960234909820363,0.0005422009506145807],"funded":[-0.0019897626084408953,0.0005492529975043218],"only":[-0.0032675669214094947,-0.0019960234909820363],"late":0,"pos":3,"beat":3}},{"name":"摆动回踩","side":"B","rule":{"n":47,"timeout":44,"h":3.5531914893617023,"net":[-0.001373054149206555,-0.0024405692347942904],"funded":[-0.0013873636962249008,-0.002448117514070657],"only":[-0.0014917763111087826,-0.001373054149206555],"late":1,"pos":6,"beat":7},"model":{"n":33,"timeout":31,"h":2.9696969696969697,"net":[-0.0016131062333634616,-0.0026482710994295395],"funded":[-0.0016131062333634616,-0.0026528938878382377],"only":[-0.0023982747391978294,-0.0016131062333634616],"late":0,"pos":4,"beat":5},"regression":{"n":20,"timeout":18,"h":4.3,"net":[-0.0005019028029320678,-0.002674095323677159],"funded":[-0.0005355302384251808,-0.002682125906556344],"only":[0.010458916942529432,-0.0005019028029320678],"late":1,"pos":6,"beat":8}},{"name":"摆动回踩","side":"S","rule":{"n":40,"timeout":38,"h":2.975,"net":[-0.0025583520643136667,-0.0020391891508980326],"funded":[-0.0025583520643136667,-0.002037097597529915],"only":[-0.004795358962771632,-0.0025583520643136667],"late":0,"pos":3,"beat":7},"model":{"n":36,"timeout":35,"h":2.9722222222222223,"net":[-0.001083748841350193,-0.0019527464857536617],"funded":[-0.001083748841350193,-0.0019505718039050971],"only":[-0.003937816032992695,-0.001083748841350193],"late":0,"pos":4,"beat":9},"regression":{"n":19,"timeout":18,"h":3.0,"net":[-0.006004960008212247,-0.0016149464833602714],"funded":[-0.006004960008212247,-0.0016137153021513612],"only":[-0.009450738724198405,-0.006004960008212247],"late":0,"pos":3,"beat":4}},{"name":"收缩回踩","side":"B","rule":{"n":42,"timeout":40,"h":2.9523809523809526,"net":[-0.0017132246088773936,-0.002810188739409918],"funded":[-0.0017132246088773936,-0.002817750026808347],"only":[-0.0032166775660966125,-0.0017132246088773936],"late":0,"pos":4,"beat":8},"model":{"n":42,"timeout":40,"h":2.9523809523809526,"net":[-0.0017351757759775407,-0.002810188739409918],"funded":[-0.0017351757759775407,-0.002817750026808347],"only":[-0.0038288600740732197,-0.0017351757759775407],"late":0,"pos":4,"beat":8},"regression":{"n":22,"timeout":20,"h":3.0,"net":[-0.0042184874565855185,-0.003875489772036218],"funded":[-0.0042184874565855185,-0.003881473026564477],"only":[-0.00035445827238801876,-0.0042184874565855185],"late":0,"pos":2,"beat":5}},{"name":"收缩回踩","side":"S","rule":{"n":39,"timeout":36,"h":4.256410256410256,"net":[-0.003504060584981442,-0.0020211205241770455],"funded":[-0.0034999970895806098,-0.002019468944822142],"only":[-0.005745582068281199,-0.003504060584981442],"late":2,"pos":2,"beat":3},"model":{"n":20,"timeout":18,"h":5.55,"net":[-0.004419532487563853,-0.0020118512000195936],"funded":[-0.004411608671532232,-0.0020104626413820514],"only":[-0.005168490273658928,-0.004419532487563853],"late":2,"pos":1,"beat":3},"regression":{"n":11,"timeout":11,"h":3.0,"net":[0.00018419319410437898,-0.0018945941574538318],"funded":[0.00018419319410437898,-0.0018928842570219448],"only":[0.006998685612763279,0.00018419319410437898],"late":0,"pos":5,"beat":7}}]
+let arm='model',mode='net'
+const q=s=>document.querySelector(s)
+const pct=x=>'<td class="val '+(x>=0?'up':'down')+'">'+(x>=0?'+':'−')+(100*Math.abs(x)).toFixed(3)+'%</td>'
+function draw(){
+ const only=mode==='only'
+ q('#col1').textContent=only?'仅 MA48':'单次均值'
+ q('#col2').textContent=only?'加 3h 检查':'匹配随机'
+ q('#col3').textContent=only?'> 3h':'平均持有'
+ q('tbody').innerHTML=data.map(d=>{
+  const a=d[arm],ma=a.n-a.timeout
+  const count='<div class="counts" aria-label="MA48 退出 '+ma+' 次，动能不足退出 '+a.timeout+' 次"><b>'+ma+'</b><span class="bar"><em style="width:'+(ma*100/a.n)+'%"></em></span><b>'+a.timeout+'</b></div>'
+  return '<tr><th scope="row"><span class="side">'+d.side+'</span>'+d.name+'</th><td>'+a.n+'</td><td>'+count+'</td>'+a[mode].map(pct).join('')+'<td>'+(only?a.late+' 次':a.h.toFixed(1)+' h')+'</td></tr>'
+ }).join('')
+ q('#note').textContent=only?'固定同一批提醒与入场价，比较仅用 MA48 和再加前 3 小时动能检查的费后均值。分布与持有次数按两条规则合用统计。':'信号确认后按整点开盘价入场。随机对照匹配方向、趋势资格和各期次数，每组模拟 10,000 次。'+(mode==='funded'?' 资金费按持有期间的结算费率及 15 分钟收盘价估算。':'')
+ document.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.arm===arm||b.dataset.mode===mode)))
+}
+document.querySelectorAll('button').forEach(b=>b.onclick=()=>{if(b.dataset.arm)arm=b.dataset.arm;else mode=b.dataset.mode;draw()})
+draw()
+</script>
+</body></html>

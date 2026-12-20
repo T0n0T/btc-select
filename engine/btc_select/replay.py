@@ -8,7 +8,7 @@ import pandas as pd
 
 from . import BUILTIN_STRATEGIES
 from .candles import STEP_MS
-from .signals import DIRECTIONS, LABEL_VERSION, alert_thresholds, first_alerts, with_labels
+from .signals import LABEL_VERSION, alert_eligibility, alert_thresholds, first_alerts, with_labels
 
 
 def close_times(frame):
@@ -16,7 +16,7 @@ def close_times(frame):
 
 
 def replay(frame, symbol, root: Path, timeline, thresholds, cursor, pending, now, offline):
-    from .strategy import analyze
+    from .strategy import analyze, strategy_alert_trends
     from .training import predict
 
     times = close_times(frame)
@@ -58,7 +58,7 @@ def replay(frame, symbol, root: Path, timeline, thresholds, cursor, pending, now
         )
         metrics = json.loads(model["report"])["metrics"]
         sent = False
-        for side, trend in DIRECTIONS.items():
+        for side, trend in strategy_alert_trends(strategy).items():
             used = cursor["trend"] == trend and cursor["sent"]
             limits = alert_thresholds(metrics, tiers, side)
             winners = first_alerts(chunk, side, limits, used)
@@ -76,8 +76,9 @@ def replay(frame, symbol, root: Path, timeline, thresholds, cursor, pending, now
                         float(chunk.at[i, "atr_4h"]),
                     )
                 )
-            if chunk.trend.iloc[-1] == trend:
-                last_run = chunk.trend.ne(trend).cumsum()
+            eligible = alert_eligibility(chunk, side)
+            if eligible.iloc[-1]:
+                last_run = (~eligible).cumsum()
                 sent = (used and last_run.iloc[-1] == 0) or winners[last_run.eq(last_run.iloc[-1])].any()
         cursor = dict(time=int(dates.iloc[-1]), trend=chunk.trend.iloc[-1], sent=bool(sent))
     if latest > cursor["time"] and not any(m["time"] <= latest for m in timeline):

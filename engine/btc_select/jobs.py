@@ -15,6 +15,8 @@ from uuid import uuid4
 import psutil
 
 from . import BUILTIN_STRATEGIES
+from .resources import TrainingResources
+from .validation import DEFAULT_HISTORY_DAYS, validate_history_days
 
 
 CHECKPOINT_FILENAME = "checkpoint.json"
@@ -57,6 +59,7 @@ def _interrupted_job_state(cp: dict, *, status: str = "interrupted", error_messa
         version=str(cp["version"]),
         strategy=str(cp["strategy"]),
         trials=int(cp["trials"]),
+        history_days=cp.get("history_days", "full"),
         threads=int(cp.get("threads") or 1),
         stage=str(cp.get("stage") or "init"),
         resumable=True,
@@ -115,7 +118,9 @@ def worker(output, parent, symbol, strategy, trials, threads):
 
         directory = Path(output)
         frame = History(directory.parents[1] / "data", None).read(symbol)
-        train(frame, symbol, strategy, directory, int(trials), int(threads), progress)
+        cp = _read_checkpoint(directory)
+        days = cp.get("history_days", "full") if cp is not None else DEFAULT_HISTORY_DAYS
+        train(frame, symbol, strategy, directory, int(trials), int(threads), progress, history_days=days)
     except Exception as exc:
         import traceback
 
@@ -139,7 +144,8 @@ class Jobs:
         self.suspended = set()
         self.cancel_requests = {}
         self.pressure = False
-        self.slots = asyncio.Semaphore(2)
+        self.resources = TrainingResources()
+        self.slots = self.resources.slots
         self._scan_interrupted()
 
     def _scan_interrupted(self):
@@ -189,7 +195,8 @@ class Jobs:
                 shutil.rmtree(target, ignore_errors=True)
         return True
 
-    def start(self, symbol, strategy, trials, threads):
+    def start(self, symbol, strategy, trials, threads, *, history_days=DEFAULT_HISTORY_DAYS):
+        validate_history_days(history_days)
         if symbol in self.tasks:
             raise ValueError("该合约已有训练任务")
         if not 1 <= trials <= 1000 or threads < 1:
@@ -211,6 +218,7 @@ class Jobs:
                 symbol=symbol,
                 strategy=strategy,
                 trials=int(trials),
+                history_days=history_days,
                 threads=int(threads),
                 created=created,
                 updated=created,
@@ -226,6 +234,7 @@ class Jobs:
             version=version,
             strategy=strategy,
             trials=int(trials),
+            history_days=history_days,
             threads=int(threads),
             stage="init",
             resumable=False,
@@ -266,6 +275,7 @@ class Jobs:
             strategy=strategy,
             trials=trials,
             threads=use_threads,
+            history_days=cp.get("history_days", "full"),
             stage=str(cp.get("stage") or "init"),
             resumable=False,
         )
@@ -444,7 +454,7 @@ class Jobs:
         output = self.root / "models" / version
         try:
             strategy = name if name in BUILTIN_STRATEGIES else str(output / "strategy.py")
-            async with self.slots:
+            async with self.resources.acquire(symbol, threads) as threads:
                 while symbol in self.manual or self.pressure:
                     self.apply_pause(symbol)
                     await asyncio.sleep(0.25)
