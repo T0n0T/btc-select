@@ -18,6 +18,7 @@ release/
 /data/
 /models/
 /research/
+/docs/research/
 /evaluations/
 /artifacts/
 *.feather

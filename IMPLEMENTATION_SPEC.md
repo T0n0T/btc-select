@@ -176,7 +176,7 @@ BTC Select 是一个专门用于加密货币趋势转折盯盘的 Tauri 桌面�
 
 ## 2026-12-20 外部 Agent 研究扩展
 
-新增能力与既有行情、模型启用和验收规则共存，详细契约见[Agent 使用说明](docs/agent-training.md)及[实施计划](docs/agent-training-implementation-plan.md)。
+新增能力与既有行情、模型启用和验收规则共存，详细契约见[Agent 使用说明](docs/agent-training.md)。
 
 - 配置分别解析资源、特征、总历史范围 `history_days`、每折拟合窗口 `windows`、策略整数参数、B/S 模型参数和搜索预算。固定参数、实际特征顺序与种子进入报告和模型。
 - 桌面创建研究和授权。本机 CLI 复用唯一桌面引擎，允许查询、提交实验、管理自己的任务、比较和推荐。

@@ -3,9 +3,19 @@ name = "btc-select-engine"
 version = "0.1.1rc1"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-  "freqtrade==2026.11", "ccxt>=4.5.76", "czsc==1.0.2", "ta-lib>=0.6.7",
-  "pandas>=3,<4", "numpy", "pyarrow", "optuna>=4.1", "datasieve>=0.1.5",
-  "scikit-learn", "xgboost-cpu", "joblib", "psutil",
+  "freqtrade==2026.11",
+  "ccxt>=4.5.76",
+  "czsc==1.0.2",
+  "ta-lib>=0.6.7",
+  "pandas>=3,<4",
+  "numpy",
+  "pyarrow",
+  "optuna>=4.1",
+  "datasieve>=0.1.5",
+  "scikit-learn",
+  "xgboost-cpu",
+  "joblib",
+  "psutil",
   "pywin32; sys_platform == 'win32'",
 ]
 
