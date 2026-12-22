@@ -1017,7 +1017,7 @@ mod windows_pipe {
                             unsafe {
                                 CloseHandle(handle);
                             }
-                            match create_instance(&wide(&pipe_name), &descriptor, false) {
+                            match create_instance(&name_wide, &descriptor, false) {
                                 Ok(next) => {
                                     handle = next;
                                     thread::sleep(Duration::from_millis(20));
@@ -1029,7 +1029,7 @@ mod windows_pipe {
                     }
                     // SAFETY: connected instance is exclusively ours now.
                     let stream = unsafe { fs::File::from_raw_handle(handle) };
-                    match create_instance(&wide(&pipe_name), &descriptor, false) {
+                    match create_instance(&name_wide, &descriptor, false) {
                         Ok(next) => handle = next,
                         Err(_) => {
                             start_connection(stream, thread_core.clone());
