@@ -8,9 +8,16 @@ import {
   NMessageProvider,
   zhCN,
 } from 'naive-ui';
+import type { UnlistenFn } from '@tauri-apps/api/event';
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted } from 'vue';
-import { detectWindowRole } from '@/api/ipc';
+import {
+  detectWindowRole,
+  listenIndicatorImportRequests,
+  respondIndicatorImport,
+  type IndicatorImportRequestPayload,
+} from '@/api/ipc';
 import { useAppStore } from '@/stores/app';
+import { useImportedIndicatorsStore } from '@/stores/importedIndicators';
 import { usePrefsStore } from '@/stores/prefs';
 
 const MainWindow = defineAsyncComponent(() => import('@/components/MainWindow.vue'));
@@ -19,6 +26,9 @@ const TickerWindow = defineAsyncComponent(() => import('@/components/TickerWindo
 const role = detectWindowRole();
 const appStore = useAppStore();
 const prefs = usePrefsStore();
+const importedIndicators = useImportedIndicatorsStore();
+let indicatorImportUnlisten: UnlistenFn | null = null;
+let disposed = false;
 
 const themeOverrides = computed<GlobalThemeOverrides>(() => {
   const isDark = prefs.resolvedTheme === 'dark';
@@ -136,6 +146,30 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
   };
 });
 
+async function handleIndicatorImportRequest(request: IndicatorImportRequestPayload) {
+  try {
+    const imported = importedIndicators.importFile(request.file_name, request.content, {
+      activate: request.activate,
+    });
+    await respondIndicatorImport({
+      request_id: request.request_id,
+      ok: true,
+      result: {
+        id: imported.record.id,
+        title: imported.record.title,
+        replaced: imported.replaced,
+        activated: importedIndicators.activeId === imported.record.id,
+      },
+    });
+  } catch (error) {
+    await respondIndicatorImport({
+      request_id: request.request_id,
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    }).catch(() => {});
+  }
+}
+
 onMounted(() => {
   if (role === 'ticker') {
     document.documentElement.classList.add('is-ticker');
@@ -144,9 +178,24 @@ onMounted(() => {
   void prefs.init(role, (visible) => {
     appStore.tickerVisible = visible;
   });
+  if (role === 'main') {
+    importedIndicators.init();
+    void listenIndicatorImportRequests((request) => {
+      void handleIndicatorImportRequest(request);
+    }).then((unlisten) => {
+      if (disposed) {
+        unlisten?.();
+      } else {
+        indicatorImportUnlisten = unlisten;
+      }
+    });
+  }
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
+  indicatorImportUnlisten?.();
+  indicatorImportUnlisten = null;
   prefs.dispose();
   document.documentElement.classList.remove('is-ticker');
   document.body.classList.remove('is-ticker', 'ticker-transparent');

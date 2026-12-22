@@ -1,9 +1,11 @@
 //! Restricted local control endpoint for external agents.
 //!
-//! The listener only exists while at least one grant file is present under
-//! `<data>/research/grants/*.json`. Requests are validated structurally and by
-//! method allow-list, size/rate limits and grant token equality, then forwarded
-//! unchanged to the Python engine as an `agent_request` command.
+//! The listener only exists while at least one valid research grant under
+//! `<data>/research/grants/*.json` or the separate indicator grant at
+//! `<data>/indicator-agent/grant.json` is present. Requests are validated
+//! structurally and by method allow-list, scope, size/rate limits and grant
+//! token equality. Research methods are forwarded to the Python engine as
+//! `agent_request`; the indicator grant is limited to indicator methods.
 use crate::protocol::{self, codes, AgentRequest};
 use crate::runtime::{self, EndpointPaths};
 use serde_json::{json, Value};
@@ -124,6 +126,7 @@ impl ReadRateLimiter {
 struct ServerCore {
     data_dir: PathBuf,
     grants_dir: PathBuf,
+    indicator_grant_file: PathBuf,
     instance_id: String,
     config: ControlConfig,
     dispatcher: Arc<dyn Dispatcher>,
@@ -164,6 +167,7 @@ impl ControlServer {
         let stop = Arc::new(AtomicBool::new(false));
         let core = Arc::new(ServerCore {
             grants_dir: canonical.join("research").join("grants"),
+            indicator_grant_file: runtime::indicator_grant_path(&canonical),
             data_dir: canonical,
             instance_id,
             limiter: ReadRateLimiter::new(config.read_requests_per_second, config.read_burst),
@@ -220,18 +224,28 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn grants_present(grants_dir: &Path) -> bool {
+fn grant_file_present(path: &Path) -> bool {
+    fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() <= protocol::MAX_GRANT_BYTES as u64)
+        && fs::read(path).is_ok_and(|bytes| protocol::parse_grant(&bytes).is_ok())
+}
+
+fn grants_present(grants_dir: &Path, indicator_grant_file: &Path) -> bool {
     let Ok(entries) = fs::read_dir(grants_dir) else {
-        return false;
+        return grant_file_present(indicator_grant_file);
     };
-    entries.flatten().any(|entry| {
+    let research_present = entries.flatten().any(|entry| {
         let path = entry.path();
         path.extension().and_then(|value| value.to_str()) == Some("json")
             && entry
                 .metadata()
                 .is_ok_and(|meta| meta.is_file() && meta.len() <= protocol::MAX_GRANT_BYTES as u64)
-            && fs::read(&path).is_ok_and(|bytes| protocol::parse_grant(&bytes).is_ok())
-    })
+            && fs::read(&path).is_ok_and(|bytes| {
+                protocol::parse_grant(&bytes)
+                    .is_ok_and(|grant| grant.grant_id != protocol::INDICATOR_GRANT_ID)
+            })
+    });
+    research_present || grant_file_present(indicator_grant_file)
 }
 
 fn write_endpoint(paths: &EndpointPaths, core: &ServerCore, listening: bool) {
@@ -251,7 +265,7 @@ fn write_endpoint(paths: &EndpointPaths, core: &ServerCore, listening: bool) {
     }
 }
 
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -330,7 +344,7 @@ fn supervise(core: Arc<ServerCore>, paths: EndpointPaths, stop: Arc<AtomicBool>)
     let mut last_listening = false;
     let mut last_bind_error: Option<String> = None;
     while !stop.load(Ordering::SeqCst) {
-        let grants = grants_present(&core.grants_dir);
+        let grants = grants_present(&core.grants_dir, &core.indicator_grant_file);
         if grants && listener.is_none() {
             match ActiveListener::bind(&paths, &core) {
                 Ok(active) => {
@@ -373,14 +387,18 @@ fn verify_grant(
     core: &ServerCore,
     grant_id: &str,
     token: &str,
-) -> Result<(), (&'static str, String)> {
+) -> Result<protocol::Grant, (&'static str, String)> {
     let unauthorized = || {
         (
             codes::UNAUTHORIZED,
-            "研究授权不存在、已撤销或凭据不匹配".to_owned(),
+            "本机授权不存在、已撤销或凭据不匹配".to_owned(),
         )
     };
-    let path = core.grants_dir.join(format!("{grant_id}.json"));
+    let path = if grant_id == protocol::INDICATOR_GRANT_ID {
+        core.indicator_grant_file.clone()
+    } else {
+        core.grants_dir.join(format!("{grant_id}.json"))
+    };
     let meta = fs::symlink_metadata(&path).map_err(|_| unauthorized())?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(unauthorized());
@@ -404,7 +422,7 @@ fn verify_grant(
     if grant_data != core.data_dir {
         return Err(unauthorized());
     }
-    Ok(())
+    Ok(grant)
 }
 
 fn map_engine_error(error: &str) -> (&'static str, String) {
@@ -428,10 +446,21 @@ fn process_request(line: &[u8], core: &ServerCore) -> Value {
             )
         }
     };
-    if let Err((code, message)) = verify_grant(core, &request.grant_id, &request.token) {
-        return protocol::error_envelope(Some(&request.request_id), code, &message);
+    let grant = match verify_grant(core, &request.grant_id, &request.token) {
+        Ok(grant) => grant,
+        Err((code, message)) => {
+            return protocol::error_envelope(Some(&request.request_id), code, &message);
+        }
+    };
+    let indicator_request = protocol::is_indicator_method(&request.method);
+    if !protocol::grant_allows_method(&grant.grant_id, &request.method) {
+        return protocol::error_envelope(
+            Some(&request.request_id),
+            codes::FORBIDDEN,
+            "授权范围不能访问该方法",
+        );
     }
-    if protocol::is_read_method(&request.method) && !core.limiter.allow() {
+    if (protocol::is_read_method(&request.method) || indicator_request) && !core.limiter.allow() {
         return protocol::error_envelope(
             Some(&request.request_id),
             codes::RATE_LIMITED,
@@ -1124,7 +1153,6 @@ mod tests {
         }
 
         fn write_grant(&self, grant_id: &str, token: &str, study_id: &str, data_dir: &str) {
-            fs::create_dir_all(self.grants_dir()).unwrap();
             let payload = json!({
                 "grant_id": grant_id,
                 "expires_at": u64::MAX,
@@ -1132,7 +1160,12 @@ mod tests {
                 "study_id": study_id,
                 "data_dir": data_dir,
             });
-            let path = self.grants_dir().join(format!("{grant_id}.json"));
+            let path = if grant_id == protocol::INDICATOR_GRANT_ID {
+                runtime::indicator_grant_path(&self.data)
+            } else {
+                self.grants_dir().join(format!("{grant_id}.json"))
+            };
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, payload.to_string()).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         }
@@ -1234,6 +1267,47 @@ mod tests {
         grant["expires_at"] = json!(1);
         fs::write(&path, grant.to_string()).unwrap();
         harness.wait_listening(false);
+    }
+
+    #[test]
+    fn indicator_grant_is_scoped_to_indicator_methods() {
+        let harness = Harness::new("indicator-scope", |_| {}, ok_responder());
+        let data = harness.data.to_string_lossy().into_owned();
+        harness.write_grant(
+            protocol::INDICATOR_GRANT_ID,
+            "indicator-secret",
+            protocol::INDICATOR_STUDY_ID,
+            &data,
+        );
+        harness.wait_listening(true);
+
+        let ok = harness.request(
+            protocol::INDICATOR_GRANT_ID,
+            "indicator-secret",
+            "indicator.import",
+            json!({"path": "/tmp/example.json", "activate": true}),
+        );
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["result"]["forwarded_method"], "indicator.import");
+
+        let wrong_scope = harness.request(
+            protocol::INDICATOR_GRANT_ID,
+            "indicator-secret",
+            "capabilities",
+            json!({}),
+        );
+        assert_eq!(wrong_scope["ok"], false);
+        assert_eq!(wrong_scope["error"]["code"], codes::FORBIDDEN);
+
+        harness.write_grant("grant_01", "secret", "study_1", &data);
+        let wrong_scope = harness.request("grant_01", "secret", "indicator.import", json!({}));
+        assert_eq!(wrong_scope["ok"], false);
+        assert_eq!(wrong_scope["error"]["code"], codes::FORBIDDEN);
+
+        let calls = harness.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "agent_request");
+        assert_eq!(calls[0].1["method"], "indicator.import");
     }
 
     #[test]

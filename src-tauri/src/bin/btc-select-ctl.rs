@@ -35,6 +35,7 @@ const USAGE: &str = "\
   experiment get|report|trials|pause|resume|cancel <run_id> [--limit N] [--offset N]
   experiment compare --baseline <run_id> --candidate <run_id>
   recommendation submit --file <recommendation.json>
+  indicator import --file <indicator.json> [--no-activate]
 
 通用选项:
   --grant <授权文件>       也可通过环境变量 BTC_SELECT_GRANT 指定
@@ -87,6 +88,7 @@ struct ParsedArgs {
     run_id: Option<String>,
     baseline: Option<String>,
     candidate: Option<String>,
+    activate: Option<bool>,
     positional: Vec<String>,
 }
 
@@ -147,6 +149,8 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, CliError> {
                 "--run-id" | "--id" => parsed.run_id = Some(take_value("--run-id")?),
                 "--baseline" => parsed.baseline = Some(take_value("--baseline")?),
                 "--candidate" => parsed.candidate = Some(take_value("--candidate")?),
+                "--activate" => parsed.activate = Some(true),
+                "--no-activate" => parsed.activate = Some(false),
                 other => {
                     return Err(CliError::new(
                         codes::INVALID_REQUEST,
@@ -170,6 +174,7 @@ fn check_flags(parsed: &ParsedArgs, allowed: &[&str]) -> Result<(), CliError> {
         ("run-id", parsed.run_id.is_some()),
         ("baseline", parsed.baseline.is_some()),
         ("candidate", parsed.candidate.is_some()),
+        ("activate", parsed.activate.is_some()),
     ];
     for (name, present) in presence {
         if present && !allowed.contains(&name) {
@@ -266,6 +271,7 @@ fn resolve_command(
             ("experiment", "cancel") => "experiment.cancel",
             ("experiment", "compare") => "experiment.compare",
             ("recommendation", "submit") => "recommendation.submit",
+            ("indicator", "import") => "indicator.import",
             _ => return Err(CliError::new(codes::INVALID_REQUEST, "未知命令")),
         }
         .to_owned();
@@ -407,6 +413,39 @@ fn resolve_command(
                 "candidate_id": candidate,
             })
         }
+        "indicator.import" => {
+            check_flags(&parsed, &["file", "activate"])?;
+            if let Some(extra) = unique_positional(rest, &method)? {
+                return Err(CliError::new(
+                    codes::INVALID_REQUEST,
+                    format!("{method} 不接受位置参数 {extra}"),
+                ));
+            }
+            let file = parsed
+                .file
+                .as_deref()
+                .ok_or_else(|| CliError::new(codes::INVALID_REQUEST, "缺少 --file 参数"))?;
+            let metadata = fs::metadata(file)
+                .map_err(|_| CliError::new(codes::INVALID_CONFIG, "无法读取指标文件"))?;
+            if !metadata.is_file() {
+                return Err(CliError::new(
+                    codes::INVALID_CONFIG,
+                    "指标文件必须是普通文件",
+                ));
+            }
+            if metadata.len() > protocol::MAX_INDICATOR_FILE_BYTES as u64 {
+                return Err(CliError::new(
+                    codes::INVALID_CONFIG,
+                    "指标文件超过 128 KB 上限",
+                ));
+            }
+            let canonical = fs::canonicalize(file)
+                .map_err(|_| CliError::new(codes::INVALID_CONFIG, "无法解析指标文件路径"))?;
+            json!({
+                "path": canonical.to_string_lossy(),
+                "activate": parsed.activate.unwrap_or(true),
+            })
+        }
         _ => unreachable!("method was checked against the allow-list"),
     };
     Ok((method, params))
@@ -474,6 +513,62 @@ fn load_grant(parsed: &ParsedArgs, env: &CliEnv) -> Result<protocol::Grant, CliE
     let bytes =
         fs::read(&path).map_err(|_| CliError::new(codes::UNAUTHORIZED, "无法读取研究授权文件"))?;
     protocol::parse_grant(&bytes).map_err(|message| CliError::new(codes::UNAUTHORIZED, message))
+}
+
+fn is_indicator_command(parsed: &ParsedArgs) -> bool {
+    matches!(
+        parsed.positional.first().map(String::as_str),
+        Some("indicator") | Some("indicator.import")
+    )
+}
+
+fn read_indicator_grant(path: &str) -> Result<protocol::Grant, CliError> {
+    let metadata = fs::metadata(path)
+        .map_err(|_| CliError::new(codes::UNAUTHORIZED, "无法读取指标导入授权文件"))?;
+    if !metadata.is_file() || metadata.len() > protocol::MAX_GRANT_BYTES as u64 {
+        return Err(CliError::new(codes::UNAUTHORIZED, "指标导入授权文件无效"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != runtime::current_uid() {
+            return Err(CliError::new(
+                codes::UNAUTHORIZED,
+                "指标导入授权文件不属于当前用户",
+            ));
+        }
+    }
+    let bytes = fs::read(path)
+        .map_err(|_| CliError::new(codes::UNAUTHORIZED, "无法读取指标导入授权文件"))?;
+    let grant = protocol::parse_grant(&bytes)
+        .map_err(|message| CliError::new(codes::UNAUTHORIZED, message))?;
+    if grant.grant_id != protocol::INDICATOR_GRANT_ID {
+        return Err(CliError::new(
+            codes::UNAUTHORIZED,
+            "该文件不是独立的指标导入授权",
+        ));
+    }
+    Ok(grant)
+}
+
+fn load_indicator_grant(parsed: &ParsedArgs, env: &CliEnv) -> Result<protocol::Grant, CliError> {
+    if let Some(path) = parsed.grant.as_deref() {
+        return read_indicator_grant(path);
+    }
+    if let Some(path) = env.grant_env.as_deref() {
+        if let Ok(grant) = read_indicator_grant(path) {
+            return Ok(grant);
+        }
+    }
+    let data_dir = runtime::resolve_default_data_dir()
+        .map_err(|message| CliError::new(codes::NOT_RUNNING, message))?;
+    let path = runtime::indicator_grant_path(&data_dir);
+    read_indicator_grant(&path.to_string_lossy()).map_err(|_| {
+        CliError::new(
+            codes::UNAUTHORIZED,
+            "未找到指标导入授权，请先启动新版 BTC Select 后重试",
+        )
+    })
 }
 
 fn read_discovery(path: &Path, expected: &runtime::EndpointPaths) -> Result<Value, CliError> {
@@ -592,7 +687,11 @@ fn run_request(
     env: &CliEnv,
     out: &mut dyn Write,
 ) -> Result<Value, CliError> {
-    let grant = load_grant(&parsed, env)?;
+    let grant = if is_indicator_command(&parsed) {
+        load_indicator_grant(&parsed, env)?
+    } else {
+        load_grant(&parsed, env)?
+    };
     let (method, params) = resolve_command(parsed, &grant)?;
     let paths = runtime::endpoint_paths(&grant.data_dir_path(), env.runtime_root.as_deref())
         .map_err(|message| CliError::new(codes::NOT_RUNNING, message))?;
@@ -907,10 +1006,14 @@ mod tests {
         }
 
         fn run(&self, args: &[&str]) -> (i32, Value, String) {
+            self.run_with_env(args, &self.env)
+        }
+
+        fn run_with_env(&self, args: &[&str], env: &CliEnv) -> (i32, Value, String) {
             let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let code = execute(&args, &self.env, &mut out, &mut err);
+            let code = execute(&args, env, &mut out, &mut err);
             let text = String::from_utf8(out).unwrap();
             let value: Value =
                 serde_json::from_str(text.trim()).expect("stdout must be one JSON value");
@@ -1243,5 +1346,63 @@ mod tests {
         assert_eq!(response["error"]["code"], "queue_full");
         drop(server);
         let _ = fixture.root;
+    }
+
+    #[test]
+    fn indicator_import_uses_the_indicator_grant_and_maps_the_file_path() {
+        let fixture = Fixture::new("indicator-import");
+        let _server = FakeServer::start(&fixture.root.0, &fixture.data, echo_responder);
+        let indicator_grant_path = fixture
+            .data
+            .join("research")
+            .join("grants")
+            .join(format!("{}.json", protocol::INDICATOR_GRANT_ID));
+        let indicator_grant = json!({
+            "grant_id": protocol::INDICATOR_GRANT_ID,
+            "expires_at": u64::MAX,
+            "token": "indicator-token",
+            "study_id": protocol::INDICATOR_STUDY_ID,
+            "data_dir": fixture.data.to_string_lossy(),
+        });
+        fs::write(&indicator_grant_path, indicator_grant.to_string()).unwrap();
+        fs::set_permissions(&indicator_grant_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let env = CliEnv {
+            grant_env: Some(indicator_grant_path.to_string_lossy().into_owned()),
+            runtime_root: fixture.env.runtime_root.clone(),
+            timeout: fixture.env.timeout,
+        };
+        let indicator_path = fixture.write_config(
+            "agent-indicator.json",
+            json!({
+                "title": "Agent 指标",
+                "pane": "price",
+                "plots": [{"title": "收盘", "value": "close"}]
+            }),
+        );
+        let args = [
+            "indicator",
+            "import",
+            "--file",
+            &indicator_path,
+            "--no-activate",
+        ];
+        let (code, response, _) = fixture.run_with_env(&args, &env);
+        assert_eq!(code, 0);
+        assert_eq!(response["ok"], true);
+        assert_eq!(response["result"]["method"], "indicator.import");
+        let canonical = fs::canonicalize(&indicator_path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            response["result"]["params"],
+            json!({"path": canonical, "activate": false})
+        );
+
+        let requests = _server.requests();
+        let last = requests.last().unwrap();
+        assert_eq!(last["grant_id"], protocol::INDICATOR_GRANT_ID);
+        assert_eq!(last["token"], "indicator-token");
+        assert_eq!(last["method"], "indicator.import");
     }
 }

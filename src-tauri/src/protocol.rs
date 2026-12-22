@@ -29,7 +29,13 @@ pub const ALLOWED_METHODS: &[&str] = &[
     "experiment.cancel",
     "experiment.compare",
     "recommendation.submit",
+    "indicator.import",
 ];
+
+pub const INDICATOR_GRANT_ID: &str = "indicator_agent";
+pub const INDICATOR_STUDY_ID: &str = "chart-indicators";
+pub const INDICATOR_IMPORT_EVENT: &str = "btc-select:indicator-import";
+pub const MAX_INDICATOR_FILE_BYTES: usize = 128 * 1024;
 
 const READ_METHODS: &[&str] = &[
     "capabilities",
@@ -65,6 +71,16 @@ pub fn is_allowed_method(method: &str) -> bool {
 
 pub fn is_read_method(method: &str) -> bool {
     READ_METHODS.contains(&method)
+}
+
+pub fn is_indicator_method(method: &str) -> bool {
+    method == "indicator.import"
+}
+
+/// Research grants may call only research methods and the dedicated indicator
+/// grant may call only indicator methods.
+pub fn grant_allows_method(grant_id: &str, method: &str) -> bool {
+    (grant_id == INDICATOR_GRANT_ID) == is_indicator_method(method)
 }
 
 pub fn is_valid_grant_id(value: &str) -> bool {
@@ -369,9 +385,16 @@ mod tests {
 
     #[test]
     fn whitelist_is_exact_and_stable() {
-        assert_eq!(ALLOWED_METHODS.len(), 13);
+        assert_eq!(ALLOWED_METHODS.len(), 14);
         assert!(is_allowed_method("capabilities"));
         assert!(is_allowed_method("recommendation.submit"));
+        assert!(is_allowed_method("indicator.import"));
+        assert!(is_indicator_method("indicator.import"));
+        assert!(!is_indicator_method("experiment.submit"));
+        assert!(grant_allows_method("grant_01", "capabilities"));
+        assert!(!grant_allows_method("grant_01", "indicator.import"));
+        assert!(grant_allows_method(INDICATOR_GRANT_ID, "indicator.import"));
+        assert!(!grant_allows_method(INDICATOR_GRANT_ID, "capabilities"));
         for forbidden in [
             "agent_request",
             "model_enable",

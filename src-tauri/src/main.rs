@@ -4,8 +4,9 @@
 )]
 
 use btc_select::{
-    control::{ControlConfig, ControlServer, EngineDispatcher},
+    control::{ControlConfig, ControlServer},
     engine::Engine,
+    indicator_import::{ensure_agent_grant, IndicatorDispatcher, IndicatorImportBridge},
     instance::InstanceLock,
     logger, runtime,
 };
@@ -506,6 +507,14 @@ fn set_ui_pref(app: AppHandle, key: String, value: Value) -> Result<Value, Strin
 }
 
 #[tauri::command]
+fn indicator_import_result(
+    state: State<'_, Arc<IndicatorImportBridge>>,
+    ack: Value,
+) -> Result<(), String> {
+    state.complete(&ack)
+}
+
+#[tauri::command]
 fn resize_ticker(app: AppHandle, rows: usize) -> Result<(), String> {
     let window = ticker(&app)?;
     let height = (8 + 38 * rows.clamp(1, capacity(&window))) as f64;
@@ -611,11 +620,16 @@ fn main() {
                 }
             });
             let status_engine = engine.clone();
+            let indicator_bridge = Arc::new(IndicatorImportBridge::new(app.handle().clone()));
+            if let Err(error) = ensure_agent_grant(&data) {
+                logger::error("control", format!("无法准备指标导入授权: {error}"));
+            }
             let control = ControlServer::start(
                 ControlConfig::default(),
                 &data,
-                Arc::new(EngineDispatcher {
+                Arc::new(IndicatorDispatcher {
                     engine: engine.clone(),
+                    bridge: indicator_bridge.clone(),
                 }),
                 move || status_engine.status(),
             );
@@ -627,6 +641,7 @@ fn main() {
                 }
             };
             app.manage(ControlState(Mutex::new(control)));
+            app.manage(indicator_bridge);
             app.manage(engine);
 
             // System tray: left-click toggles main window; right-click opens menu.
@@ -720,6 +735,7 @@ fn main() {
             open_logs_dir,
             get_ui_prefs,
             set_ui_pref,
+            indicator_import_result,
             resize_ticker,
             set_ticker,
             show_main,

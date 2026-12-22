@@ -22,7 +22,7 @@ import {
 import {
   loadStoredUiPrefs,
   parseColorScheme,
-  parseSubIndicator,
+  parseSubIndicators,
   parseThemeMode,
   resolveTheme,
   saveStoredUiPrefs,
@@ -40,7 +40,7 @@ export const usePrefsStore = defineStore('prefs', () => {
   const systemDark = ref<boolean>(systemPrefersDark());
   const colorScheme = ref<ColorScheme>(initial.colorScheme);
   const tickerTransparent = ref<boolean>(initial.transparent);
-  const subIndicator = ref<SubIndicator>(initial.subIndicator);
+  const subIndicators = ref<SubIndicator[]>([...initial.subIndicators]);
   const maLines = ref<MaLineConfig[]>(initial.maLines);
 
   const resolvedTheme = computed<ResolvedTheme>(() =>
@@ -57,7 +57,7 @@ export const usePrefsStore = defineStore('prefs', () => {
       theme: themeMode.value,
       colorScheme: colorScheme.value,
       transparent: tickerTransparent.value,
-      subIndicator: subIndicator.value,
+      subIndicators: subIndicators.value,
       maLines: maLines.value,
     });
   }
@@ -179,9 +179,16 @@ export const usePrefsStore = defineStore('prefs', () => {
     }
   }
 
-  function setSubIndicator(indicator: SubIndicator) {
-    subIndicator.value = parseSubIndicator(indicator);
+  function setSubIndicators(indicators: readonly SubIndicator[]) {
+    subIndicators.value = parseSubIndicators(indicators);
     persistLocal();
+  }
+
+  function toggleSubIndicator(indicator: SubIndicator) {
+    const next = subIndicators.value.includes(indicator)
+      ? subIndicators.value.filter((item) => item !== indicator)
+      : [...subIndicators.value, indicator];
+    setSubIndicators(next);
   }
 
   function addMaLine(period?: number, type: MaType = 'MA'): boolean {
@@ -249,7 +256,7 @@ export const usePrefsStore = defineStore('prefs', () => {
     resolvedTheme,
     colorScheme,
     tickerTransparent,
-    subIndicator,
+    subIndicators,
     maLines,
     init,
     dispose,
@@ -257,7 +264,8 @@ export const usePrefsStore = defineStore('prefs', () => {
     setThemeMode,
     setColorScheme,
     setTickerTransparent,
-    setSubIndicator,
+    setSubIndicators,
+    toggleSubIndicator,
     addMaLine,
     updateMaLine,
     cycleMaColor,

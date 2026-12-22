@@ -2,7 +2,7 @@
 
 面向 OKX USDT 本位永续合约的桌面盯盘与离线模型研究工具。主窗口管理自选、行情、策略、训练与信号记录，悬浮条显示报价、趋势与已验收 B/S。**仅接入公共行情，无密钥管理、实盘或模拟盘下单功能。**
 
-[训练方式](docs/model-training.md) · [Agent 研究](docs/agent-training.md) · [模型包](docs/model-packages.md) · [架构与规范](AGENTS.md) · [验证记录](VERIFICATION.md) · [实施规格](IMPLEMENTATION_SPEC.md)
+[训练方式](docs/model-training.md) · [Agent 研究](docs/agent-training.md) · [模型包](docs/model-packages.md) · [主图指标文件](docs/chart-indicator-files.md) · [架构与规范](AGENTS.md) · [验证记录](VERIFICATION.md) · [实施规格](IMPLEMENTATION_SPEC.md)
 
 当前源码为 `0.1.1-rc.1`，`release/` 内已有安装包可能早于源码，新功能请重新构建。
 

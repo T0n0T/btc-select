@@ -1,19 +1,32 @@
 import { createDefaultMaLines, parseMaLines, type MaLineConfig } from './indicators';
+import {
+  DEFAULT_SUB_INDICATORS,
+  parseSubIndicators,
+  type SubIndicator,
+} from './subIndicators';
+
+export {
+  ALL_SUB_INDICATORS,
+  DEFAULT_SUB_INDICATORS,
+  parseSubIndicator,
+  parseSubIndicators,
+  type SubIndicator,
+} from './subIndicators';
 
 export type ThemeMode = 'system' | 'dark' | 'light';
 export type ResolvedTheme = 'dark' | 'light';
 export type ColorScheme = 'us' | 'cn';
-export type SubIndicator = 'VOL' | 'MACD';
 
 export interface StoredUiPrefs {
   theme: ThemeMode;
   colorScheme: ColorScheme;
   transparent: boolean;
-  subIndicator: SubIndicator;
+  subIndicators: SubIndicator[];
   maLines: MaLineConfig[];
 }
 
-export const UI_PREFS_STORAGE_KEY = 'btc-select:ui-prefs:v1';
+export const UI_PREFS_STORAGE_KEY = 'btc-select:ui-prefs:v2';
+export const LEGACY_UI_PREFS_STORAGE_KEY = 'btc-select:ui-prefs:v1';
 export const DARK_SCHEME_QUERY = '(prefers-color-scheme: dark)';
 
 export function parseThemeMode(raw: unknown): ThemeMode {
@@ -23,10 +36,6 @@ export function parseThemeMode(raw: unknown): ThemeMode {
 
 export function parseColorScheme(raw: unknown): ColorScheme {
   return raw === 'cn' ? 'cn' : 'us';
-}
-
-export function parseSubIndicator(raw: unknown): SubIndicator {
-  return raw === 'MACD' ? 'MACD' : 'VOL';
 }
 
 export function systemPrefersDark(): boolean {
@@ -53,19 +62,25 @@ export function loadStoredUiPrefs(): StoredUiPrefs {
     theme: 'system',
     colorScheme: 'us',
     transparent: false,
-    subIndicator: 'VOL',
+    subIndicators: [...DEFAULT_SUB_INDICATORS],
     maLines: createDefaultMaLines(),
   };
   if (typeof localStorage === 'undefined') return defaults;
   try {
-    const raw = localStorage.getItem(UI_PREFS_STORAGE_KEY);
+    const raw =
+      localStorage.getItem(UI_PREFS_STORAGE_KEY) ??
+      localStorage.getItem(LEGACY_UI_PREFS_STORAGE_KEY);
     if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<StoredUiPrefs>;
+    const parsed = JSON.parse(raw) as Partial<StoredUiPrefs> & {
+      subIndicator?: unknown;
+    };
     return {
       theme: parseThemeMode(parsed.theme),
       colorScheme: parseColorScheme(parsed.colorScheme),
       transparent: Boolean(parsed.transparent),
-      subIndicator: parseSubIndicator(parsed.subIndicator),
+      subIndicators: parseSubIndicators(
+        parsed.subIndicators !== undefined ? parsed.subIndicators : parsed.subIndicator,
+      ),
       maLines: parseMaLines(parsed.maLines),
     };
   } catch {

@@ -1,0 +1,78 @@
+{
+  "title": "加密适配 · 阳包阴 / B2 / 卖出",
+  "shortTitle": "阳包阴+B2+卖点",
+  "pane": "price",
+  "inputs": {
+    "atrLength": { "default": 14, "title": "ATR 周期", "min": 5, "max": 50 },
+    "moveAtrMult": { "default": 0.6, "title": "B2 涨幅阈值（ATR 倍数）", "min": 0.2, "max": 4, "step": 0.05 },
+    "volumeAvgLength": { "default": 20, "title": "阳包阴均量周期", "min": 3, "max": 60 },
+    "volumeBaselineRatio": { "default": 0.9, "title": "阳包阴均量系数", "min": 0.3, "max": 2, "step": 0.05 },
+    "kdjLength": { "default": 9, "title": "KDJ 周期", "min": 3, "max": 30 },
+    "kSmoothLength": { "default": 5, "title": "K 平滑（EMA）", "min": 2, "max": 20 },
+    "dSmoothLength": { "default": 5, "title": "D 平滑（EMA）", "min": 2, "max": 20 },
+    "b2PrevJMax": { "default": 39, "title": "B2 前值 J 上限", "min": 5, "max": 60 },
+    "b2DedupeWindow": { "default": 10, "title": "B2 去重窗口", "min": 1, "max": 30 },
+    "trendFastLength": { "default": 8, "title": "趋势快线双 EMA 周期", "min": 3, "max": 30 },
+    "trendSlowLength": { "default": 34, "title": "趋势慢线 EMA 周期", "min": 10, "max": 120 },
+    "trendFreshWindow": { "default": 20, "title": "新趋势交叉窗口", "min": 1, "max": 60 },
+    "trendFlipWindow": { "default": 20, "title": "趋势翻转观察窗口", "min": 5, "max": 60 },
+    "trendMaxFlips": { "default": 2, "title": "趋势最多翻转次数", "min": 0, "max": 5 },
+    "trendBreakawayAtrMult": { "default": 1.0, "title": "趋势脱离阈值（ATR 倍数）", "min": 0, "max": 5, "step": 0.1 },
+    "sellTrendLength": { "default": 21, "title": "卖出动量 EMA 周期", "min": 5, "max": 80 },
+    "sellMomentumAvgLength": { "default": 3, "title": "卖出动量均值周期", "min": 2, "max": 10 },
+    "sellKdjLength": { "default": 5, "title": "卖出 KDJ 周期", "min": 3, "max": 30 },
+    "sellKSmoothLength": { "default": 3, "title": "卖出 K 平滑（EMA）", "min": 2, "max": 10 },
+    "sellDSmoothLength": { "default": 5, "title": "卖出 D 平滑（EMA）", "min": 2, "max": 15 },
+    "sellDMin": { "default": 65, "title": "卖出 KDJ D 下限", "min": 50, "max": 95 },
+    "sellMomentumAtrMult": { "default": 0.1, "title": "卖出动量阈值（ATR 倍数）", "min": 0, "max": 2, "step": 0.05 },
+    "sellLookback": { "default": 3, "title": "卖出动量回看", "min": 1, "max": 10 }
+  },
+  "values": {
+    "atrPct": "atr(atrLength) / previous(close) * 100",
+    "moveThresholdPct": "atrPct * moveAtrMult",
+
+    "volumeAvg": "sma(volume, volumeAvgLength)",
+    "yangEngulf": "close > previous(open) and previous(close) < previous(open) and volume > volumeAvg * volumeBaselineRatio and volume > previous(volume)",
+
+    "kdjRange": "max(highest(high, kdjLength) - lowest(low, kdjLength), 1e-12)",
+    "rsv": "(close - lowest(low, kdjLength)) / kdjRange * 100",
+    "kValue": "ema(rsv, kSmoothLength)",
+    "dValue": "ema(kValue, dSmoothLength)",
+    "jValue": "3 * kValue - 2 * dValue",
+    "jUp": "jValue > previous(jValue)",
+
+    "pct": "(close - previous(close)) / previous(close) * 100",
+    "trendFast": "ema(ema(close, trendFastLength), trendFastLength)",
+    "trendSlow": "ema(close, trendSlowLength)",
+    "trendUp": "trendFast > trendSlow",
+    "trendFlip": "trendUp != nz(previous(trendUp), trendUp)",
+    "trendStable": "sum(trendFlip, trendFlipWindow) <= trendMaxFlips",
+    "trendFresh": "trendUp and sum(crossover(trendFast, trendSlow), trendFreshWindow) > 0",
+    "trendBreakaway": "trendFast - trendSlow > atr(atrLength) * trendBreakawayAtrMult",
+    "trendOK": "trendFresh or trendBreakaway or (trendUp and close > trendSlow and trendStable)",
+
+    "upShadow": "high - max(close, open)",
+    "body": "close - min(open, previous(close))",
+    "rawB2": "pct >= moveThresholdPct and volume > previous(volume) and upShadow <= body and close > previous(close) and previous(pct) < previous(moveThresholdPct) and previous(jValue) < b2PrevJMax and jUp and trendOK and close > trendSlow",
+    "b2Count": "sum(rawB2, b2DedupeWindow)",
+    "b2": "rawB2 and b2Count == 1",
+
+    "sellTrend": "ema(close, sellTrendLength)",
+    "sellMomentum": "(sellTrend - previous(sellTrend)) / previous(sellTrend) * 100",
+    "sellMomentumAvg": "sma(sellMomentum, sellMomentumAvgLength)",
+    "sellKdjRange": "max(highest(high, sellKdjLength) - lowest(low, sellKdjLength), 1e-12)",
+    "sellRsv": "(close - lowest(low, sellKdjLength)) / sellKdjRange * 100",
+    "sellKValue": "ema(sellRsv, sellKSmoothLength)",
+    "sellDValue": "ema(sellKValue, sellDSmoothLength)",
+    "sellMomentumHot": "sum(sellMomentum > atrPct * sellMomentumAtrMult, sellLookback) >= 1",
+    "sell": "crossover(sellDValue, sellKValue) and sellDValue > sellDMin and sellMomentum < sellMomentumAvg and sellMomentumHot"
+  },
+  "barColors": [
+    { "title": "B2", "when": "b2", "color": "red", "opacity": 0.9 }
+  ],
+  "signals": [
+    { "title": "阳包阴", "when": "yangEngulf", "shape": "arrowup", "position": "below", "color": "orange", "text": "阳包阴", "size": "small" },
+    { "title": "B2", "when": "b2", "shape": "arrowup", "position": "below", "color": "red", "text": "B2", "size": "small" },
+    { "title": "卖出", "when": "sell", "shape": "arrowdown", "position": "above", "color": "lime", "text": "←卖出", "size": "small" }
+  ]
+}

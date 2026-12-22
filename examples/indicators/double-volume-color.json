@@ -1,0 +1,24 @@
+{
+  "title": "倍量K线变色",
+  "shortTitle": "倍量变色",
+  "pane": "price",
+  "inputs": {
+    "ratio": {
+      "default": 2,
+      "title": "倍量倍数",
+      "min": 1.1,
+      "step": 0.1
+    }
+  },
+  "values": {
+    "isDoubleVolume": "volume >= previous(volume) * ratio"
+  },
+  "barColors": [
+    {
+      "title": "倍量",
+      "when": "isDoubleVolume",
+      "color": "orange",
+      "opacity": 0.9
+    }
+  ]
+}

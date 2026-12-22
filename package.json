@@ -15,7 +15,9 @@
     "@lucide/vue": "^1.94.0",
     "@tauri-apps/api": "^2.13.0",
     "lightweight-charts": "^5.4.0",
+    "lightweight-charts-indicators": "0.30.0",
     "naive-ui": "^2.45.3",
+    "oakscriptjs": "0.29.0",
     "pinia": "^4.1.1",
     "vue": "^3.5.47"
   },

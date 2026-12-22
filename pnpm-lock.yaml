@@ -17,9 +17,15 @@ importers:
       lightweight-charts:
         specifier: ^5.4.0
         version: 5.4.0
+      lightweight-charts-indicators:
+        specifier: 0.30.0
+        version: 0.30.0(lightweight-charts@5.4.0)(oakscriptjs@0.29.0(lightweight-charts@5.4.0))
       naive-ui:
         specifier: ^2.45.3
         version: 2.45.3(vue@3.5.47(typescript@5.9.3))
+      oakscriptjs:
+        specifier: 0.29.0
+        version: 0.29.0(lightweight-charts@5.4.0)
       pinia:
         specifier: ^4.1.1
         version: 4.1.1(@vue/devtools-api@8.2.1)(typescript@5.9.3)(vue@3.5.47(typescript@5.9.3))
@@ -490,6 +496,15 @@ packages:
     resolution: {integrity: sha512-WkUDrojuJs0xkgGf2udWxa3yGBRxPtxUkB79i6aCZLRgc7PM8fZe9TosfPDcvEpQZbuFASnHYmRLBLUbmLOIIA==}
     engines: {node: '>= 12.0.0'}
 
+  lightweight-charts-indicators@0.30.0:
+    resolution: {integrity: sha512-APCNc0YKzwiP9Ip+u0NwXJMxJ2Uwfal7elwt7VQQjk8Al2sTazB9W+1Jaz30ZT+iLkxD5rNmu1g8UNNRZWfZiA==}
+    peerDependencies:
+      lightweight-charts: '>=5.2.0 <6.0.0'
+      oakscriptjs: '>=0.29.0 <0.30.0'
+    peerDependenciesMeta:
+      lightweight-charts:
+        optional: true
+
   lightweight-charts@5.4.0:
     resolution: {integrity: sha512-DElrN5H4pUYve0///f+BlhfIZpR9jrBuFp/ti+sawcJZld/0Jy3ydlBg2iDExfYUKP7qyeAkrQtlDuhlMd8LKw==}
 
@@ -524,6 +539,16 @@ packages:
 
   nostics@1.4.0:
     resolution: {integrity: sha512-WjXHOuNuzY3MPKOoCT2zL1Sa3cS2mOUe4o8F94JvBOH2cGfyNItbQmCb2pNHIxoodd5O+vtmmHq7PoSZVGgCHA==}
+
+  oakscriptjs@0.29.0:
+    resolution: {integrity: sha512-x9axAcg+/CodJIjVQKKFvNX4E4csEv+Lun3vcX9PkPvFdZHhaGBAEWcxiAEioYqocBz8kspuszkNP4qV+FlFAA==}
+    engines: {node: '>=18.0.0'}
+    hasBin: true
+    peerDependencies:
+      lightweight-charts: ^5.0.0
+    peerDependenciesMeta:
+      lightweight-charts:
+        optional: true
 
   path-browserify@1.0.1:
     resolution: {integrity: sha512-b7uo2UCUOYZcnF/3ID0lulOJi/bafxa1xPe7ZPsammBSpjSWQkjNxlt635YGS2MiR9GjvuXCtz2emr3jbsz98g==}
@@ -1011,6 +1036,12 @@ snapshots:
       lightningcss-win32-arm64-msvc: 1.33.0
       lightningcss-win32-x64-msvc: 1.33.0
 
+  lightweight-charts-indicators@0.30.0(lightweight-charts@5.4.0)(oakscriptjs@0.29.0(lightweight-charts@5.4.0)):
+    dependencies:
+      oakscriptjs: 0.29.0(lightweight-charts@5.4.0)
+    optionalDependencies:
+      lightweight-charts: 5.4.0
+
   lightweight-charts@5.4.0:
     dependencies:
       fancy-canvas: 2.1.0
@@ -1053,6 +1084,10 @@ snapshots:
     optional: true
 
   nostics@1.4.0: {}
+
+  oakscriptjs@0.29.0(lightweight-charts@5.4.0):
+    optionalDependencies:
+      lightweight-charts: 5.4.0
 
   path-browserify@1.0.1: {}
 

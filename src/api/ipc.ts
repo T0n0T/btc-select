@@ -38,6 +38,26 @@ export interface UiPrefsPayload {
 const FOCUS_SYMBOL_EVENT = 'btc-select:focus-symbol';
 const PREFS_EVENT = 'btc-select:prefs';
 const OPEN_SETTINGS_EVENT = 'btc-select:open-settings';
+const INDICATOR_IMPORT_EVENT = 'btc-select:indicator-import';
+
+export interface IndicatorImportRequestPayload {
+  request_id: string;
+  file_name: string;
+  content: string;
+  activate: boolean;
+}
+
+export interface IndicatorImportAckPayload {
+  request_id: string;
+  ok: boolean;
+  result?: {
+    id: string;
+    title: string;
+    replaced: boolean;
+    activated: boolean;
+  };
+  error?: string;
+}
 
 export function formatIpcError(err: unknown): string {
   if (typeof err === 'string') return err;
@@ -258,6 +278,24 @@ export async function listenUiPrefs(
   } catch {
     return null;
   }
+}
+
+export async function listenIndicatorImportRequests(
+  handler: (request: IndicatorImportRequestPayload) => void,
+): Promise<UnlistenFn | null> {
+  if (!isDesktopRuntime()) return null;
+  try {
+    return await listen<IndicatorImportRequestPayload>(INDICATOR_IMPORT_EVENT, (event) => {
+      if (event.payload?.request_id) handler(event.payload);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function respondIndicatorImport(ack: IndicatorImportAckPayload): Promise<void> {
+  if (!isDesktopRuntime()) return;
+  await invoke('indicator_import_result', { ack });
 }
 
 export async function listenOpenSettings(handler: () => void): Promise<UnlistenFn | null> {

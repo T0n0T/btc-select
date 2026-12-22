@@ -10,6 +10,8 @@ use std::{
 pub const APP_IDENTIFIER: &str = "io.btcselect.desktop";
 pub const ENDPOINT_FILE: &str = "endpoint.json";
 pub const SOCKET_FILE: &str = "control.sock";
+pub const INDICATOR_GRANT_DIR: &str = "indicator-agent";
+pub const INDICATOR_GRANT_FILE: &str = "grant.json";
 
 #[derive(Clone, Debug)]
 pub struct EndpointPaths {
@@ -36,6 +38,12 @@ pub fn canonical_data_dir(data_dir: &Path) -> PathBuf {
 pub fn instance_key(data_dir: &Path) -> String {
     let canonical = canonical_data_dir(data_dir);
     format!("{:016x}", fnv1a64(canonical.to_string_lossy().as_bytes()))
+}
+
+pub fn indicator_grant_path(data_dir: &Path) -> PathBuf {
+    data_dir
+        .join(INDICATOR_GRANT_DIR)
+        .join(INDICATOR_GRANT_FILE)
 }
 
 pub fn resolve_default_data_dir() -> Result<PathBuf, String> {

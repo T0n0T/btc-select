@@ -5,6 +5,7 @@ import {
   CrosshairMode,
   HistogramSeries,
   type IChartApi,
+  type IPaneApi,
   type ISeriesApi,
   LineSeries,
   type LogicalRange,
@@ -30,8 +31,9 @@ import {
 import { NInputNumber, NPopover } from 'naive-ui';
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { formatIpcError, isDesktopRuntime } from '@/api/ipc';
-import SegmentedControl from '@/components/SegmentedControl.vue';
+import { ImportedIndicatorLayer } from '@/charts/importedIndicatorLayer';
 import { useAppStore } from '@/stores/app';
+import { useImportedIndicatorsStore } from '@/stores/importedIndicators';
 import { usePrefsStore } from '@/stores/prefs';
 import type { Candle, Period } from '@/types/ipc';
 import { mergeRecentCandles, normalizeCandles, prependCandles } from '@/utils/candles';
@@ -50,6 +52,10 @@ import {
   type MaType,
 } from '@/utils/indicators';
 import { type ChartPalette, getChartPalette, type SubIndicator } from '@/utils/theme';
+import {
+  MAX_IMPORTED_INDICATOR_BYTES,
+  type ImportedIndicatorRecord,
+} from '@/utils/importedIndicators';
 
 const PERIOD_SEC: Record<Period, number> = {
   '15m': 900,
@@ -93,6 +99,8 @@ const emit = defineEmits<{
 
 const store = useAppStore();
 const prefs = usePrefsStore();
+const importedIndicators = useImportedIndicatorsStore();
+importedIndicators.init();
 
 const plotRef = ref<HTMLDivElement | null>(null);
 const loading = ref(false);
@@ -106,15 +114,24 @@ const hoveredMacd = ref<MacdPoint | null>(null);
 const latestMacd = ref<MacdPoint | null>(null);
 const maDataVersion = ref(0);
 const maPopoverOpen = ref(false);
+const formulaPopoverOpen = ref(false);
+const formulaFileInputRef = ref<HTMLInputElement | null>(null);
+const formulaImportError = ref('');
+const formulaRuntimeError = ref('');
 const newMaType = ref<MaType>('MA');
 const newMaPeriod = ref<number>(pickNextMaPeriod(prefs.maLines));
 
 let chart: IChartApi | null = null;
 let candleSeries: ISeriesApi<'Candlestick'> | null = null;
+let volumePane: IPaneApi<Time> | null = null;
+let macdPane: IPaneApi<Time> | null = null;
 let volumeSeries: ISeriesApi<'Histogram'> | null = null;
 let macdHistSeries: ISeriesApi<'Histogram'> | null = null;
 let macdDifSeries: ISeriesApi<'Line'> | null = null;
 let macdDeaSeries: ISeriesApi<'Line'> | null = null;
+let appliedSubPaneLayoutKey = '';
+let importedLayer: ImportedIndicatorLayer | null = null;
+let importedLayerReady = false;
 const maSeriesMap = new Map<string, ISeriesApi<'Line'>>();
 const maPointsMap = new Map<string, MaPoint[]>();
 const maByTimeMap = new Map<string, Map<number, number>>();
@@ -132,6 +149,7 @@ let macdPoints: MacdPoint[] = [];
 let cachedMacdByTime = new Map<number, MacdPoint>();
 
 const displayBar = computed(() => hoveredBar.value ?? latestBar.value);
+const activeImportedRecord = computed(() => importedIndicators.activeRecord);
 const displayMacd = computed(() =>
   hoveredBar.value ? hoveredMacd.value : latestMacd.value,
 );
@@ -313,34 +331,30 @@ function syncMaSeriesData(recreate = false) {
   }
 }
 
-function clearSubSeries() {
+function ensureSubPanes() {
   if (!chart) return;
-  if (volumeSeries) {
-    chart.removeSeries(volumeSeries);
-    volumeSeries = null;
+  if (!volumePane) {
+    volumePane = chart.addPane(true);
+    volumePane.setPreserveEmptyPane(true);
   }
-  if (macdHistSeries) {
-    chart.removeSeries(macdHistSeries);
-    macdHistSeries = null;
-  }
-  if (macdDifSeries) {
-    chart.removeSeries(macdDifSeries);
-    macdDifSeries = null;
-  }
-  if (macdDeaSeries) {
-    chart.removeSeries(macdDeaSeries);
-    macdDeaSeries = null;
+  if (!macdPane) {
+    macdPane = chart.addPane(true);
+    macdPane.setPreserveEmptyPane(true);
   }
 }
 
-function ensureSubPaneIndex(): number {
-  if (!chart) return 0;
-  if (chart.panes().length < 2) {
-    const subPane = chart.addPane(true);
-    chart.panes()[0]?.setStretchFactor(0.72);
-    subPane.setStretchFactor(0.28);
-  }
-  return 1;
+function applySubPaneLayout() {
+  if (!chart || !volumePane || !macdPane) return;
+  const enabled = prefs.subIndicators;
+  volumePane.setVisible(enabled.includes('VOL'));
+  macdPane.setVisible(enabled.includes('MACD'));
+
+  const layoutKey = enabled.join(',');
+  if (layoutKey === appliedSubPaneLayoutKey) return;
+  appliedSubPaneLayoutKey = layoutKey;
+  chart.panes()[0]?.setStretchFactor(3.6);
+  volumePane.setStretchFactor(1);
+  macdPane.setStretchFactor(1);
 }
 
 function recomputeMacdCache() {
@@ -352,40 +366,37 @@ function recomputeMacdCache() {
   }
 }
 
-function syncSubSeriesData(palette: ChartPalette, recreate: boolean) {
+function syncSubSeriesData(palette: ChartPalette) {
   if (!chart) return;
-  const paneIndex = ensureSubPaneIndex();
+  ensureSubPanes();
+  applySubPaneLayout();
+  if (!volumePane || !macdPane) return;
+  const volumePaneIndex = volumePane.paneIndex();
+  const macdPaneIndex = macdPane.paneIndex();
 
-  if (recreate) {
-    clearSubSeries();
-  }
-
-  if (prefs.subIndicator === 'VOL') {
-    if (!volumeSeries) {
-      volumeSeries = chart.addSeries(
-        HistogramSeries,
-        {
-          priceFormat: { type: 'volume' },
-          lastValueVisible: false,
-          priceLineVisible: false,
-        },
-        paneIndex,
-      );
-    }
-    volumeSeries.priceScale().applyOptions({
-      autoScale: true,
-      borderVisible: false,
-      scaleMargins: { top: 0.16, bottom: 0.04 },
-    });
-    volumeSeries.setData(
-      sortedCandles.map((c) => ({
-        time: c.time as UTCTimestamp,
-        value: c.volume,
-        color: c.close >= c.open ? palette.riseVol : palette.fallVol,
-      })),
+  if (!volumeSeries) {
+    volumeSeries = chart.addSeries(
+      HistogramSeries,
+      {
+        priceFormat: { type: 'volume' },
+        lastValueVisible: false,
+        priceLineVisible: false,
+      },
+      volumePaneIndex,
     );
-    return;
   }
+  volumeSeries.priceScale().applyOptions({
+    autoScale: true,
+    borderVisible: false,
+    scaleMargins: { top: 0.16, bottom: 0.04 },
+  });
+  volumeSeries.setData(
+    sortedCandles.map((c) => ({
+      time: c.time as UTCTimestamp,
+      value: c.volume,
+      color: c.close >= c.open ? palette.riseVol : palette.fallVol,
+    })),
+  );
 
   const precision = getMacdPrecision(latestBar.value?.close);
   const minMove = Number((1 / Math.pow(10, precision)).toFixed(precision));
@@ -399,7 +410,7 @@ function syncSubSeriesData(palette: ChartPalette, recreate: boolean) {
         lastValueVisible: false,
         priceLineVisible: false,
       },
-      paneIndex,
+      macdPaneIndex,
     );
   } else {
     macdHistSeries.applyOptions({ priceFormat });
@@ -421,7 +432,7 @@ function syncSubSeriesData(palette: ChartPalette, recreate: boolean) {
         priceLineVisible: false,
         crosshairMarkerVisible: false,
       },
-      paneIndex,
+      macdPaneIndex,
     );
   } else {
     macdDifSeries.applyOptions({ color: palette.macdDif, priceFormat });
@@ -438,7 +449,7 @@ function syncSubSeriesData(palette: ChartPalette, recreate: boolean) {
         priceLineVisible: false,
         crosshairMarkerVisible: false,
       },
-      paneIndex,
+      macdPaneIndex,
     );
   } else {
     macdDeaSeries.applyOptions({ color: palette.macdDea, priceFormat });
@@ -473,6 +484,80 @@ function handleCrosshairMove(param: MouseEventParams<Time>) {
   }
   hoveredBar.value = cachedCandlesByTime.get(param.time) ?? null;
   hoveredMacd.value = cachedMacdByTime.get(param.time) ?? null;
+}
+
+function importedErrorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function currentOakBars() {
+  return sortedCandles.map((bar) => ({
+    time: bar.time,
+    open: bar.open,
+    high: bar.high,
+    low: bar.low,
+    close: bar.close,
+    volume: bar.volume,
+  }));
+}
+
+function applyActiveImportedRecord(record: ImportedIndicatorRecord | null) {
+  importedLayerReady = false;
+  if (!importedLayer) return;
+  formulaRuntimeError.value = importedLayer.setIndicator(record) ?? '';
+  importedLayerReady = formulaRuntimeError.value === '';
+}
+
+function renderImportedIndicator() {
+  if (!importedLayer || !importedLayerReady) return;
+  formulaRuntimeError.value = importedLayer.render() ?? '';
+}
+
+function openIndicatorFilePicker() {
+  formulaImportError.value = '';
+  formulaFileInputRef.value?.click();
+}
+
+async function handleFormulaFileChange(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+
+  formulaImportError.value = '';
+  try {
+    if (file.size > MAX_IMPORTED_INDICATOR_BYTES) {
+      throw new Error(
+        `指标文件超过 ${Math.round(MAX_IMPORTED_INDICATOR_BYTES / 1024)} KB 上限`,
+      );
+    }
+    importedIndicators.importFile(file.name, await file.text());
+    formulaPopoverOpen.value = false;
+  } catch (error) {
+    formulaImportError.value = importedErrorText(error);
+    formulaPopoverOpen.value = true;
+  }
+}
+
+function activateImportedIndicator(id: string) {
+  formulaImportError.value = '';
+  importedIndicators.setActive(id);
+  formulaPopoverOpen.value = false;
+}
+
+function deactivateImportedIndicator() {
+  formulaImportError.value = '';
+  importedIndicators.setActive(null);
+  formulaPopoverOpen.value = false;
+}
+
+function removeImportedIndicator(id: string) {
+  const wasActive = importedIndicators.activeId === id;
+  importedIndicators.remove(id);
+  formulaImportError.value = '';
+  if (wasActive) {
+    formulaRuntimeError.value = '';
+  }
 }
 
 function initChart() {
@@ -528,7 +613,10 @@ function initChart() {
     borderVisible: false,
   });
 
-  ensureSubPaneIndex();
+  ensureSubPanes();
+  applySubPaneLayout();
+  importedLayer = new ImportedIndicatorLayer(chart, candleSeries, currentOakBars);
+  applyActiveImportedRecord(activeImportedRecord.value);
   chart.subscribeCrosshairMove(handleCrosshairMove);
   chart.timeScale().subscribeVisibleLogicalRangeChange(handleVisibleLogicalRangeChange);
 
@@ -577,7 +665,7 @@ function applyThemeAndColors() {
   applyPriceAndTimeOptions(latestBar.value?.close);
   if (hasCandles.value) {
     suppressRangeLoad = true;
-    syncSubSeriesData(palette, false);
+    syncSubSeriesData(palette);
     if (prevRange) {
       chart.timeScale().setVisibleLogicalRange(prevRange);
     }
@@ -657,6 +745,7 @@ function clearDisplayedData() {
   macdHistSeries?.setData([]);
   macdDifSeries?.setData([]);
   macdDeaSeries?.setData([]);
+  importedLayer?.resetRenderer();
 }
 
 async function loadOlderCandles() {
@@ -735,7 +824,8 @@ async function loadOlderCandles() {
       })),
     );
     syncMaSeriesData(false);
-    syncSubSeriesData(palette, false);
+    syncSubSeriesData(palette);
+    renderImportedIndicator();
 
     if (prevRange) {
       chart.timeScale().setVisibleLogicalRange({
@@ -769,6 +859,7 @@ async function loadCandles(isSeriesSwitch: boolean, forceRefresh = false, forceR
     hoveredMacd.value = null;
     reachedEarliest.value = false;
     offlineStoppedAtTime = null;
+    importedLayer?.resetRenderer();
   }
   if (isSeriesSwitch || forceRefresh) {
     errorMsg.value = '';
@@ -825,7 +916,8 @@ async function loadCandles(isSeriesSwitch: boolean, forceRefresh = false, forceR
       })),
     );
     syncMaSeriesData(false);
-    syncSubSeriesData(palette, false);
+    syncSubSeriesData(palette);
+    renderImportedIndicator();
 
     if (sortedCandles.length > 0) {
       if (isSeriesSwitch || !prevRange) {
@@ -950,7 +1042,7 @@ function applyLiveTick(price: number, atMs: number) {
 
   const prevMacdCount = macdPoints.length;
   recomputeMacdCache();
-  if (prefs.subIndicator === 'MACD' && macdPoints.length > 0 && macdHistSeries && macdDifSeries && macdDeaSeries) {
+  if (macdPoints.length > 0 && macdHistSeries && macdDifSeries && macdDeaSeries) {
     if (prevMacdCount === 0) {
       macdHistSeries.setData(
         macdPoints.map((pt) => ({
@@ -976,6 +1068,7 @@ function applyLiveTick(price: number, atMs: number) {
       macdDeaSeries.update({ time: pt.time as UTCTimestamp, value: pt.dea });
     }
   }
+  renderImportedIndicator();
 }
 
 watch(
@@ -1066,17 +1159,18 @@ watch([() => prefs.resolvedTheme, () => prefs.colorScheme], () => {
 });
 
 watch(
-  () => prefs.subIndicator,
+  () => prefs.subIndicators,
   () => {
     if (!chart) return;
     const prevRange = hasCandles.value ? chart.timeScale().getVisibleLogicalRange() : null;
     suppressRangeLoad = true;
-    syncSubSeriesData(currentPalette(), true);
+    syncSubSeriesData(currentPalette());
     if (prevRange) {
       chart.timeScale().setVisibleLogicalRange(prevRange);
     }
     releaseRangeSuppressionAndRecheck(requestSeq, currentSeriesKey);
   },
+  { deep: true },
 );
 
 watch(
@@ -1095,6 +1189,17 @@ watch(
   { deep: true },
 );
 
+watch(
+  activeImportedRecord,
+  (record) => {
+    applyActiveImportedRecord(record);
+    if (chart) {
+      renderImportedIndicator();
+    }
+  },
+  { immediate: true },
+);
+
 onMounted(() => {
   initChart();
   if (sortedCandles.length > 0 && chart && candleSeries) {
@@ -1111,7 +1216,8 @@ onMounted(() => {
     );
     recomputeMaCache();
     syncMaSeriesData(true);
-    syncSubSeriesData(currentPalette(), true);
+    syncSubSeriesData(currentPalette());
+    renderImportedIndicator();
     chart.timeScale().setVisibleLogicalRange({
       from: Math.max(0, sortedCandles.length - 140),
       to: sortedCandles.length + 4,
@@ -1128,6 +1234,9 @@ onBeforeUnmount(() => {
   clearRolloverTimer();
   resizeObserver?.disconnect();
   resizeObserver = null;
+  importedLayer?.dispose();
+  importedLayer = null;
+  importedLayerReady = false;
   if (chart) {
     chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleLogicalRangeChange);
     chart.unsubscribeCrosshairMove(handleCrosshairMove);
@@ -1135,6 +1244,9 @@ onBeforeUnmount(() => {
     chart = null;
   }
   candleSeries = null;
+  volumePane = null;
+  macdPane = null;
+  appliedSubPaneLayoutKey = '';
   volumeSeries = null;
   macdHistSeries = null;
   macdDifSeries = null;
@@ -1325,6 +1437,118 @@ function handleRetry() {
           <div v-else class="ma-pop-limit dim">已达上限（最多 {{ MAX_MA_LINES }} 条均线）</div>
         </div>
       </n-popover>
+
+      <n-popover
+        v-model:show="formulaPopoverOpen"
+        trigger="click"
+        placement="bottom-end"
+        :show-arrow="false"
+      >
+        <template #trigger>
+          <button
+            type="button"
+            class="ma-config-btn"
+            :class="{
+              open: formulaPopoverOpen,
+              'has-error': Boolean(formulaRuntimeError || formulaImportError),
+            }"
+            :title="
+              formulaRuntimeError ||
+              formulaImportError ||
+              '导入 Agent 生成的 JSON 指标文件，在本地计算并绘制到主图'
+            "
+            aria-label="主图公式"
+          >
+            <AlertTriangle
+              v-if="formulaRuntimeError || formulaImportError"
+              :size="11"
+              aria-hidden="true"
+            />
+            <Activity v-else :size="11" aria-hidden="true" />
+            <span>主图公式</span>
+            <span v-if="activeImportedRecord" class="formula-active-name">
+              {{ activeImportedRecord.title }}
+            </span>
+            <span v-else class="ma-count">未启用</span>
+          </button>
+        </template>
+
+        <div class="formula-popover" @keydown.escape.stop="formulaPopoverOpen = false">
+          <div class="ma-pop-head">
+            <div class="ma-pop-title">
+              <b>主图公式</b>
+              <span class="count-pill mono">{{ importedIndicators.records.length }}</span>
+            </div>
+            <button
+              v-if="activeImportedRecord"
+              type="button"
+              class="ui-link dim ma-reset-btn"
+              title="停用导入公式，恢复默认 K 线"
+              @click="deactivateImportedIndicator"
+            >
+              恢复默认
+            </button>
+          </div>
+
+          <p class="formula-hint dim">
+            导入 Agent 生成的 JSON 指标文件；App 本地计算并绘制到主图，不执行脚本。
+          </p>
+
+          <div v-if="importedIndicators.records.length > 0" class="formula-list">
+            <div
+              v-for="record in importedIndicators.records"
+              :key="record.id"
+              class="formula-row"
+              :class="{ active: record.id === importedIndicators.activeId }"
+            >
+              <button
+                type="button"
+                class="formula-select"
+                :title="record.fileName"
+                @click="activateImportedIndicator(record.id)"
+              >
+                <span class="formula-dot" aria-hidden="true" />
+                <span class="formula-info">
+                  <b>{{ record.title }}</b>
+                  <small>{{ record.fileName }}</small>
+                </span>
+              </button>
+              <button
+                type="button"
+                class="ma-icon-btn danger-hover"
+                title="删除已导入指标"
+                aria-label="删除已导入指标"
+                @click="removeImportedIndicator(record.id)"
+              >
+                <Trash2 :size="12" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+          <div v-else class="ma-pop-empty dim">尚未导入指标文件</div>
+
+          <div class="formula-actions">
+            <button
+              type="button"
+              class="ui-btn strong formula-import-btn"
+              @click="openIndicatorFilePicker"
+            >
+              <Plus :size="12" aria-hidden="true" />
+              <span>导入 JSON</span>
+            </button>
+            <span class="formula-scope dim">仅主图叠加</span>
+          </div>
+          <div v-if="formulaImportError" class="formula-error">{{ formulaImportError }}</div>
+          <div v-if="formulaRuntimeError" class="formula-error">{{ formulaRuntimeError }}</div>
+        </div>
+      </n-popover>
+
+      <input
+        ref="formulaFileInputRef"
+        class="formula-file-input"
+        type="file"
+        accept=".json,application/json"
+        @change="handleFormulaFileChange"
+      />
     </div>
 
     <div v-show="hasCandles || loading" class="chart-stage">
@@ -1341,18 +1565,26 @@ function handleRetry() {
 
     <div v-if="hasCandles || loading" class="sub-pane-bar">
       <div class="sub-pane-left">
-        <SegmentedControl
-          :model-value="prefs.subIndicator"
-          :options="SUB_OPTIONS"
-          label="副图指标"
-          small
-          @update:model-value="prefs.setSubIndicator"
-        />
+        <div class="indicator-picker" role="group" aria-label="副图指标（可多选）">
+          <button
+            v-for="opt in SUB_OPTIONS"
+            :key="opt.value"
+            type="button"
+            class="indicator-toggle"
+            :class="{ active: prefs.subIndicators.includes(opt.value) }"
+            :aria-pressed="prefs.subIndicators.includes(opt.value)"
+            :title="`${prefs.subIndicators.includes(opt.value) ? '隐藏' : '显示'}${opt.label}副图`"
+            @click="prefs.toggleSubIndicator(opt.value)"
+          >
+            <component :is="opt.icon" :size="12" aria-hidden="true" />
+            <span>{{ opt.label }}</span>
+          </button>
+        </div>
         <div class="sub-readout mono sub">
-          <template v-if="prefs.subIndicator === 'VOL'">
-            <span>VOL <b>{{ displayBar ? formatVol(displayBar.volume) : '—' }}</b></span>
-          </template>
-          <template v-else>
+          <span v-if="prefs.subIndicators.includes('VOL')" class="sub-readout-item">
+            VOL <b>{{ displayBar ? formatVol(displayBar.volume) : '—' }}</b>
+          </span>
+          <span v-if="prefs.subIndicators.includes('MACD')" class="sub-readout-group">
             <span class="sub-name">MACD(12,26,9)</span>
             <template v-if="displayMacd">
               <span>
@@ -1374,7 +1606,8 @@ function handleRetry() {
               <span>HIST <b class="dim">—</b></span>
             </template>
             <span v-else class="dim">K 线不足，暂无法计算 MACD</span>
-          </template>
+          </span>
+          <span v-if="prefs.subIndicators.length === 0" class="dim">未显示副图指标</span>
         </div>
       </div>
 
@@ -1507,6 +1740,7 @@ function handleRetry() {
   flex-wrap: wrap;
   gap: 4px 10px;
   min-width: 0;
+  flex: 1 1 auto;
 }
 
 .ma-chip {
@@ -1561,6 +1795,19 @@ function handleRetry() {
 .ma-config-btn.open {
   background: var(--bg-row-chosen);
   color: var(--text-light);
+}
+
+.ma-config-btn.has-error {
+  color: var(--danger);
+}
+
+.formula-active-name {
+  max-width: 126px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-light);
+  font-weight: 600;
 }
 
 .ma-count {
@@ -1687,6 +1934,132 @@ function handleRetry() {
   font-size: 11px;
 }
 
+.formula-popover {
+  width: 322px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.formula-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.formula-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.formula-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid var(--border-edge);
+  border-radius: var(--radius-ui);
+  background: var(--bg-elevated);
+  padding: 1px 3px 1px 0;
+}
+
+.formula-row.active {
+  border-color: var(--gold);
+  background: var(--bg-row-chosen);
+}
+
+.formula-select {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: var(--radius-ui);
+  background: transparent;
+  color: var(--text-dim);
+  text-align: left;
+}
+
+.formula-select:hover {
+  color: var(--text-light);
+}
+
+.formula-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  border: 1px solid var(--text-muted);
+  background: transparent;
+}
+
+.formula-row.active .formula-dot {
+  border-color: var(--gold);
+  background: var(--gold);
+}
+
+.formula-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.formula-info b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-light);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.formula-info small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 10.5px;
+}
+
+.formula-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-edge);
+}
+
+.formula-import-btn {
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+
+.formula-scope {
+  font-size: 11px;
+}
+
+.formula-file-input {
+  display: none;
+}
+
+.formula-error {
+  max-height: 120px;
+  overflow: auto;
+  padding: 6px 7px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius-ui);
+  background: var(--bg-elevated);
+  color: var(--danger);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .chart-stage {
   position: relative;
   width: 100%;
@@ -1729,6 +2102,43 @@ function handleRetry() {
   gap: 10px;
 }
 
+.indicator-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-ui);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-edge);
+}
+
+.indicator-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.indicator-toggle:hover:not(.active) {
+  color: var(--text-light);
+}
+
+.indicator-toggle.active {
+  background: var(--bg-card);
+  border-color: var(--border-ctrl);
+  color: var(--text-light);
+  font-weight: 600;
+}
+
 .sub-pane-status {
   display: inline-flex;
   align-items: center;
@@ -1747,6 +2157,14 @@ function handleRetry() {
   flex-wrap: wrap;
   gap: 12px;
   font-size: 11.5px;
+}
+
+.sub-readout-item,
+.sub-readout-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
 }
 
 .sub-name {
