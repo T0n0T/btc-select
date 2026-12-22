@@ -220,9 +220,9 @@ async function handleStartEvaluation(): Promise<void> {
     evaluationRequestId.value = '';
     store.setFeedback(
       result.diagnostic
-        ? `验收 ${result.evaluation_id} 已提交（诊断复评，区间曾被使用）`
-        : `验收 ${result.evaluation_id} 已提交，结果需人工审核后手动启用`,
-      result.diagnostic ? 'warning' : 'success',
+        ? `验收 ${result.evaluation_id} 已提交（同区间历史已评估，结束后仍将登记入模型列表并标记为探索性）`
+        : `验收 ${result.evaluation_id} 已提交，结束后将登记入模型列表供手动启用`,
+      'success',
     );
     emit('changed');
   } catch (err) {
@@ -355,9 +355,14 @@ async function handleStartEvaluation(): Promise<void> {
           </button>
         </template>
         <div class="confirm-text">
-          将冻结当前配置与模型摘要，并读取封存集评估 {{ run.run_id }}
-          。同一候选重复提交同一请求会返回已有结果；若封存区间此前已使用，仅生成诊断复评。
-          验收通过后仍需在模型版本列表中人工启用。
+          将冻结当前配置与模型摘要并评分封存集，完成后登记到左侧「模型版本」列表（不会自动启用）。
+          <template v-if="study.holdout_status !== 'unused'">
+            <br />
+            <span class="gold">
+              提示：同区间历史已评估
+              {{ study.holdout_info?.count ?? '若干' }} 次<template v-if="study.holdout_info?.sources?.length">（{{ study.holdout_info.sources.slice(0, 3).join('、') }}）</template>，本次结果仍会正常入库，但将标记为「探索性」，请结合新行情前瞻观察。
+            </span>
+          </template>
         </div>
       </n-popconfirm>
     </div>
@@ -372,7 +377,9 @@ async function handleStartEvaluation(): Promise<void> {
       <span>
         验收已登记：<b class="mono">{{ lastEvaluation.evaluation_id }}</b>
         （{{ evaluationStatusDisplay(lastEvaluation.status).label }}）
-        <span v-if="lastEvaluation.diagnostic" class="gold">诊断复评：封存区间此前已使用</span>
+        <span v-if="lastEvaluation.diagnostic" class="gold">
+          已标记为探索性回测（同区间历史曾评估），结束后仍登记入模型列表
+        </span>
       </span>
     </div>
 
@@ -415,8 +422,14 @@ async function handleStartEvaluation(): Promise<void> {
               {{ evaluationStatusDisplay(item.status).label }}
             </span>
             <b class="mono">{{ item.evaluation_id }}</b>
-            <span v-if="item.diagnostic" class="status-tag gold">诊断复评</span>
-            <span v-else class="status-tag sky">独立验收</span>
+            <span
+              v-if="item.diagnostic"
+              class="status-tag gold"
+              :title="item.overlap_sources?.length ? `同区间历史来源：${item.overlap_sources.join('、')}` : '同区间此前已被评估过，属探索性回测'"
+            >
+              探索性<template v-if="item.overlap_count"> · 历史 {{ item.overlap_count }} 次</template>
+            </span>
+            <span v-else class="status-tag sky">首次评估</span>
             <span v-if="item.version" class="sub mono">模型 {{ item.version }}</span>
           </div>
           <p v-if="item.message" class="sub">{{ item.message }}</p>

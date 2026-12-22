@@ -8,6 +8,8 @@ import type {
 
 export type LabelModeChoice = 'strategy_default' | LabelKind;
 export type FeatureSelectionMode = 'auto_ablation' | 'whitelist' | 'all';
+export type SearchModeChoice = 'auto' | 'fixed';
+export const TRAIN_WINDOWS = ['1y', '2y', '3y', 'full'] as const;
 
 export interface TrainingOptionsForm {
   labelMode: LabelModeChoice;
@@ -19,6 +21,9 @@ export interface TrainingOptionsForm {
   featureMode: FeatureSelectionMode;
   whitelist: string[];
   ablateWithinWhitelist: boolean;
+  windows: string[];
+  searchMode: SearchModeChoice;
+  strategyParamOverrides: Record<string, string>;
 }
 
 export interface FeatureGroupBucket {
@@ -49,6 +54,9 @@ export function createDefaultTrainingOptionsForm(): TrainingOptionsForm {
     featureMode: 'auto_ablation',
     whitelist: [],
     ablateWithinWhitelist: false,
+    windows: [...TRAIN_WINDOWS],
+    searchMode: 'auto',
+    strategyParamOverrides: {},
   };
 }
 
@@ -100,6 +108,12 @@ export function syncDefaultsFromStrategyMeta(
     const nonCzsc = meta.features.filter((item) => !item.is_czsc).map((item) => item.name);
     form.whitelist = nonCzsc.length > 0 ? nonCzsc : meta.features.map((item) => item.name);
   }
+  const validParamKeys = new Set(Object.keys(meta.params ?? {}));
+  const nextOverrides: Record<string, string> = {};
+  for (const [key, val] of Object.entries(form.strategyParamOverrides)) {
+    if (validParamKeys.has(key)) nextOverrides[key] = val;
+  }
+  form.strategyParamOverrides = nextOverrides;
 }
 
 function isFiniteInRange(value: number, min: number, max: number): boolean {
@@ -174,7 +188,18 @@ export function summarizeTrainingOptions(
     featurePart = '特征：全部特征';
   }
 
-  return `${labelPart} · ${featurePart} · 搜参/早停：自动`;
+  const winPart =
+    form.windows.length > 0 && form.windows.length < TRAIN_WINDOWS.length
+      ? ` · 窗口：${form.windows.join('/')}`
+      : '';
+  const searchPart = form.searchMode === 'fixed' ? '搜参：关闭(固定)' : '搜参/早停：自动';
+  const paramOverrides = Object.entries(form.strategyParamOverrides).filter(([, v]) => v.trim() !== '');
+  const paramPart =
+    paramOverrides.length > 0
+      ? ` · 参数：${paramOverrides.map(([k, v]) => `${k}=${v.trim()}`).join(',')}`
+      : '';
+
+  return `${labelPart} · ${featurePart}${winPart}${paramPart} · ${searchPart}`;
 }
 
 export function validateAndBuildTrainOptions(
@@ -240,6 +265,36 @@ export function validateAndBuildTrainOptions(
     };
   } else {
     options.features = { czsc: true };
+  }
+
+  const orderedWindows = TRAIN_WINDOWS.filter((w) => form.windows.includes(w));
+  if (orderedWindows.length === 0) {
+    return { ok: false, error: '至少需要选择 1 个训练窗口（1y / 2y / 3y / full）' };
+  }
+  if (orderedWindows.length < TRAIN_WINDOWS.length) {
+    options.windows = [...orderedWindows];
+  }
+
+  if (form.searchMode === 'fixed') {
+    options.search = { strategy_trials: 0, xgb_trials: { B: 0, S: 0 } };
+  }
+
+  const overrides: Record<string, number> = {};
+  for (const [key, raw] of Object.entries(form.strategyParamOverrides)) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const num = Number(trimmed);
+    if (!Number.isInteger(num)) {
+      return { ok: false, error: `策略参数 ${key} 必须是整数` };
+    }
+    const metaParam = meta?.params?.[key];
+    if (metaParam && (num < metaParam.low || num > metaParam.high)) {
+      return { ok: false, error: `策略参数 ${key} 必须在 ${metaParam.low} 到 ${metaParam.high} 之间` };
+    }
+    overrides[key] = num;
+  }
+  if (Object.keys(overrides).length > 0) {
+    options.strategy_params = overrides;
   }
 
   return { ok: true, options };

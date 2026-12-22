@@ -79,16 +79,33 @@ def record_previous(db, symbol, version, report):
     )
 
 
-def holdout_status(db, symbol, start_ms, end_ms, exclude=None):
+def holdout_summary(db, symbol, start_ms, end_ms, exclude=None):
     rows = db.execute(
-        """SELECT start_ms FROM holdout_usage WHERE symbol=? AND id<>?
+        """SELECT id,start_ms,payload FROM holdout_usage WHERE symbol=? AND id<>?
            AND (study_id IS NULL OR json_extract(payload,'$.holdout_used')=1)
-           AND (start_ms IS NULL OR (start_ms<? AND end_ms>?))""",
+           AND (start_ms IS NULL OR (start_ms<? AND end_ms>?))
+           ORDER BY rowid DESC""",
         (symbol, exclude or "", end_ms, start_ms),
     ).fetchall()
-    if any(row[0] is not None for row in rows):
-        return "overlap"
-    return "unknown" if rows else "unused"
+    if not rows:
+        return {"status": "unused", "count": 0, "sources": []}
+    sources = []
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            payload = {}
+        label = payload.get("version") or row["id"]
+        if isinstance(label, str) and label and label not in sources:
+            sources.append(label)
+        if len(sources) >= 5:
+            break
+    status = "overlap" if any(row["start_ms"] is not None for row in rows) else "unknown"
+    return {"status": status, "count": len(rows), "sources": sources}
+
+
+def holdout_status(db, symbol, start_ms, end_ms, exclude=None):
+    return holdout_summary(db, symbol, start_ms, end_ms, exclude=exclude)["status"]
 
 
 class ResearchStore:

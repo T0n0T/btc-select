@@ -394,6 +394,70 @@ function anyDirectionPassedAtThreshold(model: ModelInfo | null, tier: number): b
   return Boolean(b?.passed || s?.passed);
 }
 
+const showEmptySide = ref(false);
+
+const sideHasAnySample = (side: 'B' | 'S'): boolean => {
+  const m = report.value?.metrics;
+  if (!m) return true;
+  return TIERS.some((t) => {
+    const row = m[side]?.[String(t)];
+    return Boolean(row && (row.total > 0 || (row.rolling_total ?? 0) > 0 || row.passed));
+  });
+};
+
+const activeSides = computed<('B' | 'S')[]>(() => {
+  const hasB = sideHasAnySample('B');
+  const hasS = sideHasAnySample('S');
+  if (showEmptySide.value || (hasB && hasS) || (!hasB && !hasS)) return ['B', 'S'];
+  return hasB ? ['B'] : ['S'];
+});
+
+const hiddenEmptySide = computed<'B' | 'S' | null>(() => {
+  if (showEmptySide.value) return null;
+  const hasB = sideHasAnySample('B');
+  const hasS = sideHasAnySample('S');
+  if (hasB && !hasS) return 'S';
+  if (hasS && !hasB) return 'B';
+  return null;
+});
+
+function tierOptionLabel(model: ModelInfo | null, tier: TierValue): string {
+  if (!model) return `${tier}%`;
+  const bPass = Boolean(getTierMetric(model, 'B', tier)?.passed);
+  const sPass = Boolean(getTierMetric(model, 'S', tier)?.passed);
+  if (bPass && sPass) return `${tier}%（B/S 通过）`;
+  if (bPass) return `${tier}%（B 通过）`;
+  if (sPass) return `${tier}%（S 通过）`;
+  return `${tier}%`;
+}
+
+function modelConfigMeta(rep: ModelReport | null): {
+  windows: string;
+  czsc: string;
+  featureCount: number;
+  features: string[];
+  paramsText: string;
+} | null {
+  if (!rep) return null;
+  const sideWin = (s: 'B' | 'S') => rep.sides?.[s]?.chosen_window || '—';
+  const windows = `B: ${sideWin('B')} / S: ${sideWin('S')}`;
+  const czsc = rep.use_czsc === true ? '启用' : rep.use_czsc === false ? '关闭' : '自动';
+  const features = rep.feature_columns ?? [];
+  const paramEntries = Object.entries(rep.params ?? {});
+  const paramsText =
+    paramEntries.length > 0 ? paramEntries.map(([k, v]) => `${k}=${v}`).join(' · ') : '默认';
+  return { windows, czsc, featureCount: features.length, features, paramsText };
+}
+
+const inspectedConfigMeta = computed(() => modelConfigMeta(report.value));
+
+function modelPassedTiersSummary(model: ModelInfo): string {
+  const src = metrics.value[model.version];
+  if (!src) return '';
+  const passed = TIERS.filter((t) => src.B?.[String(t)]?.passed || src.S?.[String(t)]?.passed);
+  return passed.length > 0 ? `通过档位 ${passed.map((t) => `${t}%`).join('/')}` : '';
+}
+
 function formatVersionSummary(model: ModelInfo): string {
   const t = store.threshold;
   const b = metrics.value[model.version]?.B?.[String(t)];
@@ -405,7 +469,8 @@ function formatVersionSummary(model: ModelInfo): string {
     if (m.total < minAlerts) return `${name} ${m.total}次`;
     return `${name} 未达(${m.hits}/${m.total})`;
   };
-  return `${fmtSide('B', b)} · ${fmtSide('S', s)}`;
+  const extra = modelPassedTiersSummary(model);
+  return `${fmtSide('B', b)} · ${fmtSide('S', s)}${extra ? ` · ${extra}` : ''}`;
 }
 
 const nextEvalText = computed(() => {
@@ -424,7 +489,7 @@ async function handleStartTrain() {
   await store.startTrain(
     currentSymbol.value,
     store.selectedStrategy,
-    store.trainTrials,
+    optionsForm.searchMode === 'fixed' ? Math.max(1, store.trainTrials || 1) : store.trainTrials,
     store.trainThreads,
     built.options,
   );
@@ -637,14 +702,17 @@ async function handleCancelTrain(): Promise<void> {
             @click="inspectedVersion = m.version"
           >
             <div class="version-top">
-              <b class="mono">{{ m.version }}</b>
-              <span v-if="m.active" class="status-tag ok">已启用</span>
-              <span v-else-if="m.pending" class="status-tag gold">待接管</span>
-              <span v-else class="status-tag sky">待审核</span>
+              <b class="mono version-name" :title="m.version">{{ m.version }}</b>
+              <span v-if="m.active" class="status-tag ok version-badge">已启用</span>
+              <span v-else-if="m.pending" class="status-tag gold version-badge">待接管</span>
+              <span v-else class="status-tag sky version-badge">待审核</span>
             </div>
             <div class="version-sub dim mono">
-              <span>{{ m.strategy }}</span>
-              <span>{{ formatBeijingTime(m.created, 'MM/DD HH:mm') }}</span>
+              <span class="version-strategy">
+                {{ m.strategy }}
+                <span v-if="m.version.startsWith('eval_')" class="status-tag dim" style="margin-left: 3px; padding: 0 4px; font-size: 9.5px">研究</span>
+              </span>
+              <span class="version-time">{{ formatBeijingTime(m.created, 'MM/DD HH:mm') }}</span>
             </div>
             <div v-if="metrics[m.version]" class="version-metric dim mono">
               {{ store.threshold }}%: {{ formatVersionSummary(m) }}
@@ -678,7 +746,14 @@ async function handleCancelTrain(): Promise<void> {
               <TrainingHistory v-model="store.trainHistoryDays" @update:model-value="store.saveTrainPrefs" />
             </div>
 
-            <label class="field-inline" title="自动化搜索最大试验上限；收敛后自动早停">
+            <label
+              class="field-inline"
+              :title="
+                optionsForm.searchMode === 'fixed'
+                  ? '已在「训练选项 → 精确复现」中关闭搜索（0 次试验）'
+                  : '自动化搜索最大试验上限；收敛后自动早停'
+              "
+            >
               <span class="sub">试验上限</span>
               <n-input-number
                 v-model:value="store.trainTrials"
@@ -686,6 +761,7 @@ async function handleCancelTrain(): Promise<void> {
                 :min="1"
                 :max="500"
                 :step="5"
+                :disabled="optionsForm.searchMode === 'fixed'"
                 style="width: 78px"
                 @update:value="store.saveTrainPrefs"
               />
@@ -740,7 +816,7 @@ async function handleCancelTrain(): Promise<void> {
               @click="researchOpen = true"
             >
               <FlaskConical :size="12" aria-hidden="true" />
-              <span>研究 / 授权</span>
+              <span>研究工作台</span>
             </button>
             <input
               ref="fileInputRef"
@@ -766,7 +842,7 @@ async function handleCancelTrain(): Promise<void> {
                   @click="triggerImportClick"
                 >
                   <Upload :size="12" aria-hidden="true" />
-                  <span>导入 (.py)</span>
+                  <span>导入策略</span>
                 </button>
               </template>
               <span v-if="pendingStrategyOverwrite">
@@ -1212,7 +1288,9 @@ async function handleCancelTrain(): Promise<void> {
                   aria-label="全局提醒门槛"
                   @change="handleThresholdChange"
                 >
-                  <option v-for="tier in TIERS" :key="tier" :value="tier">{{ tier }}%</option>
+                  <option v-for="tier in TIERS" :key="tier" :value="tier">
+                    {{ tierOptionLabel(inspectedModel, tier) }}
+                  </option>
                 </select>
               </label>
 
@@ -1357,6 +1435,37 @@ async function handleCancelTrain(): Promise<void> {
             </div>
           </div>
 
+          <details v-if="inspectedConfigMeta" class="model-config-details">
+            <summary class="sub">
+              模型配置摘要 · {{ inspectedModel.strategy }} · {{ inspectedConfigMeta.windows }} · CZSC {{ inspectedConfigMeta.czsc }}
+              <template v-if="inspectedConfigMeta.featureCount">
+                · {{ inspectedConfigMeta.featureCount }} 维特征
+              </template>
+            </summary>
+            <div class="model-config-body mono">
+              <div><span class="dim">策略参数：</span>{{ inspectedConfigMeta.paramsText }}</div>
+              <div v-if="inspectedConfigMeta.features.length > 0" class="model-config-feats">
+                <span class="dim">特征清单：</span>
+                <span>{{ inspectedConfigMeta.features.join(', ') }}</span>
+              </div>
+            </div>
+          </details>
+
+          <div v-if="hiddenEmptySide" class="single-side-strip sub">
+            <span>
+              单方向模型：<b>{{ hiddenEmptySide === 'S' ? 'S 转跌' : 'B 转涨' }}</b> 在全部档位均无样本（0 / 0），已默认折叠。
+            </span>
+            <button type="button" class="ui-link" @click="showEmptySide = true">
+              显示无信号方向
+            </button>
+          </div>
+          <div v-else-if="showEmptySide && (!sideHasAnySample('B') || !sideHasAnySample('S'))" class="single-side-strip sub">
+            <span>当前正在显示无信号方向。</span>
+            <button type="button" class="ui-link" @click="showEmptySide = false">
+              重新折叠
+            </button>
+          </div>
+
           <div class="flat-table-frame">
             <div class="table-scroll">
               <table class="data-table flat-table">
@@ -1376,11 +1485,11 @@ async function handleCancelTrain(): Promise<void> {
                 <tbody>
                   <template v-for="tier in displayedTiers" :key="tier">
                     <tr
-                      v-for="(side, idx) in (['B', 'S'] as const)"
+                      v-for="(side, idx) in activeSides"
                       :key="`${tier}-${side}`"
                       :class="{ chosen: tier === store.threshold }"
                     >
-                      <td v-if="idx === 0" :rowspan="2" style="vertical-align: middle">
+                      <td v-if="idx === 0" :rowspan="activeSides.length" style="vertical-align: middle">
                         <b>{{ tier }}%</b>
                         <span
                           v-if="tier === store.threshold"
@@ -1633,6 +1742,20 @@ async function handleCancelTrain(): Promise<void> {
   justify-content: space-between;
   gap: 6px;
   font-size: 12px;
+  min-width: 0;
+}
+
+.version-name {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.version-badge {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .version-sub {
@@ -1641,6 +1764,52 @@ async function handleCancelTrain(): Promise<void> {
   justify-content: space-between;
   gap: 6px;
   font-size: 10.5px;
+  min-width: 0;
+}
+
+.version-strategy {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.version-time {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.model-config-details {
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-edge);
+  border-radius: var(--radius-ui);
+  background: var(--bg-bar);
+}
+
+.model-config-details summary {
+  cursor: pointer;
+  font-size: 11.5px;
+}
+
+.model-config-body {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  word-break: break-word;
+}
+
+.single-side-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+  font-size: 11.5px;
 }
 
 .version-metric {

@@ -136,4 +136,20 @@ test('formatLabelSummary and summarizeTrainingOptions render readable summaries'
   const summary = summarizeTrainingOptions(form, SAMPLE_META);
   assert.match(summary, /自动消融/);
   assert.match(summary, /搜参\/早停：自动/);
+
+  form.windows = ['2y'];
+  form.searchMode = 'fixed';
+  form.strategyParamOverrides = { dea_rank_max_pct: '25' };
+  const exactRes = validateAndBuildTrainOptions(form, SAMPLE_META);
+  assert.equal(exactRes.ok, true);
+  assert.deepEqual(exactRes.options.windows, ['2y']);
+  assert.deepEqual(exactRes.options.search, { strategy_trials: 0, xgb_trials: { B: 0, S: 0 } });
+  assert.deepEqual(exactRes.options.strategy_params, { dea_rank_max_pct: 25 });
+  assert.match(summarizeTrainingOptions(form, SAMPLE_META), /dea_rank_max_pct=25/);
+
+  form.strategyParamOverrides = { dea_rank_max_pct: '99' };
+  assert.equal(validateAndBuildTrainOptions(form, SAMPLE_META).ok, false);
+  form.strategyParamOverrides = {};
+  form.windows = [];
+  assert.equal(validateAndBuildTrainOptions(form, SAMPLE_META).ok, false);
 });

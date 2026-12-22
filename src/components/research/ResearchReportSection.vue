@@ -28,6 +28,27 @@ const emit = defineEmits<{
 
 const selectionRows = computed(() => selectionEntries(props.report?.selection ?? null));
 
+const shortSelectionRows = computed(() =>
+  selectionRows.value.filter((item) => item.key !== 'feature_columns' && item.value.length <= 100),
+);
+
+const longSelectionRows = computed(() =>
+  selectionRows.value
+    .filter((item) => item.key === 'feature_columns' || item.value.length > 100)
+    .map((item) => {
+      let label = item.key;
+      if (item.key === 'feature_columns') {
+        try {
+          const parsed = JSON.parse(item.value);
+          if (Array.isArray(parsed)) label = `${item.key}（${parsed.length} 项）`;
+        } catch {
+          // keep key label
+        }
+      }
+      return { ...item, label };
+    }),
+);
+
 const pager = computed(() => {
   const total = props.report?.total;
   if (typeof total === 'number' && Number.isFinite(total)) {
@@ -221,12 +242,16 @@ function foldSidesRaw(fold: unknown): unknown {
     <template v-else>
       <div v-if="selectionRows.length > 0" class="subsection">
         <b class="mini-label">选优记录（selection）</b>
-        <div class="kv-grid">
-          <div v-for="item in selectionRows" :key="item.key" class="kv-item">
+        <div v-if="shortSelectionRows.length > 0" class="kv-grid">
+          <div v-for="item in shortSelectionRows" :key="item.key" class="kv-item">
             <span class="kv-key mono">{{ item.key }}</span>
             <span class="kv-value mono">{{ item.value }}</span>
           </div>
         </div>
+        <details v-for="item in longSelectionRows" :key="item.key" class="sub-details kv-long">
+          <summary class="mono">{{ item.label }}</summary>
+          <pre class="details-pre">{{ item.value }}</pre>
+        </details>
       </div>
 
       <div v-if="report.rolling_validation" class="subsection">
@@ -450,6 +475,18 @@ function foldSidesRaw(fold: unknown): unknown {
   font-size: 11.5px;
   color: var(--text-light);
   word-break: break-word;
+}
+
+.kv-long {
+  padding: 5px 8px;
+  border: 1px solid var(--border-edge);
+  border-radius: var(--radius-ui);
+  background: var(--bg-bar);
+}
+
+.kv-long summary {
+  font-size: 11.5px;
+  color: var(--text-dim);
 }
 
 .fold-list {

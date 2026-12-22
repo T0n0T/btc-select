@@ -35,8 +35,16 @@ const runsSectionRef = ref<{
 const statusDisplay = computed(() => studyStatusDisplay(props.study.status));
 const budget = computed(() => budgetRows(props.study.budget, props.study.usage));
 
+const activeTab = ref<'runs' | 'evaluations' | 'grants' | 'budget'>('runs');
+
+const activeGrantCount = computed(() => {
+  const now = store.nowTickMs || Date.now();
+  return props.study.grants.filter((g) => !g.revoked && g.expires_at > now).length;
+});
+
 function openRun(runId: string, createdAt = 0): void {
-  runsSectionRef.value?.selectRunById(runId, createdAt);
+  activeTab.value = 'runs';
+  window.setTimeout(() => runsSectionRef.value?.selectRunById(runId, createdAt), 0);
 }
 
 function riskLinesOf(risks: unknown): string[] {
@@ -118,123 +126,183 @@ function saveBudget(): void {
       </div>
     </div>
 
-    <div v-if="study.holdout_status" class="holdout-strip">
-      <ShieldCheck :size="13" class="gold" aria-hidden="true" />
-      <span>
-        <b>封存状态：</b>{{ holdoutStatusDisplay(study.holdout_status) }}
-      </span>
-      <span class="sub">
-        研究结果仅包含滚动指标。人工发起冻结验收后，仍需在模型版本列表手动启用。
-      </span>
+    <div class="study-tabs" role="tablist" aria-label="研究工作区切换">
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="activeTab === 'runs'"
+        class="study-tab"
+        :class="{ active: activeTab === 'runs' }"
+        @click="activeTab = 'runs'"
+      >
+        <span>实验与对比</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="activeTab === 'evaluations'"
+        class="study-tab"
+        :class="{ active: activeTab === 'evaluations' }"
+        @click="activeTab = 'evaluations'"
+      >
+        <span>封存验收</span>
+        <span class="tab-count mono">{{ study.evaluations.length }}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="activeTab === 'grants'"
+        class="study-tab"
+        :class="{ active: activeTab === 'grants' }"
+        @click="activeTab = 'grants'"
+      >
+        <span>Agent 授权</span>
+        <span class="tab-count mono">{{ activeGrantCount }}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        :aria-selected="activeTab === 'budget'"
+        class="study-tab"
+        :class="{ active: activeTab === 'budget' }"
+        @click="activeTab = 'budget'"
+      >
+        <span>预算与配置</span>
+      </button>
     </div>
 
-    <section class="study-card">
-      <div class="section-head">
-        <b>预算与已消耗</b>
-        <span class="sub mono">线程上限 {{ study.budget.max_threads ?? '—' }}</span>
-        <button v-if="!['closed', 'cleaned'].includes(study.status)" class="ui-link" @click="editBudget">调整预算</button>
+    <div v-if="activeTab === 'budget'" class="tab-pane">
+      <div v-if="study.holdout_status" class="holdout-strip">
+        <ShieldCheck :size="13" class="gold" aria-hidden="true" />
+        <span>
+          <b>封存区间状态：</b>{{ holdoutStatusDisplay(study.holdout_status, study.holdout_info) }}
+        </span>
       </div>
-      <div v-if="budgetOpen">
-        <textarea v-model="budgetJson" class="ui-input mono" rows="8" aria-label="研究总预算 JSON" style="width: 100%" />
-        <button class="ui-btn" :disabled="busy" @click="saveBudget">保存预算</button>
-        <p class="sub">调整总额度不会修改已有实验的单次时限，也不会清零已经消耗的额度。</p>
-      </div>
-      <div class="budget-grid">
-        <div v-for="row in budget" :key="row.key" class="budget-item">
-          <div class="budget-top">
-            <span class="sub">{{ row.label }}</span>
-            <span class="mono">
-              <b>{{ row.usedText }}</b>
-              <span class="dim"> / {{ row.limitText }}</span>
-            </span>
-          </div>
-          <span class="progress-track budget-track">
-            <i
-              class="progress-fill"
-              :class="{ warn: (row.percent ?? 0) >= 80 }"
-              :style="{ width: `${row.percent ?? 0}%` }"
-            />
-          </span>
+
+      <section class="study-card">
+        <div class="section-head">
+          <b>预算与已消耗</b>
+          <span class="sub mono">线程上限 {{ study.budget.max_threads ?? '—' }}</span>
+          <button v-if="!['closed', 'cleaned'].includes(study.status)" class="ui-link" @click="editBudget">调整预算</button>
         </div>
-      </div>
-    </section>
-
-    <ResearchGrantSection :study="study" @changed="emit('changed')" />
-
-    <section class="study-card">
-      <div class="section-head">
-        <b class="actions-row" style="gap: 6px">
-          <Target :size="13" class="gold" aria-hidden="true" />
-          推荐与风险
-        </b>
-        <span class="sub mono">{{ study.recommendations.length }} 条</span>
-      </div>
-      <div v-if="study.recommendations.length === 0" class="sub empty-line">
-        暂无推荐。Agent 可在研究完成后提交候选说明，推荐不会自动改变当前模型。
-      </div>
-      <div v-else class="rec-list">
-        <div v-for="rec in study.recommendations" :key="rec.candidate_id" class="rec-card">
-          <div class="line-between">
-            <div class="actions-row">
-              <b class="mono">{{ rec.candidate_id }}</b>
-              <span class="sub mono">{{ formatBeijingTime(rec.created, 'YYYY-MM-DD HH:mm') }}</span>
+        <div v-if="budgetOpen">
+          <textarea v-model="budgetJson" class="ui-input mono" rows="8" aria-label="研究总预算 JSON" style="width: 100%" />
+          <button class="ui-btn" :disabled="busy" @click="saveBudget">保存预算</button>
+          <p class="sub">调整总额度不会修改已有实验的单次时限，也不会清零已经消耗的额度。</p>
+        </div>
+        <div class="budget-grid">
+          <div v-for="row in budget" :key="row.key" class="budget-item">
+            <div class="budget-top">
+              <span class="sub">{{ row.label }}</span>
+              <span class="mono">
+                <b>{{ row.usedText }}</b>
+                <span class="dim"> / {{ row.limitText }}</span>
+              </span>
             </div>
-            <button
-              type="button"
-              class="ui-link"
-              @click="openRun(rec.candidate_id, rec.created)"
-            >
-              查看候选
-            </button>
-          </div>
-          <p class="rec-summary">{{ rec.summary || '（无说明）' }}</p>
-          <div v-if="riskLinesOf(rec.risks).length > 0" class="risk-block">
-            <span class="sub gold">风险与未解决项</span>
-            <ul>
-              <li v-for="(line, idx) in riskLinesOf(rec.risks)" :key="idx">{{ line }}</li>
-            </ul>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <section class="study-card">
-      <div class="section-head">
-        <b class="actions-row" style="gap: 6px">
-          <ShieldCheck :size="13" aria-hidden="true" />
-          封存验收记录
-        </b>
-        <span class="sub mono">{{ study.evaluations.length }} 条</span>
-      </div>
-      <div v-if="study.evaluations.length === 0" class="sub empty-line">
-        尚未发起冻结验收。在已完成实验的详情中人工发起；验收通过后到「模型版本」列表手动启用。
-      </div>
-      <div v-else class="eval-list">
-        <div v-for="item in study.evaluations" :key="item.evaluation_id" class="eval-row">
-          <div class="actions-row">
-            <span class="status-tag" :class="evaluationStatusDisplay(item.status).tone">
-              {{ evaluationStatusDisplay(item.status).label }}
+            <span class="progress-track budget-track">
+              <i
+                class="progress-fill"
+                :class="{ warn: (row.percent ?? 0) >= 80 }"
+                :style="{ width: `${row.percent ?? 0}%` }"
+              />
             </span>
-            <b class="mono">{{ item.evaluation_id }}</b>
-            <span class="sub mono">候选 {{ item.run_id }}</span>
-            <span v-if="item.diagnostic" class="status-tag gold">诊断复评</span>
-            <span v-else class="status-tag sky">独立验收</span>
-            <span v-if="item.version" class="sub mono">模型版本 {{ item.version }}</span>
-            <button type="button" class="ui-link" @click="openRun(item.run_id)">查看实验</button>
           </div>
-          <button v-if="['failed', 'interrupted'].includes(item.status) && !['closed', 'cleaned'].includes(study.status)" class="ui-link" :disabled="busy" @click="resume(item.evaluation_id, item.run_id)">恢复原冻结验收</button>
-          <ResearchMetricsTable v-if="item.metrics" :metrics="item.metrics" />
-          <p v-if="item.message" class="sub">{{ item.message }}</p>
         </div>
-      </div>
-    </section>
+      </section>
+    </div>
 
-    <ResearchRunsSection
-      ref="runsSectionRef"
-      :study="study"
-      :poll-tick="pollTick"
-      @changed="emit('changed')"
-    />
+    <div v-else-if="activeTab === 'grants'" class="tab-pane">
+      <ResearchGrantSection :study="study" @changed="emit('changed')" />
+    </div>
+
+    <div v-else-if="activeTab === 'evaluations'" class="tab-pane">
+      <div v-if="study.holdout_status" class="holdout-strip">
+        <ShieldCheck :size="13" class="gold" aria-hidden="true" />
+        <span>
+          <b>封存区间状态：</b>{{ holdoutStatusDisplay(study.holdout_status, study.holdout_info) }}
+        </span>
+      </div>
+
+      <section class="study-card">
+        <div class="section-head">
+          <b class="actions-row" style="gap: 6px">
+            <ShieldCheck :size="13" aria-hidden="true" />
+            封存验收记录
+          </b>
+          <span class="sub mono">{{ study.evaluations.length }} 条</span>
+        </div>
+        <div v-if="study.evaluations.length === 0" class="sub empty-line">
+          尚未发起冻结验收。请在「实验与对比」标签页中选择已完成实验并点击「发起冻结验收」；验收通过后会自动登记到左侧「模型版本」列表（仍需手动启用）。
+        </div>
+        <div v-else class="eval-list">
+          <div v-for="item in study.evaluations" :key="item.evaluation_id" class="eval-row">
+            <div class="actions-row">
+              <span class="status-tag" :class="evaluationStatusDisplay(item.status).tone">
+                {{ evaluationStatusDisplay(item.status).label }}
+              </span>
+              <b class="mono">{{ item.evaluation_id }}</b>
+              <span class="sub mono">候选 {{ item.run_id }}</span>
+              <span
+                v-if="item.diagnostic"
+                class="status-tag gold"
+                :title="item.overlap_sources?.length ? `同区间历史来源：${item.overlap_sources.join('、')}` : '同区间此前已被评估过，属探索性回测'"
+              >
+                探索性<template v-if="item.overlap_count"> · 历史 {{ item.overlap_count }} 次</template>
+              </span>
+              <span v-else class="status-tag sky">首次评估</span>
+              <span v-if="item.version" class="sub mono">模型版本 {{ item.version }}</span>
+              <button type="button" class="ui-link" @click="openRun(item.run_id)">查看实验</button>
+            </div>
+            <button v-if="['failed', 'interrupted'].includes(item.status) && !['closed', 'cleaned'].includes(study.status)" class="ui-link" :disabled="busy" @click="resume(item.evaluation_id, item.run_id)">恢复原冻结验收</button>
+            <ResearchMetricsTable v-if="item.metrics" :metrics="item.metrics" />
+            <p v-if="item.message" class="sub">{{ item.message }}</p>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div v-show="activeTab === 'runs'" class="tab-pane">
+      <section v-if="study.recommendations.length > 0" class="study-card">
+        <div class="section-head">
+          <b class="actions-row" style="gap: 6px">
+            <Target :size="13" class="gold" aria-hidden="true" />
+            推荐与风险
+          </b>
+          <span class="sub mono">{{ study.recommendations.length }} 条</span>
+        </div>
+        <div class="rec-list">
+          <div v-for="rec in study.recommendations" :key="rec.candidate_id" class="rec-card">
+            <div class="line-between">
+              <div class="actions-row">
+                <b class="mono">{{ rec.candidate_id }}</b>
+                <span class="sub mono">{{ formatBeijingTime(rec.created, 'YYYY-MM-DD HH:mm') }}</span>
+              </div>
+              <button
+                type="button"
+                class="ui-link"
+                @click="openRun(rec.candidate_id, rec.created)"
+              >
+                查看候选
+              </button>
+            </div>
+            <p class="rec-summary">{{ rec.summary || '（无说明）' }}</p>
+            <div v-if="riskLinesOf(rec.risks).length > 0" class="risk-block">
+              <span class="sub gold">风险与未解决项</span>
+              <ul>
+                <li v-for="(line, idx) in riskLinesOf(rec.risks)" :key="idx">{{ line }}</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <ResearchRunsSection
+        ref="runsSectionRef"
+        :study="study"
+        :poll-tick="pollTick"
+        @changed="emit('changed')"
+      />
+    </div>
   </div>
 </template>
 
@@ -276,6 +344,52 @@ function saveBudget(): void {
   flex-wrap: wrap;
   gap: 4px 14px;
   font-size: 11.5px;
+}
+
+.study-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--border-edge);
+  padding-bottom: 0;
+  flex-wrap: wrap;
+}
+
+.study-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--text-dim);
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  border-radius: var(--radius-ui) var(--radius-ui) 0 0;
+}
+
+.study-tab:hover {
+  color: var(--text-light);
+  background: var(--bg-row-hover);
+}
+
+.study-tab.active {
+  color: var(--text-light);
+  font-weight: 600;
+  border-bottom-color: var(--cta-bg);
+}
+
+.tab-count {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.tab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .holdout-strip {

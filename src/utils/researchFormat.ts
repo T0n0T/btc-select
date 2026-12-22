@@ -281,9 +281,24 @@ export function budgetRows(
   ];
 }
 
-export function holdoutStatusDisplay(status: string): string {
-  return ({ unused: '尚无使用记录', overlap: '与已使用区间重叠，仅可诊断复评',
-    unknown: '旧模型使用历史不明，仅可诊断复评' } as Record<string, string>)[status] ?? status;
+export function holdoutStatusDisplay(
+  status: string,
+  info?: { count?: number; sources?: string[] },
+): string {
+  if (status === 'unused') return '尚无历史评估记录（首次评估）';
+  if (status === 'overlap') {
+    const countText =
+      info && typeof info.count === 'number' && info.count > 0
+        ? `同区间历史已评估 ${info.count} 次`
+        : '与已使用区间重叠';
+    const sourceText =
+      info?.sources && info.sources.length > 0 ? `（${info.sources.slice(0, 3).join('、')}）` : '';
+    return `${countText}${sourceText} · 验收仍会登记入模型列表（标记为探索性）`;
+  }
+  if (status === 'unknown') {
+    return '存在日期不明的旧模型记录 · 验收仍会登记入模型列表（标记为探索性）';
+  }
+  return status;
 }
 
 export function buildAgentLaunchPrompt(

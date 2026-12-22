@@ -514,15 +514,24 @@ test('display and lookup helpers handle risks, selection entries, recommendation
 });
 
 test('acceptance results survive normalization and unfinished runs do not poll missing reports', () => {
-  const study = normalizeStudyListResponse({ items: [{ study_id: 's1', evaluations: [
+  const study = normalizeStudyListResponse({ items: [{ study_id: 's1', holdout_info: {
+    status: 'overlap', count: 2, sources: ['Primary_R4', 'eval_abc'],
+  }, evaluations: [
     { evaluation_id: 'e1', run_id: 'r1', status: 'completed', diagnostic: true,
+      overlap_count: 2, overlap_sources: ['Primary_R4'],
       metrics: { B: { '70': { total: 0, passed: false } } } },
   ] }] }).items[0];
+  assert.equal(study.holdout_info.count, 2);
+  assert.deepEqual(study.holdout_info.sources, ['Primary_R4', 'eval_abc']);
+  assert.equal(study.evaluations[0].overlap_count, 2);
+  assert.deepEqual(study.evaluations[0].overlap_sources, ['Primary_R4']);
   assert.equal(study.evaluations[0].metrics.B['70'].passed, false);
   assert.equal(shouldPollReportStatus('running'), false);
   assert.equal(shouldPollReportStatus('completed'), true);
-  assert.equal(holdoutStatusDisplay('unused'), '尚无使用记录');
-  assert.match(holdoutStatusDisplay('overlap'), /诊断复评/);
+  assert.equal(holdoutStatusDisplay('unused'), '尚无历史评估记录（首次评估）');
+  assert.match(holdoutStatusDisplay('overlap', { count: 2, sources: ['Primary_R4'] }), /探索性/);
+  assert.match(holdoutStatusDisplay('overlap', { count: 2, sources: ['Primary_R4'] }), /Primary_R4/);
+  assert.match(holdoutStatusDisplay('unknown'), /探索性/);
 
   const prompt = buildAgentLaunchPrompt(
     { study_id: 'study_1', symbol: 'BTC', strategy: 'Macd4hDeepReversal', tier: 50 },

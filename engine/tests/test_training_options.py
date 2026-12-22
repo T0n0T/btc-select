@@ -227,6 +227,22 @@ def test_experiment_config_ablation_and_label_inheritance():
     assert desktop_cfg["features"]["ablation"] == "auto"
     assert desktop_cfg["label"]["sl_atr"] == 1.5
 
+    exact_cfg = build_desktop_training_config(
+        "Macd4hDeepReversal",
+        trials=1,
+        threads=4,
+        history_days="full",
+        options={
+            "features": {"czsc": False},
+            "windows": ["2y"],
+            "search": {"strategy_trials": 0, "xgb_trials": {"B": 0, "S": 0}, "seed": 42},
+            "strategy_params": {"dea_rank_max_pct": 25},
+        },
+    )
+    assert exact_cfg["windows"] == ["2y"]
+    assert exact_cfg["search"] == {"strategy_trials": 0, "xgb_trials": {"B": 0, "S": 0}, "seed": 42}
+    assert exact_cfg["strategy_params"]["dea_rank_max_pct"] == 25
+
     caps = capabilities()
     assert caps["features"]["ablation"]["values"] == ["off", "auto"]
     assert "atr_barrier" in caps["label"]["kinds"]

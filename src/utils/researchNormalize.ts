@@ -1,4 +1,5 @@
 import type {
+  HoldoutInfo,
   ResearchBudget,
   ResearchChange,
   ResearchCompareResult,
@@ -84,9 +85,25 @@ function normalizeEvaluation(raw: unknown): ResearchEvaluation | null {
     run_id: asString(obj.run_id),
     status: asString(obj.status),
     diagnostic: Boolean(obj.diagnostic),
+    ...(typeof obj.overlap_count === 'number' && Number.isFinite(obj.overlap_count)
+      ? { overlap_count: obj.overlap_count }
+      : {}),
+    ...(Array.isArray(obj.overlap_sources)
+      ? { overlap_sources: asStringList(obj.overlap_sources) }
+      : {}),
     ...(asRecord(obj.metrics) ? { metrics: obj.metrics } : {}),
     ...(typeof obj.version === 'string' ? { version: obj.version } : {}),
     ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
+  };
+}
+
+function normalizeHoldoutInfo(raw: unknown): HoldoutInfo | undefined {
+  const obj = asRecord(raw);
+  if (!obj) return undefined;
+  return {
+    status: asString(obj.status),
+    count: asFiniteNumber(obj.count),
+    sources: asStringList(obj.sources),
   };
 }
 
@@ -124,6 +141,9 @@ export function normalizeStudy(raw: unknown): ResearchStudy | null {
     recommendations,
     evaluations,
     holdout_status: asString(obj.holdout_status),
+    ...(normalizeHoldoutInfo(obj.holdout_info)
+      ? { holdout_info: normalizeHoldoutInfo(obj.holdout_info) }
+      : {}),
     ...(history === 'full' || typeof history === 'number' ? { history_days: history } : {}),
     ...(allowed.length > 0 ? { allowed_strategies: allowed } : {}),
   };
@@ -248,5 +268,11 @@ export function normalizeEvaluationStarted(raw: unknown): ResearchEvaluationStar
     evaluation_id: asString(obj.evaluation_id),
     status: asString(obj.status),
     diagnostic: Boolean(obj.diagnostic),
+    ...(typeof obj.overlap_count === 'number' && Number.isFinite(obj.overlap_count)
+      ? { overlap_count: obj.overlap_count }
+      : {}),
+    ...(Array.isArray(obj.overlap_sources)
+      ? { overlap_sources: asStringList(obj.overlap_sources) }
+      : {}),
   };
 }

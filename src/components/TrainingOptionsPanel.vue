@@ -3,6 +3,7 @@ import { RotateCcw, Search } from '@lucide/vue';
 import { computed, ref } from 'vue';
 import type { StrategyMeta } from '@/types/ipc';
 import {
+  TRAIN_WINDOWS,
   createDefaultTrainingOptionsForm,
   formatLabelSummary,
   groupFeatures,
@@ -100,6 +101,34 @@ function clearWhitelist(): void {
 function resetDefaults(): void {
   Object.assign(props.form, createDefaultTrainingOptionsForm());
   syncDefaultsFromStrategyMeta(props.form, props.meta);
+}
+
+const WINDOW_LABELS: Record<string, string> = {
+  '1y': '近 1 年 (1y)',
+  '2y': '近 2 年 (2y)',
+  '3y': '近 3 年 (3y)',
+  full: '全部历史 (full)',
+};
+
+const paramEntries = computed(() => Object.entries(props.meta?.params ?? {}));
+
+function toggleWindow(win: string): void {
+  const next = new Set(props.form.windows);
+  if (next.has(win)) {
+    if (next.size <= 1) return;
+    next.delete(win);
+  } else {
+    next.add(win);
+  }
+  props.form.windows = TRAIN_WINDOWS.filter((item) => next.has(item));
+}
+
+function readParamOverride(name: string): string {
+  return props.form.strategyParamOverrides[name] ?? '';
+}
+
+function writeParamOverride(name: string, event: Event): void {
+  props.form.strategyParamOverrides[name] = (event.target as HTMLInputElement).value;
 }
 </script>
 
@@ -335,10 +364,75 @@ function resetDefaults(): void {
         </div>
 
         <p class="sub options-foot">
-          策略搜参、B/S 模型超参与 Optuna 早停由后台自动化流程接管（波段标签自动采用保守浅树防过拟合区间，连续无提升自动早停）。
+          默认自动比较所有可用窗口并使用 Optuna 早停；如需精确复现某组固定参数，请展开下方「精确复现 / 进阶控制」。
         </p>
       </div>
     </div>
+
+    <details class="advanced-repro">
+      <summary class="sub">精确复现 / 进阶控制（训练窗口、关闭搜参、固定策略参数）</summary>
+      <div class="advanced-repro-body">
+        <div class="adv-row">
+          <div class="adv-block">
+            <span class="sub">每折训练窗口（至少保留 1 个）</span>
+            <div class="quick-chips">
+              <button
+                v-for="win in TRAIN_WINDOWS"
+                :key="win"
+                type="button"
+                class="chip-btn mono"
+                :class="{ active: form.windows.includes(win) }"
+                @click="toggleWindow(win)"
+              >
+                {{ WINDOW_LABELS[win] ?? win }}
+              </button>
+            </div>
+          </div>
+          <div class="adv-block">
+            <span class="sub">参数搜索模式</span>
+            <div class="seg-row">
+              <button
+                type="button"
+                class="seg-btn"
+                :class="{ active: form.searchMode === 'auto' }"
+                @click="form.searchMode = 'auto'"
+              >
+                自动搜参（Optuna 早停）
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                :class="{ active: form.searchMode === 'fixed' }"
+                @click="form.searchMode = 'fixed'"
+              >
+                固定参数（关闭搜索）
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="paramEntries.length > 0" class="adv-block">
+          <span class="sub">策略参数固定值覆盖（留空则跟随策略默认 / 自动搜索范围）</span>
+          <div class="adv-params-grid">
+            <label v-for="[name, metaParam] in paramEntries" :key="name" class="opt-field">
+              <span class="sub mono" :title="`${metaParam.low} ~ ${metaParam.high}`">
+                {{ name }} <span class="dim">({{ metaParam.low }}–{{ metaParam.high }}, 默认 {{ metaParam.default }})</span>
+              </span>
+              <input
+                type="number"
+                class="ui-input mono"
+                :min="metaParam.low"
+                :max="metaParam.high"
+                step="1"
+                :placeholder="String(metaParam.default)"
+                :value="readParamOverride(name)"
+                @input="writeParamOverride(name, $event)"
+              />
+            </label>
+          </div>
+        </div>
+      </div>
+    </details>
   </div>
 </template>
 
@@ -540,5 +634,45 @@ function resetDefaults(): void {
 .danger-text {
   color: var(--loss-color, #ef5350);
   font-size: 12px;
+}
+
+.advanced-repro {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border: 1px solid var(--border-edge);
+  border-radius: var(--radius-ui);
+  background: var(--bg-subtle, rgba(255, 255, 255, 0.02));
+}
+
+.advanced-repro summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  user-select: none;
+}
+
+.advanced-repro-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.adv-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  align-items: flex-start;
+}
+
+.adv-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.adv-params-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 6px 10px;
 }
 </style>

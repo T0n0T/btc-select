@@ -98,6 +98,13 @@ export interface TrainOptions {
     exclude?: string[];
     ablation?: 'off' | 'auto';
   };
+  windows?: string[];
+  search?: {
+    strategy_trials?: number;
+    xgb_trials?: { B?: number; S?: number };
+    seed?: number;
+  };
+  strategy_params?: Record<string, number>;
 }
 
 export type Metrics = Record<SignalSide, Record<string, TierMetric>>;

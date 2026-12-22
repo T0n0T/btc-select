@@ -260,3 +260,58 @@ async def test_agent_can_shorten_but_not_expand_history_or_request_impossible_wi
         assert reply["error"]["code"] == "invalid_config"
     submitted = await agent("experiment.submit", params, "range_1")
     assert submitted["result"]["config"]["history_days"] == 900
+
+
+@pytest.mark.asyncio
+async def test_reused_holdout_still_registers_model_as_exploratory_and_hides_info_from_agent(
+    desktop, monkeypatch
+):
+    from btc_select import model_packages
+    from btc_select.research import model_digest
+
+    study = await create(desktop)
+    desktop.store.add_model("BTC", "Baseline", "prior_model", 1, {
+        "sealed_test": {
+            "start": study["snapshot"]["sealed_start"],
+            "end": study["snapshot"]["end_exclusive"],
+        }
+    })
+    desktop_view = await desktop.handle("research", {"action": "study.get", "study_id": study["study_id"]})
+    assert desktop_view["holdout_status"] == "overlap"
+    assert desktop_view["holdout_info"]["count"] == 1
+    assert desktop_view["holdout_info"]["sources"] == ["prior_model"]
+
+    _, agent = await authorize(desktop, study)
+    agent_view = await agent("study.get")
+    assert "holdout_status" not in agent_view["result"]
+    assert "holdout_info" not in agent_view["result"]
+
+    item = {
+        "evaluation_id": "eval_overlap_1",
+        "study_id": study["study_id"],
+        "run_id": study["baseline_id"],
+        "symbol": "BTC",
+        "config": study["config"],
+        "diagnostic": True,
+        "overlap_count": 1,
+        "overlap_sources": ["prior_model"],
+        "holdout_used": True,
+        "start_ms": 1,
+        "end_ms": 2,
+    }
+    directory = desktop.research.jobs.directory(item)
+    side_b = directory / "side_B"
+    side_b.mkdir(parents=True)
+    (side_b / "inference.json").write_text('{"ok":true}', encoding="utf-8")
+    item["model_hash"] = model_digest(directory)
+    monkeypatch.setattr(
+        model_packages,
+        "validate_model_inference",
+        lambda _dir: {"sides": {"B": {"status": "trained"}, "S": {"status": "insufficient"}}},
+    )
+    await desktop.research.evaluated(item, {"metrics": {"B": {"50": {"passed": True}}}}, directory)
+    assert item["status"] == "completed"
+    assert item["version"] == "eval_overlap_1"
+    assert "探索性" in item["message"]
+    assert desktop.store.get_model_by_version("eval_overlap_1") is not None
+    assert not desktop.store.db.execute("SELECT * FROM activations").fetchall()

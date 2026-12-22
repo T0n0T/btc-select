@@ -200,13 +200,16 @@ def build_desktop_training_config(
     history_days: int | str | None = None,
     options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build canonical automated training config from desktop UI options (label/exit & features)."""
+    """Build canonical automated training config from desktop UI options."""
     label_raw: dict[str, Any] | None = None
     features_raw: dict[str, Any] | None = None
+    windows_raw: list[str] | None = None
+    search_raw: dict[str, Any] | None = None
+    strategy_params_raw: dict[str, Any] | None = None
     if options is not None:
         if not isinstance(options, dict):
             raise ValueError("训练配置必须是对象")
-        allowed_opt_keys = {"label", "features"}
+        allowed_opt_keys = {"label", "features", "windows", "search", "strategy_params"}
         unknown = sorted(set(options) - allowed_opt_keys)
         if unknown:
             raise ValueError(f"训练配置包含未知字段: {unknown[0]}")
@@ -218,6 +221,18 @@ def build_desktop_training_config(
             if not isinstance(options["features"], dict):
                 raise ValueError("features 必须是对象")
             features_raw = copy.deepcopy(options["features"])
+        if "windows" in options and options["windows"] is not None:
+            if not isinstance(options["windows"], list):
+                raise ValueError("windows 必须是列表")
+            windows_raw = copy.deepcopy(options["windows"])
+        if "search" in options and options["search"] is not None:
+            if not isinstance(options["search"], dict):
+                raise ValueError("search 必须是对象")
+            search_raw = copy.deepcopy(options["search"])
+        if "strategy_params" in options and options["strategy_params"] is not None:
+            if not isinstance(options["strategy_params"], dict):
+                raise ValueError("strategy_params 必须是对象")
+            strategy_params_raw = copy.deepcopy(options["strategy_params"])
     raw = _legacy_raw_config(
         strategy,
         trials,
@@ -226,6 +241,30 @@ def build_desktop_training_config(
         features=features_raw,
         history_days=history_days,
     )
+    if windows_raw is not None:
+        raw["windows"] = windows_raw
+    if search_raw is not None:
+        merged_search = copy.deepcopy(raw["search"])
+        if "strategy_trials" in search_raw:
+            merged_search["strategy_trials"] = search_raw["strategy_trials"]
+        if "seed" in search_raw:
+            merged_search["seed"] = search_raw["seed"]
+        if "xgb_trials" in search_raw:
+            if not isinstance(search_raw["xgb_trials"], dict):
+                raise ValueError("search.xgb_trials 必须是对象")
+            merged_search["xgb_trials"] = {
+                **merged_search["xgb_trials"],
+                **copy.deepcopy(search_raw["xgb_trials"]),
+            }
+        unknown_search = sorted(set(search_raw) - {"strategy_trials", "xgb_trials", "seed"})
+        if unknown_search:
+            raise ValueError(f"search 包含未知字段: {unknown_search[0]}")
+        raw["search"] = merged_search
+    if strategy_params_raw is not None:
+        raw["strategy_params"] = {
+            **raw["strategy_params"],
+            **strategy_params_raw,
+        }
     return _resolve_training_config(raw, strategy=strategy, trials=trials, threads=threads)
 
 

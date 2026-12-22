@@ -32,11 +32,19 @@ export interface ResearchRecommendation {
   created: number;
 }
 
+export interface HoldoutInfo {
+  status: string;
+  count: number;
+  sources: string[];
+}
+
 export interface ResearchEvaluation {
   evaluation_id: string;
   run_id: string;
   status: string;
   diagnostic: boolean;
+  overlap_count?: number;
+  overlap_sources?: string[];
   metrics?: unknown;
   version?: string;
   message?: string;
@@ -56,6 +64,7 @@ export interface ResearchStudy {
   recommendations: ResearchRecommendation[];
   evaluations: ResearchEvaluation[];
   holdout_status: string;
+  holdout_info?: HoldoutInfo;
   allowed_strategies?: string[];
   history_days?: number | 'full';
 }
@@ -195,6 +204,8 @@ export interface ResearchEvaluationStarted {
   evaluation_id: string;
   status: string;
   diagnostic: boolean;
+  overlap_count?: number;
+  overlap_sources?: string[];
 }
 
 export interface StudyCreateParams {

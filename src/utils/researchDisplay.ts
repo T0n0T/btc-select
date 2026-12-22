@@ -166,9 +166,71 @@ export interface MetricEntry {
   tone?: 'ok' | 'danger' | 'gold';
 }
 
+const METRIC_ORDER = [
+  'acceptance_mode',
+  'passed',
+  'hits',
+  'total',
+  'rate',
+  'hit_rate',
+  'avg_return',
+  'total_return',
+  'net_expectancy',
+  'rr',
+  'profit_factor',
+  'max_drawdown',
+  'low',
+  'wilson_low',
+  'high',
+  'wilson_high',
+  'min_alerts',
+  'rolling_hits',
+  'rolling_total',
+  'rolling_rate',
+  'rolling_avg_return',
+  'rolling_profit_factor',
+  'brier',
+  'brier_score',
+  'probability_brier',
+  'calibration_brier',
+  'window',
+  'chosen_window',
+  'fit_samples',
+  'calibration_samples',
+  'sealed_candidates',
+  'candidates',
+  'valid_labels',
+  'dedup_alerts',
+  'alerts_per_month',
+  'alerts_per_month_dedup',
+  'folds',
+  'skipped',
+  'skip_reason',
+  'reason',
+  'message',
+  'error',
+];
+
+const METRIC_ORDER_INDEX = new Map(METRIC_ORDER.map((k, idx) => [k, idx]));
+
+export function isAcceptanceMetricRow(raw: Record<string, unknown>): boolean {
+  return (
+    typeof raw.hits === 'number' &&
+    typeof raw.total === 'number' &&
+    ('passed' in raw || 'rate' in raw || 'low' in raw)
+  );
+}
+
 export function metricEntries(raw: Record<string, unknown>): MetricEntry[] {
+  const keys = Object.keys(raw).sort((a, b) => {
+    const ia = METRIC_ORDER_INDEX.get(a) ?? 999;
+    const ib = METRIC_ORDER_INDEX.get(b) ?? 999;
+    if (ia !== ib) return ia - ib;
+    return a.localeCompare(b);
+  });
   const entries: MetricEntry[] = [];
-  for (const [key, value] of Object.entries(raw)) {
+  for (const key of keys) {
+    const value = raw[key];
     if (value === null || value === undefined) continue;
     if (typeof value === 'object' && !Array.isArray(value)) {
       // Nested metric groups are displayed by their parent fold view.

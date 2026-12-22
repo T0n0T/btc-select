@@ -15,7 +15,7 @@ from . import BUILTIN_STRATEGIES
 from .jobs import now_ms
 from .research_budget import QuotaExceeded, reserve, resolve_budget, trial_budget
 from .research_jobs import ResearchJobs
-from .research_store import ResearchStore, encode, holdout_status
+from .research_store import ResearchStore, encode, holdout_summary
 from .signals import TIERS
 from .snapshots import create_snapshot, digest, write_json
 
@@ -122,15 +122,17 @@ class Research:
     def study(self, study_id, *, external=False):
         study = self.repository.study(identifier(study_id))
         study["usage"] = self.repository.usage(study_id)
-        study["holdout_status"] = holdout_status(
+        holdout_info = holdout_summary(
             self.repository.db,
             study["symbol"],
             millis(study["snapshot"]["sealed_start"]),
             millis(study["snapshot"]["end_exclusive"]),
         )
+        study["holdout_status"] = holdout_info["status"]
+        study["holdout_info"] = holdout_info
         if external:
             # An agent gets the research protocol and totals, never final acceptance feedback or grant paths.
-            for key in ("snapshot", "holdout_status", "strategy_hashes", "engine_hash"):
+            for key in ("snapshot", "holdout_status", "holdout_info", "strategy_hashes", "engine_hash"):
                 study.pop(key, None)
             study["grants"] = []
             study["evaluations"] = []
@@ -883,12 +885,13 @@ class Research:
         if action != "evaluation.start":
             raise ValueError("未知验收动作")
         report = await self.read_report(study, run["run_id"])
-        status = holdout_status(
+        info = holdout_summary(
             self.repository.db,
             study["symbol"],
             millis(study["snapshot"]["sealed_start"]),
             millis(study["snapshot"]["end_exclusive"]),
         )
+        reused = info["status"] != "unused"
         evaluation_id = "eval_" + uuid4().hex
         item = {
             "evaluation_id": evaluation_id,
@@ -898,9 +901,15 @@ class Research:
             "config": run["config"],
             "created": now_ms(),
             "status": "freezing",
-            "diagnostic": status != "unused",
+            "diagnostic": reused,
+            "overlap_count": info["count"],
+            "overlap_sources": info["sources"],
             "progress": 0,
-            "message": "区间已使用或来源未知，仅生成诊断报告" if status != "unused" else "正在冻结候选并验收",
+            "message": (
+                f"正在冻结候选并验收（同区间历史已评估 {info['count']} 次，将标记为探索性并登记入模型列表）"
+                if reused
+                else "正在冻结候选并验收"
+            ),
             "start_ms": millis(study["snapshot"]["sealed_start"]),
             "end_ms": millis(study["snapshot"]["end_exclusive"]),
             "selection_hash": digest(report["selection"]),
@@ -921,7 +930,7 @@ class Research:
         frozen_hash = await asyncio.to_thread(model_digest, directory)
         if item.get("model_hash") and item["model_hash"] != frozen_hash:
             raise ValueError("冻结候选模型已变化，不能恢复原验收")
-        status = holdout_status(
+        info = holdout_summary(
             self.repository.db,
             item["symbol"],
             item["start_ms"],
@@ -932,7 +941,9 @@ class Research:
             status="evaluating",
             holdout_used=True,
             model_hash=frozen_hash,
-            diagnostic=item["diagnostic"] or status != "unused",
+            diagnostic=item["diagnostic"] or info["status"] != "unused",
+            overlap_count=max(int(item.get("overlap_count", 0) or 0), info["count"]),
+            overlap_sources=info["sources"] or list(item.get("overlap_sources") or []),
         )
         self.jobs.save(item)
 
@@ -949,10 +960,16 @@ class Research:
             return
         if not item.get("holdout_used"):
             raise ValueError("缺少封存使用记录，无法登记本次验收")
-        item.update(status="completed", progress=100, message="最终验收完成，请审核方向与档位")
-        if item["diagnostic"]:
-            item["message"] = "诊断性复评完成，不登记为新的独立验收模型"
-            return
+        overlap_count = int(item.get("overlap_count", 0) or 0)
+        item.update(
+            status="completed",
+            progress=100,
+            message=(
+                f"验收完成，已登记到模型列表（同区间历史第 {overlap_count + 1} 次评估，属探索性回测，请以新行情前瞻观察）"
+                if item["diagnostic"]
+                else "最终验收完成，已登记到模型列表，请审核方向与档位"
+            ),
+        )
         version = directory.name
         target = self.root / "models" / version
         staging = target.with_name("." + version + ".tmp")
