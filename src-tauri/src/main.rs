@@ -25,11 +25,13 @@ use tauri::{
 };
 
 const TICKER_WIDTH: f64 = 435.0;
+const MAX_MODEL_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 const PREFS_EVENT: &str = "btc-select:prefs";
 const OPEN_SETTINGS_EVENT: &str = "btc-select:open-settings";
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicBool = AtomicBool::new(false);
+static MODEL_UPLOAD_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(target_os = "linux")]
 static THEME_PINNED: AtomicBool = AtomicBool::new(false);
@@ -368,6 +370,93 @@ fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
     }
 }
 
+struct TempUploadGuard(std::path::PathBuf);
+
+impl Drop for TempUploadGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn parse_overwrite_header(headers: &tauri::http::HeaderMap) -> bool {
+    headers
+        .get("x-btc-overwrite")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+fn write_temp_model_upload(data_dir: &Path, bytes: &[u8]) -> Result<TempUploadGuard, String> {
+    use std::io::Write;
+
+    if bytes.is_empty() {
+        return Err("模型包文件为空".into());
+    }
+    if bytes.len() > MAX_MODEL_UPLOAD_BYTES {
+        return Err("模型包文件超过 64 MB 限制".into());
+    }
+    let dir = data_dir.join(".tmp-imports");
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建临时导入目录: {e}"))?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = MODEL_UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!(
+        ".btcmodel-upload-{}-{}-{seq}.zip",
+        std::process::id(),
+        stamp
+    ));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&path)
+        .map_err(|e| format!("无法写入临时模型包: {e}"))?;
+    let guard = TempUploadGuard(path);
+    file.write_all(bytes)
+        .and_then(|_| file.flush())
+        .map_err(|e| format!("无法写入临时模型包: {e}"))?;
+    drop(file);
+    Ok(guard)
+}
+
+#[tauri::command]
+async fn import_model_file(
+    state: State<'_, Engine>,
+    req: tauri::ipc::Request<'_>,
+) -> Result<Value, String> {
+    let overwrite = parse_overwrite_header(req.headers());
+    let bytes = match req.body() {
+        tauri::ipc::InvokeBody::Raw(raw) => {
+            if raw.is_empty() {
+                return Err("模型包文件为空".into());
+            }
+            if raw.len() > MAX_MODEL_UPLOAD_BYTES {
+                return Err("模型包文件超过 64 MB 限制".into());
+            }
+            raw.clone()
+        }
+        tauri::ipc::InvokeBody::Json(_) => return Err("模型包上传格式无效".into()),
+    };
+    let data_dir = state.data.clone();
+    let guard = tokio::task::spawn_blocking(move || write_temp_model_upload(&data_dir, &bytes))
+        .await
+        .map_err(|_| "写入临时模型包失败".to_owned())??;
+    let path = guard.0.to_string_lossy().into_owned();
+    let result = state
+        .request(
+            "import_model".to_owned(),
+            json!({ "path": path, "overwrite": overwrite }),
+        )
+        .await;
+    drop(guard);
+    result
+}
+
 #[tauri::command]
 async fn request(
     app: AppHandle,
@@ -613,6 +702,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             request,
+            import_model_file,
             get_ui_prefs,
             set_ui_pref,
             resize_ticker,
@@ -648,4 +738,36 @@ fn main() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overwrite_header_and_temp_upload_lifecycle() {
+        let mut headers = tauri::http::HeaderMap::new();
+        assert!(!parse_overwrite_header(&headers));
+        headers.insert("x-btc-overwrite", "false".parse().unwrap());
+        assert!(!parse_overwrite_header(&headers));
+        headers.insert("x-btc-overwrite", "true".parse().unwrap());
+        assert!(parse_overwrite_header(&headers));
+
+        let dir = std::env::temp_dir().join(format!(
+            "btc-select-upload-test-{}-{}",
+            std::process::id(),
+            MODEL_UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        assert!(write_temp_model_upload(&dir, &[]).is_err());
+        let oversized = vec![0u8; MAX_MODEL_UPLOAD_BYTES + 1];
+        assert!(write_temp_model_upload(&dir, &oversized).is_err());
+
+        let guard = write_temp_model_upload(&dir, b"PK\x03\x04test").unwrap();
+        let temp_path = guard.0.clone();
+        assert!(temp_path.is_file());
+        assert_eq!(fs::read(&temp_path).unwrap(), b"PK\x03\x04test");
+        drop(guard);
+        assert!(!temp_path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

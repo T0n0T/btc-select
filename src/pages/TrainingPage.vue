@@ -60,6 +60,8 @@ import {
 const store = useAppStore();
 
 const fileInputRef = ref<HTMLInputElement | null>(null);
+const modelFileInputRef = ref<HTMLInputElement | null>(null);
+const selectedLocalModelFile = ref<File | null>(null);
 const inspectedVersion = ref<string>('');
 const cancelDiscardCheckpoint = ref(false);
 const pendingStrategyOverwrite = ref<{
@@ -518,8 +520,29 @@ async function handleModelImportPanel(show: boolean): Promise<void> {
   importPanelOpen.value = show;
   if (show) {
     allowModelOverwrite.value = false;
+    selectedLocalModelFile.value = null;
     await refreshModelTransferInfo();
   }
+}
+
+function triggerModelFileClick(): void {
+  modelFileInputRef.value?.click();
+}
+
+function handleModelFileSelected(e: Event): void {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0] ?? null;
+  input.value = '';
+  if (!file) return;
+  if (!file.name.toLowerCase().endsWith('.zip')) {
+    store.setFeedback('请选择 .btcmodel.zip 或 .zip 模型包文件', 'warning');
+    return;
+  }
+  selectedLocalModelFile.value = file;
+}
+
+function clearLocalModelFile(): void {
+  selectedLocalModelFile.value = null;
 }
 
 async function handleExportModel(model: ModelInfo): Promise<void> {
@@ -528,16 +551,20 @@ async function handleExportModel(model: ModelInfo): Promise<void> {
 }
 
 async function handleImportModel(): Promise<void> {
-  if (!selectedImportPath.value) {
-    store.setFeedback('请先选择导入目录中的模型包文件', 'warning');
+  const localFile = selectedLocalModelFile.value;
+  if (!localFile && !selectedImportPath.value) {
+    store.setFeedback('请先选择本地 .zip 模型包文件', 'warning');
     return;
   }
-  const result = await store.importModel(selectedImportPath.value, allowModelOverwrite.value);
+  const result = localFile
+    ? await store.importModelFromFile(localFile, allowModelOverwrite.value)
+    : await store.importModel(selectedImportPath.value, allowModelOverwrite.value);
   if (!result) return;
   importWarnings.value = result.warnings;
   inspectedVersion.value = result.version;
   importPanelOpen.value = false;
   allowModelOverwrite.value = false;
+  selectedLocalModelFile.value = null;
   await nextTick();
   inspectedVersion.value = result.version;
   await refreshModelTransferInfo();
@@ -774,42 +801,73 @@ async function handleCancelTrain(): Promise<void> {
                 <p class="model-trust-note">
                   模型包内策略快照是 Python 代码，只应导入可信来源。
                 </p>
-                  <p class="sub">
-                    仅支持新版 CPU 可移植模型包。导入与启用前会验证特征处理和预测概率，旧模型需重新训练。
-                  </p>
                 <p class="sub">
-                  当前使用应用数据目录方案：请将
-                  <span class="mono">.btcmodel.zip</span>
-                  复制到导入目录后刷新列表，或直接选择下方已有文件。
+                  仅支持新版 CPU 可移植模型包（<span class="mono">.btcmodel.zip</span>）。导入与启用前会验证特征处理和预测概率，旧模型需重新训练。
                 </p>
-                <code class="model-path">{{ modelTransferInfo?.importsDir || '正在读取导入目录…' }}</code>
-                <div class="actions-row" style="justify-content: space-between">
+                <input
+                  ref="modelFileInputRef"
+                  type="file"
+                  accept=".zip"
+                  style="display: none"
+                  @change="handleModelFileSelected"
+                />
+                <div class="model-local-picker">
                   <button
                     type="button"
-                    class="ui-link"
-                    @click="refreshModelTransferInfo"
+                    class="ui-btn"
+                    :disabled="store.isBusy('import_model')"
+                    @click="triggerModelFileClick"
                   >
-                    <RotateCcw :size="11" aria-hidden="true" />
-                    刷新文件列表
+                    <Upload :size="12" aria-hidden="true" />
+                    <span>{{ selectedLocalModelFile ? '重新选择文件' : '选择本地 .zip 模型包' }}</span>
                   </button>
-                  <span class="sub mono">{{ modelTransferInfo?.importFiles.length ?? 0 }} 个文件</span>
+                  <template v-if="selectedLocalModelFile">
+                    <span class="model-local-name mono" :title="selectedLocalModelFile.name">
+                      {{ selectedLocalModelFile.name }} ({{ formatFileSize(selectedLocalModelFile.size) }})
+                    </span>
+                    <button
+                      type="button"
+                      class="ui-link dim"
+                      @click="clearLocalModelFile"
+                    >
+                      清除
+                    </button>
+                  </template>
                 </div>
-                <select
-                  v-model="selectedImportPath"
-                  class="ui-select model-path-select"
-                  aria-label="选择模型包文件"
-                >
-                  <option v-if="!modelTransferInfo?.importFiles.length" value="">
-                    导入目录中暂无 .zip 模型包
-                  </option>
-                  <option
-                    v-for="file in modelTransferInfo?.importFiles ?? []"
-                    :key="file.path"
-                    :value="file.path"
-                  >
-                    {{ file.filename }} ({{ formatFileSize(file.size) }})
-                  </option>
-                </select>
+                <details class="model-dir-fallback">
+                  <summary class="sub">或从默认导入目录选择</summary>
+                  <div class="model-dir-body">
+                    <code class="model-path">{{ modelTransferInfo?.importsDir || '正在读取导入目录…' }}</code>
+                    <div class="actions-row" style="justify-content: space-between">
+                      <button
+                        type="button"
+                        class="ui-link"
+                        @click="refreshModelTransferInfo"
+                      >
+                        <RotateCcw :size="11" aria-hidden="true" />
+                        刷新文件列表
+                      </button>
+                      <span class="sub mono">{{ modelTransferInfo?.importFiles.length ?? 0 }} 个文件</span>
+                    </div>
+                    <select
+                      v-model="selectedImportPath"
+                      class="ui-select model-path-select"
+                      aria-label="选择模型包文件"
+                      @change="selectedLocalModelFile = null"
+                    >
+                      <option v-if="!modelTransferInfo?.importFiles.length" value="">
+                        导入目录中暂无 .zip 模型包
+                      </option>
+                      <option
+                        v-for="file in modelTransferInfo?.importFiles ?? []"
+                        :key="file.path"
+                        :value="file.path"
+                      >
+                        {{ file.filename }} ({{ formatFileSize(file.size) }})
+                      </option>
+                    </select>
+                  </div>
+                </details>
                 <label class="model-overwrite-check">
                   <input v-model="allowModelOverwrite" type="checkbox" />
                   <span>
@@ -827,7 +885,10 @@ async function handleCancelTrain(): Promise<void> {
                   <button
                     type="button"
                     class="ui-btn strong"
-                    :disabled="store.isBusy('import_model') || !selectedImportPath"
+                    :disabled="
+                      store.isBusy('import_model') ||
+                      (!selectedLocalModelFile && !selectedImportPath)
+                    "
                     @click="handleImportModel"
                   >
                     <Upload :size="12" aria-hidden="true" />
@@ -1666,6 +1727,35 @@ async function handleCancelTrain(): Promise<void> {
 
 .model-path-select {
   width: 100%;
+}
+
+.model-local-picker {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.model-local-name {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-light);
+}
+
+.model-dir-fallback summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+.model-dir-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 7px;
 }
 
 .model-overwrite-check {

@@ -2,6 +2,7 @@ import { computed, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import {
   formatIpcError,
+  importModelFile,
   ipcRequest,
   isDesktopRuntime,
   listenState,
@@ -564,6 +565,24 @@ export const useAppStore = defineStore('app', () => {
     }
   }
 
+  async function finishModelImport(result: ModelImportResult): Promise<ModelImportResult> {
+    reportSymbol.value = result.symbol;
+    selectedSymbol.value = result.symbol;
+    await fetchSnapshot();
+    if (result.warnings.length > 0) {
+      setFeedback(
+        `已导入模型版本 ${result.version}（${result.symbol}），存在兼容性警告：${result.warnings.join('；')}`,
+        'warning',
+      );
+    } else {
+      setFeedback(
+        `已导入模型版本 ${result.version}（${result.symbol}），未自动启用。`,
+        'success',
+      );
+    }
+    return result;
+  }
+
   async function importModel(
     path: string,
     overwrite = false,
@@ -576,21 +595,25 @@ export const useAppStore = defineStore('app', () => {
         path,
         ...(overwrite ? { overwrite: true } : {}),
       });
-      reportSymbol.value = result.symbol;
-      selectedSymbol.value = result.symbol;
-      await fetchSnapshot();
-      if (result.warnings.length > 0) {
-        setFeedback(
-          `已导入模型版本 ${result.version}（${result.symbol}），存在兼容性警告：${result.warnings.join('；')}`,
-          'warning',
-        );
-      } else {
-        setFeedback(
-          `已导入模型版本 ${result.version}（${result.symbol}），未自动启用。`,
-          'success',
-        );
-      }
-      return result;
+      return await finishModelImport(result);
+    } catch (err) {
+      setFeedback(formatIpcError(err), 'error');
+      return null;
+    } finally {
+      busyActions.value.delete(actionName);
+    }
+  }
+
+  async function importModelFromFile(
+    file: File,
+    overwrite = false,
+  ): Promise<ModelImportResult | null> {
+    const actionName = 'import_model';
+    if (isBusy(actionName)) return null;
+    busyActions.value.add(actionName);
+    try {
+      const result = await importModelFile(file, overwrite);
+      return await finishModelImport(result);
     } catch (err) {
       setFeedback(formatIpcError(err), 'error');
       return null;
@@ -770,6 +793,7 @@ export const useAppStore = defineStore('app', () => {
     deleteModel,
     exportModel,
     importModel,
+    importModelFromFile,
     setThreshold,
     importStrategy,
     deleteStrategy,

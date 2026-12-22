@@ -1,7 +1,9 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import type { IpcMethod, IpcRequestMap, StateEvent } from '@/types/ipc';
+import type { IpcMethod, IpcRequestMap, ModelImportResult, StateEvent } from '@/types/ipc';
+
+export const MAX_MODEL_UPLOAD_BYTES = 64 * 1024 * 1024;
 
 export type WindowRole = 'main' | 'ticker';
 
@@ -52,6 +54,29 @@ export async function ipcRequest<M extends IpcMethod>(
   }
   try {
     return await invoke<IpcRequestMap[M]['result']>('request', { method, params });
+  } catch (err) {
+    throw new Error(formatIpcError(err));
+  }
+}
+
+export async function importModelFile(
+  file: File,
+  overwrite = false,
+): Promise<ModelImportResult> {
+  if (!isDesktopRuntime()) {
+    throw new Error('未检测到 Tauri 桌面运行时，请通过桌面客户端启动 BTC Select');
+  }
+  if (file.size <= 0) {
+    throw new Error('模型包文件为空');
+  }
+  if (file.size > MAX_MODEL_UPLOAD_BYTES) {
+    throw new Error('模型包文件超过 64 MB 限制');
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  try {
+    return await invoke<ModelImportResult>('import_model_file', bytes, {
+      headers: { 'x-btc-overwrite': overwrite ? 'true' : 'false' },
+    });
   } catch (err) {
     throw new Error(formatIpcError(err));
   }
