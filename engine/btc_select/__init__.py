@@ -8,4 +8,5 @@ BUILTIN_STRATEGIES: tuple[str, ...] = (
     "SqueezeExpansionRetest",
     "SqueezeTrend4h",
     "MaCross4h",
+    "Macd4hDeepReversal",
 )

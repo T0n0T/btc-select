@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import sqrt
+from math import isfinite, sqrt
 from typing import Any
 
 import numpy as np
@@ -16,6 +16,12 @@ DIRECTIONS = {"B": "down", "S": "up"}
 LABEL_VERSION = "six-4h-from-signal-v1"
 WAVE_LABEL_VERSION = "atr-tp25-sl20-72h-v1"
 ROUND_TRIP_FEE = 0.0010  # Conservative 0.10% round-trip fee (OKX perp taker 0.05% x 2)
+DEFAULT_FEE_BPS = 10.0
+DEFAULT_SLIPPAGE_BPS = 0.0
+LABEL_KINDS: tuple[str, ...] = ("six_4h", "atr_barrier")
+LABEL_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"kind", "tp_atr", "sl_atr", "horizon_hours", "fee_bps", "slippage_bps"}
+)
 
 WAVE_MIN_SEALED_ALERTS = 8
 WAVE_MIN_ROLLING_ALERTS = 30
@@ -24,26 +30,202 @@ LABEL_SPECS: dict[str, dict[str, Any]] = {
     LABEL_VERSION: {
         "kind": "six_4h",
         "horizon_bars": 96,
+        "horizon_hours": 24,
         "purge_hours": 24,
         "acceptance_mode": "standard",
         "fee": ROUND_TRIP_FEE,
+        "fee_bps": DEFAULT_FEE_BPS,
+        "slippage_bps": DEFAULT_SLIPPAGE_BPS,
     },
     WAVE_LABEL_VERSION: {
         "kind": "atr_barrier",
         "horizon_bars": 288,
+        "horizon_hours": 72,
         "purge_hours": 72,
         "tp_atr": 2.5,
         "sl_atr": 2.0,
         "acceptance_mode": "wave",
         "fee": ROUND_TRIP_FEE,
+        "fee_bps": DEFAULT_FEE_BPS,
+        "slippage_bps": DEFAULT_SLIPPAGE_BPS,
     },
 }
 
 
-def label_spec(label_mode: str | None = None) -> dict[str, Any]:
-    """Return validated label specification dictionary for a label version."""
-    key = label_mode if label_mode in LABEL_SPECS else LABEL_VERSION
-    return dict(LABEL_SPECS[key], label_version=key)
+def _fmt_tag_tenths(value: float) -> str:
+    scaled = round(float(value) * 10.0, 2)
+    if abs(scaled - round(scaled)) < 1e-6:
+        return str(int(round(scaled)))
+    return f"{scaled:g}".replace(".", "p")
+
+
+def _fmt_tag_bps(value: float) -> str:
+    rounded = round(float(value), 2)
+    if abs(rounded - round(rounded)) < 1e-6:
+        return str(int(round(rounded)))
+    return f"{rounded:g}".replace(".", "p")
+
+
+def _require_label_float(value: Any, name: str, *, lo: float, hi: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} 必须是数值")
+    num = float(value)
+    if not isfinite(num) or num < lo or num > hi:
+        raise ValueError(f"{name} 必须在 [{lo:g}, {hi:g}] 范围内")
+    return round(num, 4)
+
+
+def _require_label_int(value: Any, name: str, *, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} 必须是整数")
+    if value < lo or value > hi:
+        raise ValueError(f"{name} 必须在 [{lo}, {hi}] 范围内")
+    return int(value)
+
+
+def normalize_label_config(
+    label_config: dict[str, Any] | None,
+    *,
+    default_mode: str = LABEL_VERSION,
+) -> dict[str, Any]:
+    """Validate and canonicalize a label/exit configuration dictionary."""
+    base = LABEL_SPECS[default_mode] if default_mode in LABEL_SPECS else LABEL_SPECS[LABEL_VERSION]
+    if label_config is None:
+        if base["kind"] == "atr_barrier":
+            return {
+                "kind": "atr_barrier",
+                "tp_atr": float(base["tp_atr"]),
+                "sl_atr": float(base["sl_atr"]),
+                "horizon_hours": int(base["horizon_hours"]),
+                "fee_bps": float(base["fee_bps"]),
+                "slippage_bps": float(base["slippage_bps"]),
+            }
+        return {
+            "kind": "six_4h",
+            "fee_bps": float(base["fee_bps"]),
+            "slippage_bps": float(base["slippage_bps"]),
+        }
+    if not isinstance(label_config, dict):
+        raise ValueError("label 必须是对象")
+    unknown = sorted(set(label_config) - LABEL_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(f"label 包含未知字段: {unknown[0]}")
+    kind = label_config.get("kind", base["kind"])
+    if not isinstance(kind, str) or kind not in LABEL_KINDS:
+        raise ValueError(f"label.kind 必须是 {LABEL_KINDS} 之一")
+    fee_bps = _require_label_float(
+        label_config.get("fee_bps", DEFAULT_FEE_BPS), "label.fee_bps", lo=0.0, hi=200.0
+    )
+    slippage_bps = _require_label_float(
+        label_config.get("slippage_bps", DEFAULT_SLIPPAGE_BPS),
+        "label.slippage_bps",
+        lo=0.0,
+        hi=100.0,
+    )
+    if kind == "six_4h":
+        for extra_key in ("tp_atr", "sl_atr", "horizon_hours"):
+            if extra_key in label_config and label_config[extra_key] is not None:
+                raise ValueError(f"six_4h 标签不支持设置 {extra_key}")
+        return {
+            "kind": "six_4h",
+            "fee_bps": fee_bps,
+            "slippage_bps": slippage_bps,
+        }
+    tp_atr = _require_label_float(
+        label_config.get("tp_atr", base.get("tp_atr", 2.5)), "label.tp_atr", lo=0.5, hi=10.0
+    )
+    sl_atr = _require_label_float(
+        label_config.get("sl_atr", base.get("sl_atr", 2.0)), "label.sl_atr", lo=0.5, hi=10.0
+    )
+    horizon_hours = _require_label_int(
+        label_config.get("horizon_hours", base.get("horizon_hours", 72)),
+        "label.horizon_hours",
+        lo=12,
+        hi=336,
+    )
+    return {
+        "kind": "atr_barrier",
+        "tp_atr": tp_atr,
+        "sl_atr": sl_atr,
+        "horizon_hours": horizon_hours,
+        "fee_bps": fee_bps,
+        "slippage_bps": slippage_bps,
+    }
+
+
+def resolve_label_spec(
+    label_mode: str | None = None,
+    label_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return full execution spec (barriers, horizon, purge, fee, canonical version)."""
+    default_key = label_mode if label_mode in LABEL_SPECS else LABEL_VERSION
+    if label_config is None:
+        base = dict(LABEL_SPECS[default_key], label_version=default_key)
+        base["label_config"] = normalize_label_config(None, default_mode=default_key)
+        return base
+    cfg = normalize_label_config(label_config, default_mode=default_key)
+    total_cost_bps = round(cfg["fee_bps"] + 2.0 * cfg["slippage_bps"], 4)
+    total_fee = total_cost_bps / 10_000.0
+    if cfg["kind"] == "six_4h":
+        is_default_cost = abs(cfg["fee_bps"] - DEFAULT_FEE_BPS) < 1e-6 and abs(cfg["slippage_bps"]) < 1e-6
+        version = (
+            LABEL_VERSION
+            if is_default_cost
+            else f"six-4h-c{_fmt_tag_bps(total_cost_bps)}bps-v1"
+        )
+        return {
+            "kind": "six_4h",
+            "horizon_bars": 96,
+            "horizon_hours": 24,
+            "purge_hours": 24,
+            "acceptance_mode": "standard",
+            "fee": total_fee,
+            "fee_bps": cfg["fee_bps"],
+            "slippage_bps": cfg["slippage_bps"],
+            "label_version": version,
+            "label_config": cfg,
+        }
+    tp_atr = cfg["tp_atr"]
+    sl_atr = cfg["sl_atr"]
+    horizon_hours = cfg["horizon_hours"]
+    is_default_wave = (
+        abs(tp_atr - 2.5) < 1e-6
+        and abs(sl_atr - 2.0) < 1e-6
+        and horizon_hours == 72
+        and abs(cfg["fee_bps"] - DEFAULT_FEE_BPS) < 1e-6
+        and abs(cfg["slippage_bps"]) < 1e-6
+    )
+    if is_default_wave:
+        version = WAVE_LABEL_VERSION
+    else:
+        cost_part = (
+            ""
+            if abs(total_cost_bps - DEFAULT_FEE_BPS) < 1e-6
+            else f"-c{_fmt_tag_bps(total_cost_bps)}bps"
+        )
+        version = (
+            f"atr-tp{_fmt_tag_tenths(tp_atr)}-sl{_fmt_tag_tenths(sl_atr)}"
+            f"-{horizon_hours}h{cost_part}-v1"
+        )
+    return {
+        "kind": "atr_barrier",
+        "horizon_bars": int(horizon_hours * 4),
+        "horizon_hours": int(horizon_hours),
+        "purge_hours": int(horizon_hours),
+        "tp_atr": tp_atr,
+        "sl_atr": sl_atr,
+        "acceptance_mode": "wave",
+        "fee": total_fee,
+        "fee_bps": cfg["fee_bps"],
+        "slippage_bps": cfg["slippage_bps"],
+        "label_version": version,
+        "label_config": cfg,
+    }
+
+
+def label_spec(label_mode: str | None = None, label_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return validated label specification dictionary for a label version or custom config."""
+    return resolve_label_spec(label_mode, label_config)
 
 
 def _with_six_4h_labels(frame: pd.DataFrame, *, fee: float) -> pd.DataFrame:
@@ -137,10 +319,15 @@ def _with_atr_barrier_labels(
     return frame
 
 
-def with_labels(analyzed: pd.DataFrame, *, label_mode: str = LABEL_VERSION) -> pd.DataFrame:
+def with_labels(
+    analyzed: pd.DataFrame,
+    *,
+    label_mode: str = LABEL_VERSION,
+    label_config: dict[str, Any] | None = None,
+) -> pd.DataFrame:
     """Attach strictly causal future outcome labels (and fee-adjusted net returns) to analyzed bars."""
     frame = analyzed.copy()
-    spec = label_spec(label_mode)
+    spec = resolve_label_spec(label_mode, label_config)
     if spec["kind"] == "atr_barrier":
         return _with_atr_barrier_labels(
             frame,

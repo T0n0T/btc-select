@@ -690,6 +690,19 @@ class Desktop:
                 for symbol in sorted(symbols):
                     await locks.enter_async_context(self.sync_locks.setdefault(symbol, asyncio.Lock()))
                 return await self._handle(method, params)
+        if method == "strategy_meta":
+            strategy = str(params.get("strategy") or "").strip()
+            if strategy not in self.strategies():
+                raise ValueError("策略不存在")
+            strategy_ref = (
+                strategy
+                if strategy in BUILTIN_STRATEGIES
+                else str(self.plugins / (strategy + ".py"))
+            )
+            async with self.query_slots:
+                from .strategy import strategy_meta
+
+                return await asyncio.to_thread(strategy_meta, strategy_ref, display_name=strategy)
         if method in ("signal_page", "model_report", "model_metrics"):
             readers = {
                 "signal_page": self.store.signal_page,
@@ -812,12 +825,32 @@ class Desktop:
                     raise ValueError("所选训练区间存在行情缺口，请先补齐 15 分钟数据")
             if params["strategy"] not in self.strategies():
                 raise ValueError("策略不存在")
+            raw_options = params.get("options")
+            resolved_cfg = None
+            if raw_options is not None:
+                from .training import build_desktop_training_config
+
+                strategy_ref = (
+                    params["strategy"]
+                    if params["strategy"] in BUILTIN_STRATEGIES
+                    else str(self.plugins / (params["strategy"] + ".py"))
+                )
+                resolved_cfg = await asyncio.to_thread(
+                    build_desktop_training_config,
+                    strategy_ref,
+                    int(params["trials"]),
+                    int(params["threads"]),
+                    history_days=days,
+                    options=raw_options,
+                )
+                resolved_cfg["strategy"] = params["strategy"]
             self.jobs.start(
                 symbol,
                 params["strategy"],
                 int(params["trials"]),
                 int(params["threads"]),
                 history_days=days,
+                config=resolved_cfg,
             )
         elif method == "pause_train":
             self.jobs.pause(symbol, True)

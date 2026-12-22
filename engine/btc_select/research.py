@@ -65,6 +65,7 @@ def engine_hash():
         "strategy.py",
         "ma144_strategy.py",
         "ma_cross_strategy.py",
+        "macd_deep_reversal_strategy.py",
         "price_action_strategies.py",
         "features.py",
         "signals.py",
@@ -411,7 +412,7 @@ class Research:
             if type(tier) is not int or tier not in TIERS:
                 raise ValueError("无效的研究档位")
             from .strategy import strategy_label_mode
-            from .signals import label_spec
+            from .signals import resolve_label_spec
 
             def original(name):
                 return name if name in BUILTIN_STRATEGIES else str(self.app.plugins / (name + ".py"))
@@ -429,6 +430,7 @@ class Research:
             raw["resources"] = {**resources, **raw.get("resources", {})}
             config = await asyncio.to_thread(resolve_config, raw, strategy=original(strategy))
             config["strategy"] = strategy
+            effective_label = resolve_label_spec(labels[0], config.get("label"))
             snapshot = await asyncio.to_thread(
                 create_snapshot, self.root, await asyncio.to_thread(self.app.history.read, symbol), symbol,
                 history_days=config["history_days"],
@@ -468,10 +470,10 @@ class Research:
                 "config": config,
                 "snapshot_id": snapshot["snapshot_id"],
                 "snapshot": snapshot,
-                "label_version": labels[0],
-                "acceptance_mode": label_spec(labels[0])["acceptance_mode"],
+                "label_version": effective_label["label_version"],
+                "acceptance_mode": effective_label["acceptance_mode"],
                 "rules_version": digest(
-                    {"label": label_spec(labels[0]), "code": engine_hash(), "tier": tier}
+                    {"label": effective_label, "code": engine_hash(), "tier": tier}
                 ),
                 "engine_hash": engine_hash(),
                 "strategy_hashes": hashes,

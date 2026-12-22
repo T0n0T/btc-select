@@ -90,21 +90,31 @@ def replay(frame, symbol, root: Path, timeline, thresholds, cursor, pending, now
         pending.append(dict(symbol=sym, time=t, side=side, atr=atr, version=ver))
     settled = []
     if pending:
-        # ATR and label_version are frozen per signal even if a new strategy has since been activated.
-        label_by_version = {}
+        # ATR and label_version/label_config are frozen per signal even if a new strategy is activated later.
+        label_by_version: dict[str, tuple[str, dict | None]] = {}
         for model in timeline:
             try:
                 parsed = json.loads(model["report"])
-                label_by_version[model["version"]] = parsed.get("label_version", LABEL_VERSION)
+                mode_val = parsed.get("label_version", LABEL_VERSION)
+                cfg_val = parsed.get("label_config")
+                if not isinstance(cfg_val, dict):
+                    cfg_val = None
+                label_by_version[model["version"]] = (mode_val, cfg_val)
             except (ValueError, TypeError):
-                label_by_version[model["version"]] = LABEL_VERSION
-        by_mode: dict[str, list[dict]] = {}
+                label_by_version[model["version"]] = (LABEL_VERSION, None)
+        by_spec: dict[tuple[str, str], tuple[str, dict | None, list[dict]]] = {}
         for item in pending:
-            mode = label_by_version.get(item.get("version"), LABEL_VERSION)
-            by_mode.setdefault(mode, []).append(item)
-        for mode, items in by_mode.items():
+            mode, cfg = label_by_version.get(item.get("version"), (LABEL_VERSION, None))
+            cfg_key = json.dumps(cfg, sort_keys=True) if cfg is not None else ""
+            bucket = by_spec.setdefault((mode, cfg_key), (mode, cfg, []))
+            bucket[2].append(item)
+        for mode, cfg, items in by_spec.values():
             atrs = {p["time"]: p["atr"] for p in items}
-            labels = with_labels(frame.assign(atr_4h=times.map(atrs)), label_mode=mode)
+            labels = with_labels(
+                frame.assign(atr_4h=times.map(atrs)),
+                label_mode=mode,
+                label_config=cfg,
+            )
             labels.index = times
             for item in items:
                 if item["time"] in labels.index:

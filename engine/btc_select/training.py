@@ -28,15 +28,25 @@ from .experiment_config import (
     DEFAULT_XGB_PARAMS,
     LEGACY_XGB_SEARCH_RANGES,
     WAVE_DEFAULT_XGB_PARAMS,
+    WAVE_XGB_SEARCH_RANGES,
     XGB_PARAM_ORDER,
     XGB_PARAM_SPECS,
 )
 from .portable_model import INFERENCE_FILE, PortableClassifier, save_portable_side
-from .signals import LABEL_VERSION, apply_wave_acceptance, evaluate, label_spec, with_labels
+from .signals import (
+    LABEL_VERSION,
+    apply_wave_acceptance,
+    evaluate,
+    label_spec,
+    resolve_label_spec,
+    with_labels,
+)
 from .strategy import (
     analyze,
+    classify_feature_group,
     declared_int_params,
     default_params,
+    is_czsc_feature,
     param_space,
     strategy_label_mode,
 )
@@ -127,8 +137,16 @@ def _training_strategy_info(strategy: str) -> dict[str, Any]:
     }
 
 
-def _legacy_raw_config(strategy: str, trials: int, threads: int) -> dict[str, Any]:
-    """Translate legacy train(trials, threads) calls into the canonical config schema."""
+def _legacy_raw_config(
+    strategy: str,
+    trials: int,
+    threads: int,
+    *,
+    label: dict[str, Any] | None = None,
+    features: dict[str, Any] | None = None,
+    history_days: int | str | None = None,
+) -> dict[str, Any]:
+    """Translate desktop/legacy train(trials, threads) calls into the canonical config schema."""
     space = param_space(strategy)
     n_trials = max(0, int(trials))
     if n_trials >= 2:
@@ -137,17 +155,24 @@ def _legacy_raw_config(strategy: str, trials: int, threads: int) -> dict[str, An
         side_trials = 1
     else:
         side_trials = 0
-    return {
+    default_label_mode = strategy_label_mode(strategy)
+    effective_label = resolve_label_spec(default_label_mode, label)
+    xgb_ranges = (
+        WAVE_XGB_SEARCH_RANGES
+        if effective_label["acceptance_mode"] == "wave"
+        else LEGACY_XGB_SEARCH_RANGES
+    )
+    raw: dict[str, Any] = {
         "schema_version": experiment_config.SCHEMA_VERSION,
         "strategy": strategy,
-        "features": {"czsc": "auto"},
+        "features": copy.deepcopy(features) if isinstance(features, dict) else {"czsc": "auto"},
         "windows": list(experiment_config.WINDOW_NAMES),
         "strategy_params": {
             name: {"min": int(bounds[0]), "max": int(bounds[1]), "step": 1}
             for name, bounds in space.items()
         },
         "xgb": {
-            side: copy.deepcopy(LEGACY_XGB_SEARCH_RANGES) for side in experiment_config.SIDES
+            side: copy.deepcopy(xgb_ranges) for side in experiment_config.SIDES
         },
         "search": {
             "strategy_trials": n_trials,
@@ -160,6 +185,48 @@ def _legacy_raw_config(strategy: str, trials: int, threads: int) -> dict[str, An
             "max_disk_bytes": experiment_config.DEFAULT_MAX_DISK_BYTES,
         },
     }
+    if label is not None:
+        raw["label"] = copy.deepcopy(label)
+    if history_days is not None:
+        raw["history_days"] = validate_history_days(history_days)
+    return raw
+
+
+def build_desktop_training_config(
+    strategy: str,
+    trials: int,
+    threads: int,
+    *,
+    history_days: int | str | None = None,
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build canonical automated training config from desktop UI options (label/exit & features)."""
+    label_raw: dict[str, Any] | None = None
+    features_raw: dict[str, Any] | None = None
+    if options is not None:
+        if not isinstance(options, dict):
+            raise ValueError("训练配置必须是对象")
+        allowed_opt_keys = {"label", "features"}
+        unknown = sorted(set(options) - allowed_opt_keys)
+        if unknown:
+            raise ValueError(f"训练配置包含未知字段: {unknown[0]}")
+        if "label" in options and options["label"] is not None:
+            if not isinstance(options["label"], dict):
+                raise ValueError("label 必须是对象")
+            label_raw = copy.deepcopy(options["label"])
+        if "features" in options and options["features"] is not None:
+            if not isinstance(options["features"], dict):
+                raise ValueError("features 必须是对象")
+            features_raw = copy.deepcopy(options["features"])
+    raw = _legacy_raw_config(
+        strategy,
+        trials,
+        threads,
+        label=label_raw,
+        features=features_raw,
+        history_days=history_days,
+    )
+    return _resolve_training_config(raw, strategy=strategy, trials=trials, threads=threads)
 
 
 def _resolve_training_config(
@@ -324,6 +391,7 @@ def _compose_manifest(
     *,
     output_dir: Path,
     label_mode: str,
+    label_config: dict[str, Any] | None = None,
     acceptance_mode: str,
     versions: dict[str, str],
     symbol: str,
@@ -363,6 +431,8 @@ def _compose_manifest(
             for side in ("B", "S")
         },
     }
+    if label_config is not None:
+        manifest["label_config"] = copy.deepcopy(label_config)
     if frozen:
         manifest["frozen"] = True
     return manifest
@@ -936,6 +1006,7 @@ def _evaluate_rolling_side_on_folds(
     threads: int,
     research_start: pd.Timestamp,
     label_mode: str = LABEL_VERSION,
+    label_config: dict[str, Any] | None = None,
     acceptance_mode: str = "standard",
     purge_hours: int = 24,
     seed: int = 42,
@@ -966,9 +1037,9 @@ def _evaluate_rolling_side_on_folds(
             ].reset_index(drop=True)
 
             # Label each bounded slice separately so future outcomes purge strictly at every boundary.
-            fit_labeled = with_labels(fit_raw, label_mode=label_mode)
-            cal_labeled = with_labels(cal_raw, label_mode=label_mode)
-            val_labeled = with_labels(val_raw, label_mode=label_mode)
+            fit_labeled = with_labels(fit_raw, label_mode=label_mode, label_config=label_config)
+            cal_labeled = with_labels(cal_raw, label_mode=label_mode, label_config=label_config)
+            val_labeled = with_labels(val_raw, label_mode=label_mode, label_config=label_config)
 
             # Only build combined pre-val frame if calendar calibration slice is sparse.
             cal_c_mask = cal_labeled[signal_col].eq(1) & cal_labeled[label_col].notna()
@@ -979,7 +1050,7 @@ def _evaluate_rolling_side_on_folds(
                 full_raw = analyzed_research.loc[
                     (analyzed_research["date"] >= train_start) & (analyzed_research["date"] < val_start)
                 ].reset_index(drop=True)
-                full_train_labeled = with_labels(full_raw, label_mode=label_mode)
+                full_train_labeled = with_labels(full_raw, label_mode=label_mode, label_config=label_config)
 
             bundle, fit_info = _fit_and_calibrate_side(
                 fit_labeled,
@@ -1091,6 +1162,7 @@ def _run_rolling_pair(
     threads: int,
     research_start: pd.Timestamp,
     label_mode: str = LABEL_VERSION,
+    label_config: dict[str, Any] | None = None,
     acceptance_mode: str = "standard",
     purge_hours: int = 24,
     feature_cols: list[str] | None = None,
@@ -1110,6 +1182,7 @@ def _run_rolling_pair(
         threads=threads,
         research_start=research_start,
         label_mode=label_mode,
+        label_config=label_config,
         acceptance_mode=acceptance_mode,
         purge_hours=purge_hours,
         seed=seed,
@@ -1125,6 +1198,7 @@ def _run_rolling_pair(
         threads=threads,
         research_start=research_start,
         label_mode=label_mode,
+        label_config=label_config,
         acceptance_mode=acceptance_mode,
         purge_hours=purge_hours,
         seed=seed,
@@ -1275,6 +1349,16 @@ def _apply_data_cutoff(
     return clean_frame
 
 
+def _discrete_space_size(ranges: dict[str, tuple[int, int, int]]) -> int:
+    total = 1
+    for lo, hi, step in ranges.values():
+        count = ((hi - lo) // max(1, step)) + 1
+        total *= max(1, count)
+        if total > 1_000_000:
+            return total
+    return total
+
+
 def _run_optuna_strategy_search(
     research_df: pd.DataFrame,
     optuna_folds: list[dict[str, Any]],
@@ -1291,6 +1375,7 @@ def _run_optuna_strategy_search(
     storage: optuna.storages.RDBStorage,
     on_trial_complete: Callable[[int, float, str], None] | None = None,
     label_mode: str = LABEL_VERSION,
+    label_config: dict[str, Any] | None = None,
     acceptance_mode: str = "standard",
     opt_tier: str = DEFAULT_TIER,
     purge_hours: int = 24,
@@ -1304,7 +1389,7 @@ def _run_optuna_strategy_search(
     count_failed: bool = False,
     search_window: str | None = None,
 ) -> tuple[dict[str, int], float | None, int]:
-    """Optimize strategy param_space on rolling validation folds using Spec 5.3 objective."""
+    """Optimize strategy param_space on rolling validation folds with automated early stopping."""
     ranges: dict[str, tuple[int, int, int]] = {}
     for name, bounds in (space or {}).items():
         if len(bounds) >= 3:
@@ -1342,6 +1427,10 @@ def _run_optuna_strategy_search(
     if n_trials <= 0 or not ranges:
         return effective_initial, None, 0
 
+    space_size = _discrete_space_size(ranges)
+    effective_target = min(int(n_trials), space_size)
+    patience = max(6, min(12, effective_target // 2)) if effective_target >= 8 else None
+
     xgb_seed = dict(base_xgb or (WAVE_DEFAULT_XGB_PARAMS if acceptance_mode == "wave" else DEFAULT_XGB_PARAMS))
     xgb_seed_b = dict(base_xgb_b or xgb_seed)
     xgb_seed_s = dict(base_xgb_s or xgb_seed)
@@ -1362,17 +1451,32 @@ def _run_optuna_strategy_search(
         }
         study.enqueue_trial(init_params)
 
-    remaining = max(0, n_trials - already_completed)
+    remaining = max(0, effective_target - already_completed)
     completed = already_completed
     if already_completed > 0:
-        resume_frac = 0.08 + 0.37 * (min(already_completed, n_trials) / max(1, n_trials))
+        resume_frac = 0.08 + 0.37 * (min(already_completed, effective_target) / max(1, effective_target))
         _emit_progress(
             progress,
             resume_frac,
-            f"Resuming Optuna tuning ({already_completed}/{n_trials} completed)",
+            f"Resuming Optuna tuning ({already_completed}/{effective_target} completed)",
         )
     else:
-        _emit_progress(progress, 0.08, f"Starting Optuna tuning ({n_trials} trials)")
+        _emit_progress(progress, 0.08, f"Starting Optuna tuning ({effective_target} trials)")
+
+    seen_combos: set[tuple[tuple[str, int], ...]] = {
+        tuple(sorted((k, int(v)) for k, v in t.params.items()))
+        for t in study.trials
+        if t.state == optuna.trial.TrialState.COMPLETE
+    }
+    best_seen = float("-inf")
+    stagnant = 0
+    for past in study.trials:
+        if past.state == optuna.trial.TrialState.COMPLETE and past.value is not None:
+            if float(past.value) > best_seen + 1e-4:
+                best_seen = float(past.value)
+                stagnant = 0
+            else:
+                stagnant += 1
 
     def _objective(trial: optuna.Trial) -> float:
         nonlocal completed
@@ -1404,6 +1508,7 @@ def _run_optuna_strategy_search(
             threads=worker_threads,
             research_start=research_start,
             label_mode=label_mode,
+            label_config=label_config,
             acceptance_mode=acceptance_mode,
             purge_hours=purge_hours,
             feature_cols=feature_cols,
@@ -1421,15 +1526,42 @@ def _run_optuna_strategy_search(
             acceptance_mode=acceptance_mode,
         )
         completed += 1
-        frac = 0.08 + 0.37 * (min(completed, n_trials) / max(1, n_trials))
-        msg = f"Optuna trial {completed}/{n_trials}"
+        frac = 0.08 + 0.37 * (min(completed, effective_target) / max(1, effective_target))
+        msg = f"Optuna trial {completed}/{effective_target}"
         _emit_progress(progress, frac, msg)
         if on_trial_complete is not None:
             on_trial_complete(completed, frac, msg)
         return val_score
 
-    if remaining > 0:
-        study.optimize(_objective, n_trials=remaining, n_jobs=1)
+    def _early_stop_cb(st: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
+        nonlocal best_seen, stagnant
+        if trial.state != optuna.trial.TrialState.COMPLETE or trial.value is None:
+            return
+        combo = tuple(sorted((k, int(v)) for k, v in trial.params.items()))
+        seen_combos.add(combo)
+        if float(trial.value) > best_seen + 1e-4:
+            best_seen = float(trial.value)
+            stagnant = 0
+        else:
+            stagnant += 1
+        if len(seen_combos) >= space_size:
+            _emit_progress(
+                progress,
+                0.45,
+                f"Optuna 自动早停：参数空间已完整遍历 ({completed}/{effective_target})",
+            )
+            st.stop()
+            return
+        if patience is not None and stagnant >= patience:
+            _emit_progress(
+                progress,
+                0.45,
+                f"Optuna 自动早停：连续 {stagnant} 轮无提升 ({completed}/{effective_target})",
+            )
+            st.stop()
+
+    if remaining > 0 and len(seen_combos) < space_size and (patience is None or stagnant < patience):
+        study.optimize(_objective, n_trials=remaining, n_jobs=1, callbacks=[_early_stop_cb])
 
     complete_trials = [t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE]
     if not complete_trials:
@@ -1453,6 +1585,7 @@ def _compare_windows(
     worker_threads: int,
     research_start: pd.Timestamp,
     label_mode: str = LABEL_VERSION,
+    label_config: dict[str, Any] | None = None,
     acceptance_mode: str = "standard",
     opt_tier: str = DEFAULT_TIER,
     purge_hours: int = 24,
@@ -1498,6 +1631,7 @@ def _compare_windows(
             threads=worker_threads,
             research_start=research_start,
             label_mode=label_mode,
+            label_config=label_config,
             acceptance_mode=acceptance_mode,
             purge_hours=purge_hours,
             feature_cols=feature_cols,
@@ -1548,6 +1682,7 @@ def _compare_czsc(
     worker_threads: int,
     research_start: pd.Timestamp,
     label_mode: str = LABEL_VERSION,
+    label_config: dict[str, Any] | None = None,
     acceptance_mode: str = "standard",
     opt_tier: str = DEFAULT_TIER,
     purge_hours: int = 24,
@@ -1597,6 +1732,7 @@ def _compare_czsc(
             threads=worker_threads,
             research_start=research_start,
             label_mode=label_mode,
+            label_config=label_config,
             acceptance_mode=acceptance_mode,
             purge_hours=purge_hours,
             feature_cols=feature_cols,
@@ -1635,6 +1771,224 @@ def _compare_czsc(
 
     chosen_use_czsc = czsc_scores["on"] >= czsc_scores["off"] - 1e-6
     return czsc_cmp, chosen_use_czsc
+
+
+def _pilot_gain_ranking(
+    analyzed_pool: pd.DataFrame,
+    pre_val_end: pd.Timestamp,
+    feature_cols: list[str],
+    *,
+    label_mode: str,
+    label_config: dict[str, Any] | None,
+    xgb_b: dict[str, Any],
+    xgb_s: dict[str, Any],
+    threads: int,
+    seed: int,
+) -> list[str]:
+    """Rank feature_cols by strictly pre-validation XGBoost gain (zero overlap with common_folds)."""
+    if len(feature_cols) <= 4:
+        return list(feature_cols)
+    pre_raw = analyzed_pool.loc[analyzed_pool["date"] < pre_val_end].reset_index(drop=True)
+    if pre_raw.empty:
+        return list(feature_cols)
+    pre_labeled = with_labels(pre_raw, label_mode=label_mode, label_config=label_config)
+    gains = {col: 0.0 for col in feature_cols}
+    fitted_any = False
+    for side, xgb_params in (("B", xgb_b), ("S", xgb_s)):
+        sig_col = SIDE_CONFIG[side]["signal_col"]
+        lbl_col = SIDE_CONFIG[side]["label_col"]
+        mask = pre_labeled[sig_col].eq(1) & pre_labeled[lbl_col].notna()
+        if int(mask.sum()) < MIN_FIT_SAMPLES:
+            continue
+        y = (pre_labeled.loc[mask, lbl_col].to_numpy(dtype=np.float64) >= 0.5).astype(np.int32)
+        pos = int(y.sum())
+        if pos < MIN_CLASS_SAMPLES_FIT or (len(y) - pos) < MIN_CLASS_SAMPLES_FIT:
+            continue
+        x = pre_labeled.loc[mask, feature_cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
+        x = np.where(np.isfinite(x), x, np.nan)
+        med = np.nanmedian(x, axis=0)
+        med = np.where(np.isfinite(med), med, 0.0)
+        nan_mask = np.isnan(x)
+        if nan_mask.any():
+            x[nan_mask] = np.take(med, np.where(nan_mask)[1])
+        model = xgboost.XGBClassifier(
+            n_estimators=int(xgb_params.get("n_estimators", 90)),
+            max_depth=int(xgb_params.get("max_depth", 3)),
+            learning_rate=float(xgb_params.get("learning_rate", 0.05)),
+            min_child_weight=int(xgb_params.get("min_child_weight", 5)),
+            subsample=float(xgb_params.get("subsample", 0.8)),
+            colsample_bytree=float(xgb_params.get("colsample_bytree", 0.8)),
+            reg_lambda=float(xgb_params.get("reg_lambda", 2.0)),
+            objective="binary:logistic",
+            eval_metric="logloss",
+            n_jobs=max(1, int(threads)),
+            random_state=int(seed),
+            tree_method="hist",
+        )
+        model.fit(x, y)
+        scores = model.get_booster().get_score(importance_type="gain")
+        for key, val in scores.items():
+            if key.startswith("f") and key[1:].isdigit():
+                idx = int(key[1:])
+                if 0 <= idx < len(feature_cols):
+                    gains[feature_cols[idx]] += float(val)
+        fitted_any = True
+    if not fitted_any:
+        return list(feature_cols)
+    return sorted(feature_cols, key=lambda c: (-gains[c], feature_cols.index(c)))
+
+
+_ABLATION_GROUP_LABELS: dict[str, str] = {
+    "15m": "移除 15m 特征",
+    "1h": "移除 1h 特征",
+    "4h": "移除 4h 特征",
+    "1d": "移除 1d 特征",
+    "core": "移除策略核心特征",
+}
+
+
+def _run_feature_ablation(
+    analyzed_pool: pd.DataFrame,
+    common_folds: list[dict[str, Any]],
+    chosen_window: dict[str, str | None],
+    *,
+    pair: str,
+    worker_threads: int,
+    research_start: pd.Timestamp,
+    label_mode: str = LABEL_VERSION,
+    label_config: dict[str, Any] | None = None,
+    acceptance_mode: str = "standard",
+    opt_tier: str = DEFAULT_TIER,
+    purge_hours: int = 24,
+    base_xgb: dict[str, Any] | None = None,
+    base_xgb_b: dict[str, Any] | None = None,
+    base_xgb_s: dict[str, Any] | None = None,
+    feature_cfg: dict[str, Any] | None = None,
+    seed: int = 42,
+) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
+    """Evaluate leak-free feature ablation subsets on identical common rolling folds."""
+    resolved_feature_cfg = feature_cfg or copy.deepcopy(experiment_config.DEFAULT_FEATURES)
+    pool_cols = _select_feature_columns(analyzed_pool, resolved_feature_cfg, strict=True)
+    if not common_folds or len(pool_cols) <= 1:
+        use_czsc_flag = any(is_czsc_feature(c) for c in pool_cols)
+        return {}, list(pool_cols), use_czsc_flag
+
+    win_b = chosen_window["B"] or ("full" if acceptance_mode == "wave" else "1y")
+    win_s = chosen_window["S"] or ("full" if acceptance_mode == "wave" else "1y")
+    xgb_seed = dict(base_xgb or (WAVE_DEFAULT_XGB_PARAMS if acceptance_mode == "wave" else DEFAULT_XGB_PARAMS))
+    xgb_seed_b = dict(base_xgb_b or xgb_seed)
+    xgb_seed_s = dict(base_xgb_s or xgb_seed)
+
+    candidates: list[tuple[str, str, list[str]]] = []
+    seen_sets: set[frozenset[str]] = set()
+
+    def _add_candidate(key: str, label: str, cols: list[str]) -> None:
+        if not cols:
+            return
+        sig = frozenset(cols)
+        if sig in seen_sets:
+            return
+        seen_sets.add(sig)
+        candidates.append((key, label, list(cols)))
+
+    _add_candidate("pool_all", "候选全量特征", pool_cols)
+
+    non_czsc = [c for c in pool_cols if not is_czsc_feature(c)]
+    if non_czsc and len(non_czsc) < len(pool_cols):
+        _add_candidate("without_czsc", "移除 CZSC 特征", non_czsc)
+
+    base_for_groups = non_czsc if len(non_czsc) >= 6 else pool_cols
+    groups_present: dict[str, list[str]] = {}
+    for col in base_for_groups:
+        groups_present.setdefault(classify_feature_group(col), []).append(col)
+    for grp in ("15m", "1h", "1d", "4h"):
+        if grp in groups_present:
+            dropped = [c for c in base_for_groups if classify_feature_group(c) != grp]
+            if len(dropped) >= 4:
+                _add_candidate(
+                    f"drop_{grp}",
+                    _ABLATION_GROUP_LABELS.get(grp, f"移除 {grp} 特征"),
+                    dropped,
+                )
+
+    pre_val_end = min(f["val_start"] for f in common_folds)
+    rank_pool = non_czsc if len(non_czsc) >= 12 else pool_cols
+    if len(rank_pool) >= 10:
+        ranked = _pilot_gain_ranking(
+            analyzed_pool,
+            pre_val_end,
+            rank_pool,
+            label_mode=label_mode,
+            label_config=label_config,
+            xgb_b=xgb_seed_b,
+            xgb_s=xgb_seed_s,
+            threads=worker_threads,
+            seed=int(seed),
+        )
+        half_k = len(ranked) // 2
+        if half_k >= 6 and half_k < len(ranked):
+            _add_candidate(f"top_{half_k}", f"增益精简 Top {half_k}", ranked[:half_k])
+        for k in (16, 10):
+            if len(ranked) > k + 2 and k >= 6:
+                _add_candidate(f"top_{k}", f"增益精简 Top {k}", ranked[:k])
+
+    ablation_cmp: dict[str, dict[str, Any]] = {}
+    best_key = candidates[0][0]
+    best_adj_score = float("-inf")
+    cols_by_key: dict[str, list[str]] = {}
+
+    for key, label, cols in candidates:
+        cols_by_key[key] = cols
+        res = _run_rolling_pair(
+            analyzed_pool,
+            common_folds,
+            window_b=win_b,
+            window_s=win_s,
+            pair=pair,
+            xgb_b=xgb_seed_b,
+            xgb_s=xgb_seed_s,
+            threads=worker_threads,
+            research_start=research_start,
+            label_mode=label_mode,
+            label_config=label_config,
+            acceptance_mode=acceptance_mode,
+            purge_hours=purge_hours,
+            feature_cols=cols,
+            seed=int(seed),
+        )
+        viable = tuple(s for s in ("B", "S") if _side_viable_in_folds(res[s]["fold_records"])) or ("B", "S")
+        raw_score = score_joint_metrics(
+            res["metrics"],
+            active_sides=viable,
+            num_folds=len(common_folds),
+            brier_by_side=res["brier"],
+            tier=opt_tier,
+            acceptance_mode=acceptance_mode,
+        )
+        # Mild parsimony bias avoids noisy high-dimensional ties winning by chance.
+        adj_score = float(raw_score) - 0.00025 * len(cols)
+        if adj_score > best_adj_score + 1e-9:
+            best_adj_score = adj_score
+            best_key = key
+        ablation_cmp[key] = {
+            "status": "evaluated",
+            "label": label,
+            "use_czsc": any(is_czsc_feature(c) for c in cols),
+            "folds_evaluated": len(common_folds),
+            "feature_count": len(cols),
+            "features": list(cols),
+            "metrics": res["metrics"],
+            "calibration_brier": res["brier"],
+            "score": round(float(raw_score), 6),
+            "adjusted_score": round(float(adj_score), 6),
+            "selected": False,
+        }
+
+    if best_key in ablation_cmp:
+        ablation_cmp[best_key]["selected"] = True
+    chosen_cols = list(cols_by_key[best_key])
+    chosen_use_czsc = any(is_czsc_feature(c) for c in chosen_cols)
+    return ablation_cmp, chosen_cols, chosen_use_czsc
 
 
 def _cast_xgb_param_value(name: str, value: Any) -> int | float:
@@ -1725,6 +2079,7 @@ def _refine_xgb_per_side(
     progress: Callable[[float, str], None] | None,
     storage: optuna.storages.RDBStorage,
     label_mode: str = LABEL_VERSION,
+    label_config: dict[str, Any] | None = None,
     acceptance_mode: str = "standard",
     opt_tier: str = DEFAULT_TIER,
     purge_hours: int = 24,
@@ -1733,11 +2088,12 @@ def _refine_xgb_per_side(
     seed: int = 42,
     count_failed: bool = False,
 ) -> dict[str, dict[str, Any]]:
-    """Run independent per-side Optuna XGBoost hyperparameter refinement."""
+    """Run independent per-side Optuna XGBoost hyperparameter refinement with automatic early stopping."""
     defaults = WAVE_DEFAULT_XGB_PARAMS if acceptance_mode == "wave" else DEFAULT_XGB_PARAMS
     if xgb_specs is None:
+        default_ranges = WAVE_XGB_SEARCH_RANGES if acceptance_mode == "wave" else LEGACY_XGB_SEARCH_RANGES
         xgb_specs = {
-            side: copy.deepcopy(LEGACY_XGB_SEARCH_RANGES) for side in ("B", "S")
+            side: copy.deepcopy(default_ranges) for side in ("B", "S")
         }
     trials_map = {"B": 0, "S": 0}
     if xgb_trials:
@@ -1752,6 +2108,7 @@ def _refine_xgb_per_side(
         and any(
             isinstance(xgb_specs[side].get(name), dict) for name in XGB_PARAM_ORDER
         )
+        and int(analyzed_research[SIDE_CONFIG[side]["signal_col"]].eq(1).sum()) >= MIN_FIT_SAMPLES
     }
     if not active_sides:
         return xgb_by_side
@@ -1770,6 +2127,7 @@ def _refine_xgb_per_side(
         if not eval_folds:
             continue
         side_trials = int(trials_map[side])
+        side_patience = max(4, side_trials // 2) if side_trials >= 6 else None
 
         side_study = optuna.create_study(
             study_name=f"xgb_refine_{side}",
@@ -1789,6 +2147,16 @@ def _refine_xgb_per_side(
                     if isinstance(side_specs.get(name), dict)
                 }
             )
+
+        best_side = float("-inf")
+        side_stagnant = 0
+        for past in side_study.trials:
+            if past.state == optuna.trial.TrialState.COMPLETE and past.value is not None:
+                if float(past.value) > best_side + 1e-4:
+                    best_side = float(past.value)
+                    side_stagnant = 0
+                else:
+                    side_stagnant += 1
 
         def _side_objective(
             trial: optuna.Trial,
@@ -1811,6 +2179,7 @@ def _refine_xgb_per_side(
                 threads=worker_threads,
                 research_start=research_start,
                 label_mode=label_mode,
+                label_config=label_config,
                 acceptance_mode=acceptance_mode,
                 purge_hours=purge_hours,
                 seed=int(seed),
@@ -1825,9 +2194,21 @@ def _refine_xgb_per_side(
                 acceptance_mode=acceptance_mode,
             )
 
+        def _side_early_stop(st: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
+            nonlocal best_side, side_stagnant
+            if trial.state != optuna.trial.TrialState.COMPLETE or trial.value is None:
+                return
+            if float(trial.value) > best_side + 1e-4:
+                best_side = float(trial.value)
+                side_stagnant = 0
+            else:
+                side_stagnant += 1
+            if side_patience is not None and side_stagnant >= side_patience:
+                st.stop()
+
         remaining = max(0, side_trials - already_completed)
-        if remaining > 0:
-            side_study.optimize(_side_objective, n_trials=remaining, n_jobs=1)
+        if remaining > 0 and (side_patience is None or side_stagnant < side_patience):
+            side_study.optimize(_side_objective, n_trials=remaining, n_jobs=1, callbacks=[_side_early_stop])
         complete_trials = [t for t in side_study.trials if t.state == optuna.trial.TrialState.COMPLETE]
         if complete_trials and side_study.best_value > -500.0:
             bp = side_study.best_params
@@ -1859,6 +2240,7 @@ def _collect_rolling_folds(
     worker_threads: int,
     research_start: pd.Timestamp,
     label_mode: str = LABEL_VERSION,
+    label_config: dict[str, Any] | None = None,
     acceptance_mode: str = "standard",
     purge_hours: int = 24,
     seed: int = 42,
@@ -1880,6 +2262,7 @@ def _collect_rolling_folds(
             threads=worker_threads,
             research_start=research_start,
             label_mode=label_mode,
+            label_config=label_config,
             acceptance_mode=acceptance_mode,
             purge_hours=purge_hours,
             seed=int(seed),
@@ -1921,6 +2304,7 @@ def _fit_final_models(
     saved_final_models: dict[str, Any] | None = None,
     on_side_complete: Callable[[str, dict[str, Any]], None] | None = None,
     label_mode: str = LABEL_VERSION,
+    label_config: dict[str, Any] | None = None,
     acceptance_mode: str = "standard",
     purge_hours: int = 24,
     seed: int = 42,
@@ -1957,8 +2341,8 @@ def _fit_final_models(
             (analyzed_research["date"] >= cal_start) & (analyzed_research["date"] < sealed_start)
         ].reset_index(drop=True)
 
-        fit_labeled = with_labels(fit_raw, label_mode=label_mode)
-        cal_labeled = with_labels(cal_raw, label_mode=label_mode)
+        fit_labeled = with_labels(fit_raw, label_mode=label_mode, label_config=label_config)
+        cal_labeled = with_labels(cal_raw, label_mode=label_mode, label_config=label_config)
 
         sig_col = SIDE_CONFIG[side]["signal_col"]
         lbl_col = SIDE_CONFIG[side]["label_col"]
@@ -1970,7 +2354,7 @@ def _fit_final_models(
             full_raw = analyzed_research.loc[
                 (analyzed_research["date"] >= train_start) & (analyzed_research["date"] < sealed_start)
             ].reset_index(drop=True)
-            full_train_labeled = with_labels(full_raw, label_mode=label_mode)
+            full_train_labeled = with_labels(full_raw, label_mode=label_mode, label_config=label_config)
 
         side_dir = output_dir / f"side_{side}"
 
@@ -2033,13 +2417,14 @@ def _evaluate_sealed_holdout(
     params_arg: dict[str, int] | None,
     sealed_start: pd.Timestamp,
     label_mode: str = LABEL_VERSION,
+    label_config: dict[str, Any] | None = None,
     acceptance_mode: str = "standard",
     rolling_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate frozen candidate models once on the untouched 1-year sealed test set."""
     full_analyzed = analyze(clean_frame, symbol, strategy, use_czsc=chosen_use_czsc, params=params_arg)
     sealed_analyzed = full_analyzed.loc[full_analyzed["date"] >= sealed_start].reset_index(drop=True)
-    sealed_labeled = with_labels(sealed_analyzed, label_mode=label_mode)
+    sealed_labeled = with_labels(sealed_analyzed, label_mode=label_mode, label_config=label_config)
     sealed_scored = sealed_labeled.copy()
 
     for side in ("B", "S"):
@@ -2098,12 +2483,15 @@ def _insufficient_report(
     split: dict[str, Any],
     reason: str,
     label_mode: str = LABEL_VERSION,
+    label_config: dict[str, Any] | None = None,
     resolved_config: dict[str, Any] | None = None,
     feature_cfg: dict[str, Any] | None = None,
     frozen: bool = False,
 ) -> dict[str, Any]:
     """Persist and return an honest empty report when history is insufficient."""
-    spec = label_spec(label_mode)
+    spec = resolve_label_spec(label_mode, label_config)
+    label_version = str(spec["label_version"])
+    resolved_label_cfg = dict(spec["label_config"])
     acceptance_mode = str(spec["acceptance_mode"])
     purge_hours = int(spec["purge_hours"])
     metrics = empty_metrics(acceptance_mode)
@@ -2142,7 +2530,8 @@ def _insufficient_report(
         "schema_version": SCHEMA_VERSION,
         "model_version": output.name,
         "engine_version": MODEL_ENGINE_VERSION,
-        "label_version": label_mode,
+        "label_version": label_version,
+        "label_config": resolved_label_cfg,
         "acceptance_mode": acceptance_mode,
         "symbol": symbol,
         "strategy": strategy,
@@ -2161,7 +2550,8 @@ def _insufficient_report(
         "schema_version": SCHEMA_VERSION,
         "model_version": output.name,
         "engine_version": MODEL_ENGINE_VERSION,
-        "label_version": label_mode,
+        "label_version": label_version,
+        "label_config": resolved_label_cfg,
         "acceptance_mode": acceptance_mode,
         "versions": _runtime_versions(),
         "symbol": symbol,
@@ -2385,6 +2775,7 @@ def _research_report_payload(
     symbol: str,
     strategy: str,
     label_mode: str,
+    label_config: dict[str, Any] | None = None,
     acceptance_mode: str,
     purge_hours: int,
     versions: dict[str, str],
@@ -2405,6 +2796,7 @@ def _research_report_payload(
     rolling_metrics: dict[str, Any],
     window_cmp: dict[str, Any],
     czsc_cmp: dict[str, Any],
+    feature_ablation: dict[str, Any] | None = None,
     research_start: Any,
     research_end: Any,
     research_bars: int,
@@ -2451,7 +2843,17 @@ def _research_report_payload(
     )
     if reason:
         details = f"{details} | {reason}"
-    return {
+    rolling_block: dict[str, Any] = {
+        "total_folds": len(folds),
+        "common_fold_indices": list(common_fold_ids),
+        "metrics": rolling_metrics,
+        "window_comparison": window_cmp,
+        "czsc_comparison": czsc_cmp,
+        "feature_columns": list(feature_columns),
+    }
+    if feature_ablation:
+        rolling_block["feature_ablation"] = feature_ablation
+    payload = {
         "schema_version": SCHEMA_VERSION,
         "model_version": output_dir.name,
         "engine_version": MODEL_ENGINE_VERSION,
@@ -2485,14 +2887,7 @@ def _research_report_payload(
         "selection": selection,
         "sides": side_payload,
         "folds": ordered_folds,
-        "rolling_validation": {
-            "total_folds": len(folds),
-            "common_fold_indices": list(common_fold_ids),
-            "metrics": rolling_metrics,
-            "window_comparison": window_cmp,
-            "czsc_comparison": czsc_cmp,
-            "feature_columns": list(feature_columns),
-        },
+        "rolling_validation": rolling_block,
         "sealed_test": {
             "status": "not_evaluated",
             "reason": "Research-only run; sealed holdout was not accessed or evaluated.",
@@ -2504,6 +2899,9 @@ def _research_report_payload(
             "metrics": None,
         },
     }
+    if label_config is not None:
+        payload["label_config"] = copy.deepcopy(label_config)
+    return payload
 
 
 def _run_frozen_training(
@@ -2523,6 +2921,7 @@ def _run_frozen_training(
     worker_threads: int,
     seed: int,
     label_mode: str,
+    label_config: dict[str, Any] | None = None,
     acceptance_mode: str,
     purge_hours: int,
     opt_tier: str,
@@ -2586,6 +2985,7 @@ def _run_frozen_training(
         worker_threads=worker_threads,
         research_start=research_start,
         label_mode=label_mode,
+        label_config=label_config,
         acceptance_mode=acceptance_mode,
         purge_hours=purge_hours,
         seed=int(seed),
@@ -2604,6 +3004,7 @@ def _run_frozen_training(
         saved_final_models={},
         on_side_complete=None,
         label_mode=label_mode,
+        label_config=label_config,
         acceptance_mode=acceptance_mode,
         purge_hours=purge_hours,
         seed=int(seed),
@@ -2643,6 +3044,7 @@ def _run_frozen_training(
         params_arg=best_params or None,
         sealed_start=sealed_start,
         label_mode=label_mode,
+        label_config=label_config,
         acceptance_mode=acceptance_mode,
         rolling_metrics=rolling_metrics,
     )
@@ -2681,6 +3083,7 @@ def _run_frozen_training(
     manifest = _compose_manifest(
         output_dir=output_dir,
         label_mode=label_mode,
+        label_config=label_config,
         acceptance_mode=acceptance_mode,
         versions=versions,
         symbol=symbol,
@@ -2767,6 +3170,8 @@ def _run_frozen_training(
             "metrics": sealed_metrics,
         },
     }
+    if label_config is not None:
+        report["label_config"] = copy.deepcopy(label_config)
     _atomic_write_json(output_dir / MANIFEST_FILENAME, manifest)
     _atomic_write_json(output_dir / REPORT_FILENAME, report)
     _clear_checkpoint(output_dir)
@@ -2842,7 +3247,16 @@ def train(
     }
     xgb_specs = copy.deepcopy(resolved_config["xgb"])
     feature_mode = feature_cfg["czsc"]
-    primary_use_czsc = True if feature_mode == "auto" else bool(feature_mode)
+    ablation_mode = feature_cfg.get("ablation") == "auto"
+    explicit_include = feature_cfg.get("include")
+    if explicit_include is not None:
+        include_has_czsc = any(is_czsc_feature(c) for c in explicit_include)
+        if feature_mode == "auto":
+            primary_use_czsc = include_has_czsc
+        else:
+            primary_use_czsc = bool(feature_mode)
+    else:
+        primary_use_czsc = True if feature_mode == "auto" else bool(feature_mode)
 
     frozen_mode = frozen_selection is not None
     deferred_sealed = (
@@ -2851,8 +3265,10 @@ def train(
         and before_sealed is not None
     )
 
-    label_mode = strategy_label_mode(strategy)
-    spec = label_spec(label_mode)
+    default_label_mode = strategy_label_mode(strategy)
+    spec = resolve_label_spec(default_label_mode, resolved_config.get("label"))
+    label_mode = str(spec["label_version"])
+    label_config = dict(spec["label_config"])
     acceptance_mode = str(spec["acceptance_mode"])
     purge_hours = int(spec["purge_hours"])
     opt_tier = str(selection_tier) if selection_tier is not None else (
@@ -3002,6 +3418,7 @@ def train(
                 symbol=symbol,
                 strategy=strategy,
                 label_mode=label_mode,
+                label_config=label_config,
                 acceptance_mode=acceptance_mode,
                 purge_hours=purge_hours,
                 versions=_runtime_versions(),
@@ -3055,6 +3472,7 @@ def train(
             split=split,
             reason=reason,
             label_mode=label_mode,
+            label_config=label_config,
             resolved_config=resolved_config,
             feature_cfg=feature_cfg,
             frozen=frozen_mode,
@@ -3081,6 +3499,7 @@ def train(
             worker_threads=worker_threads,
             seed=seed,
             label_mode=label_mode,
+            label_config=label_config,
             acceptance_mode=acceptance_mode,
             purge_hours=purge_hours,
             opt_tier=opt_tier,
@@ -3107,6 +3526,8 @@ def train(
     window_cmp: dict[str, Any] = {}
     chosen_window: dict[str, Any] = {"B": None, "S": None}
     czsc_cmp: dict[str, Any] = {}
+    feature_ablation: dict[str, Any] = {}
+    ablated_feature_cols: list[str] | None = None
     chosen_use_czsc = primary_use_czsc
     xgb_by_side: dict[str, dict[str, Any]] = {}
     ordered_folds: list[dict[str, Any]] = []
@@ -3152,6 +3573,7 @@ def train(
                 storage=storage,
                 on_trial_complete=_on_strategy_trial,
                 label_mode=label_mode,
+                label_config=label_config,
                 acceptance_mode=acceptance_mode,
                 opt_tier=opt_tier,
                 purge_hours=purge_hours,
@@ -3203,6 +3625,7 @@ def train(
                 worker_threads=worker_threads,
                 research_start=research_start,
                 label_mode=label_mode,
+                label_config=label_config,
                 acceptance_mode=acceptance_mode,
                 opt_tier=opt_tier,
                 purge_hours=purge_hours,
@@ -3225,12 +3648,91 @@ def train(
                 persist=True,
             )
 
+        saved_ablation = checkpoint.get("feature_ablation")
         saved_czsc = checkpoint.get("czsc_comparison")
-        if isinstance(saved_czsc, dict) and saved_czsc.get("done"):
+        if ablation_mode:
+            if isinstance(saved_ablation, dict) and saved_ablation.get("done"):
+                feature_ablation = saved_ablation.get("ablation") or {}
+                ablated_feature_cols = list(saved_ablation.get("chosen_feature_cols") or []) or None
+                chosen_use_czsc = bool(saved_ablation.get("chosen_use_czsc", primary_use_czsc))
+                czsc_cmp = (
+                    saved_czsc.get("czsc_cmp")
+                    if isinstance(saved_czsc, dict) and saved_czsc.get("done")
+                    else _skipped_czsc_comparison(
+                        "Auto feature ablation enabled; see feature_ablation.",
+                        acceptance_mode,
+                    )
+                )
+                _report_progress(0.72, "Restored auto feature ablation", stage="refine_xgb")
+            else:
+                _report_progress(
+                    0.65,
+                    "Running automated feature ablation on common rolling folds",
+                    stage="compare_czsc",
+                    persist=True,
+                )
+                analyzed_pool = _analyze_cached(
+                    analyze_cache,
+                    research_df,
+                    symbol,
+                    strategy,
+                    use_czsc=primary_use_czsc,
+                    params=params_arg,
+                )
+                feature_ablation, ablated_feature_cols, chosen_use_czsc = _run_feature_ablation(
+                    analyzed_pool,
+                    common_folds,
+                    chosen_window,
+                    pair=pair,
+                    worker_threads=worker_threads,
+                    research_start=research_start,
+                    label_mode=label_mode,
+                    label_config=label_config,
+                    acceptance_mode=acceptance_mode,
+                    opt_tier=opt_tier,
+                    purge_hours=purge_hours,
+                    base_xgb=base_xgb_defaults,
+                    base_xgb_b=xgb_effective_b,
+                    base_xgb_s=xgb_effective_s,
+                    feature_cfg=feature_cfg,
+                    seed=seed,
+                )
+                czsc_cmp = _skipped_czsc_comparison(
+                    "Auto feature ablation selected optimal feature subset; see feature_ablation.",
+                    acceptance_mode,
+                )
+                if "pool_all" in feature_ablation and feature_ablation["pool_all"].get("use_czsc"):
+                    czsc_cmp["on"] = {
+                        **feature_ablation["pool_all"],
+                        "use_czsc": True,
+                    }
+                if "without_czsc" in feature_ablation:
+                    czsc_cmp["off"] = {
+                        **feature_ablation["without_czsc"],
+                        "use_czsc": False,
+                    }
+                checkpoint["feature_ablation"] = {
+                    "done": True,
+                    "ablation": feature_ablation,
+                    "chosen_feature_cols": list(ablated_feature_cols),
+                    "chosen_use_czsc": chosen_use_czsc,
+                }
+                checkpoint["czsc_comparison"] = {
+                    "done": True,
+                    "czsc_cmp": czsc_cmp,
+                    "chosen_use_czsc": chosen_use_czsc,
+                }
+                _report_progress(
+                    0.71,
+                    f"Auto feature ablation complete ({len(ablated_feature_cols)} features selected)",
+                    stage="refine_xgb",
+                    persist=True,
+                )
+        elif isinstance(saved_czsc, dict) and saved_czsc.get("done"):
             czsc_cmp = saved_czsc["czsc_cmp"]
             chosen_use_czsc = bool(saved_czsc["chosen_use_czsc"])
             _report_progress(0.72, "Restored CZSC on/off comparison", stage="refine_xgb")
-        elif feature_mode == "auto":
+        elif feature_mode == "auto" and explicit_include is None:
             _report_progress(
                 0.65,
                 "Comparing CZSC on/off on common rolling folds",
@@ -3252,6 +3754,7 @@ def train(
                 worker_threads=worker_threads,
                 research_start=research_start,
                 label_mode=label_mode,
+                label_config=label_config,
                 acceptance_mode=acceptance_mode,
                 opt_tier=opt_tier,
                 purge_hours=purge_hours,
@@ -3273,11 +3776,13 @@ def train(
                 persist=True,
             )
         else:
-            chosen_use_czsc = bool(feature_mode)
-            czsc_cmp = _skipped_czsc_comparison(
-                f"CZSC fixed to {'on' if chosen_use_czsc else 'off'} by configuration; comparison skipped.",
-                acceptance_mode,
+            chosen_use_czsc = bool(primary_use_czsc)
+            skip_msg = (
+                "Explicit feature whitelist provided; CZSC inferred from whitelist."
+                if explicit_include is not None
+                else f"CZSC fixed to {'on' if chosen_use_czsc else 'off'} by configuration; comparison skipped."
             )
+            czsc_cmp = _skipped_czsc_comparison(skip_msg, acceptance_mode)
             checkpoint["czsc_comparison"] = {
                 "done": True,
                 "czsc_cmp": czsc_cmp,
@@ -3285,7 +3790,7 @@ def train(
             }
             _report_progress(
                 0.71,
-                "CZSC fixed by configuration; comparison skipped",
+                "Feature set fixed by configuration; comparison skipped",
                 stage="refine_xgb",
                 persist=True,
             )
@@ -3310,9 +3815,12 @@ def train(
                 use_czsc=chosen_use_czsc,
                 params=params_arg,
             )
-            chosen_feature_cols = _select_feature_columns(
-                chosen_research_analyzed, feature_cfg, strict=True
-            )
+            if ablated_feature_cols is not None:
+                chosen_feature_cols = list(ablated_feature_cols)
+            else:
+                chosen_feature_cols = _select_feature_columns(
+                    chosen_research_analyzed, feature_cfg, strict=True
+                )
 
         if not need_xgb:
             xgb_by_side = saved_xgb["xgb_by_side"]
@@ -3330,6 +3838,7 @@ def train(
                 progress=lambda p, m: _report_progress(p, m, stage="refine_xgb"),
                 storage=storage,
                 label_mode=label_mode,
+                label_config=label_config,
                 acceptance_mode=acceptance_mode,
                 opt_tier=opt_tier,
                 purge_hours=purge_hours,
@@ -3374,6 +3883,7 @@ def train(
                 worker_threads=worker_threads,
                 research_start=research_start,
                 label_mode=label_mode,
+                label_config=label_config,
                 acceptance_mode=acceptance_mode,
                 purge_hours=purge_hours,
                 seed=seed,
@@ -3391,13 +3901,16 @@ def train(
             )
 
         if chosen_feature_cols is None:
-            for side_key in ("B", "S"):
-                entry = saved_final.get(side_key)
-                if isinstance(entry, dict):
-                    feats = (entry.get("info") or {}).get("features")
-                    if isinstance(feats, list) and feats:
-                        chosen_feature_cols = list(feats)
-                        break
+            if ablated_feature_cols is not None:
+                chosen_feature_cols = list(ablated_feature_cols)
+            else:
+                for side_key in ("B", "S"):
+                    entry = saved_final.get(side_key)
+                    if isinstance(entry, dict):
+                        feats = (entry.get("info") or {}).get("features")
+                        if isinstance(feats, list) and feats:
+                            chosen_feature_cols = list(feats)
+                            break
         if chosen_feature_cols is None:
             chosen_feature_cols = []
 
@@ -3407,6 +3920,7 @@ def train(
                 symbol=symbol,
                 strategy=strategy,
                 label_mode=label_mode,
+                label_config=label_config,
                 acceptance_mode=acceptance_mode,
                 purge_hours=purge_hours,
                 versions=_runtime_versions(),
@@ -3427,6 +3941,7 @@ def train(
                 rolling_metrics=rolling_metrics,
                 window_cmp=window_cmp,
                 czsc_cmp=czsc_cmp,
+                feature_ablation=feature_ablation or None,
                 research_start=research_start,
                 research_end=research_df["date"].iloc[-1] if not research_df.empty else None,
                 research_bars=int(len(research_df)),
@@ -3465,8 +3980,12 @@ def train(
                             use_czsc=chosen_use_czsc,
                             params=params_arg,
                         )
-                        chosen_feature_cols = _select_feature_columns(
-                            chosen_research_analyzed, feature_cfg, strict=True
+                        chosen_feature_cols = (
+                            list(ablated_feature_cols)
+                            if ablated_feature_cols is not None
+                            else _select_feature_columns(
+                                chosen_research_analyzed, feature_cfg, strict=True
+                            )
                         )
                         break
 
@@ -3483,6 +4002,7 @@ def train(
             saved_final_models=saved_final,
             on_side_complete=_on_side_done,
             label_mode=label_mode,
+            label_config=label_config,
             acceptance_mode=acceptance_mode,
             purge_hours=purge_hours,
             seed=seed,
@@ -3507,6 +4027,7 @@ def train(
             params_arg=params_arg,
             sealed_start=sealed_start,
             label_mode=label_mode,
+            label_config=label_config,
             acceptance_mode=acceptance_mode,
             rolling_metrics=rolling_metrics,
         )
@@ -3535,6 +4056,7 @@ def train(
     manifest = _compose_manifest(
         output_dir=output_dir,
         label_mode=label_mode,
+        label_config=label_config,
         acceptance_mode=acceptance_mode,
         versions=versions,
         symbol=symbol,
@@ -3564,11 +4086,23 @@ def train(
         rolling_metrics=rolling_metrics,
     )
 
+    rolling_validation_payload: dict[str, Any] = {
+        "total_folds": len(folds),
+        "common_fold_indices": common_fold_ids,
+        "metrics": rolling_metrics,
+        "window_comparison": window_cmp,
+        "czsc_comparison": czsc_cmp,
+        "feature_columns": feature_cols_for_report,
+    }
+    if feature_ablation:
+        rolling_validation_payload["feature_ablation"] = feature_ablation
+
     report = {
         "schema_version": SCHEMA_VERSION,
         "model_version": output_dir.name,
         "engine_version": MODEL_ENGINE_VERSION,
         "label_version": label_mode,
+        "label_config": copy.deepcopy(label_config),
         "acceptance_mode": acceptance_mode,
         "versions": versions,
         "symbol": symbol,
@@ -3597,14 +4131,7 @@ def train(
         "selection": selection,
         "sides": sides_info,
         "folds": ordered_folds,
-        "rolling_validation": {
-            "total_folds": len(folds),
-            "common_fold_indices": common_fold_ids,
-            "metrics": rolling_metrics,
-            "window_comparison": window_cmp,
-            "czsc_comparison": czsc_cmp,
-            "feature_columns": feature_cols_for_report,
-        },
+        "rolling_validation": rolling_validation_payload,
         "sealed_test": {
             "status": "evaluated",
             "reason": "",

@@ -285,3 +285,16 @@ export function holdoutStatusDisplay(status: string): string {
   return ({ unused: '尚无使用记录', overlap: '与已使用区间重叠，仅可诊断复评',
     unknown: '旧模型使用历史不明，仅可诊断复评' } as Record<string, string>)[status] ?? status;
 }
+
+export function buildAgentLaunchPrompt(
+  study: Pick<ResearchStudy, 'study_id' | 'symbol' | 'strategy' | 'tier'>,
+  grantPath: string,
+): string {
+  const safePath = grantPath.trim();
+  const escaped = safePath.replace(/'/g, "'\\''");
+  return [
+    `请使用 btc-select-research Skill，基于本机研究授权迭代研究 ${study.study_id}（${study.symbol} / ${study.strategy}，主档位 ${study.tier}%）。`,
+    `授权文件路径：export BTC_SELECT_GRANT='${escaped}'`,
+    '请先执行 btc-select-ctl capabilities --json、study get --json 与基线报告检查，再提出单变量假设并用 experiment validate / submit / compare 迭代；不要读取封存集或打印授权文件正文，收敛后提交 recommendation 等待我人工冻结验收。',
+  ].join('\n');
+}

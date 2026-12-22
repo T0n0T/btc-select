@@ -17,6 +17,8 @@ import type {
   Period,
   SnapshotResponse,
   StateEvent,
+  StrategyMeta,
+  TrainOptions,
 } from '@/types/ipc';
 import { StateFrames } from './frames';
 import { findTrainingJob, getDataState, getJobState } from '@/utils/format';
@@ -424,11 +426,16 @@ export const useAppStore = defineStore('app', () => {
     });
   }
 
+  async function fetchStrategyMeta(strategy: string): Promise<StrategyMeta> {
+    return ipcRequest('strategy_meta', { strategy });
+  }
+
   async function startTrain(
     symbol: string,
     strategy: string,
     trials: number,
     threads: number,
+    options?: TrainOptions,
   ): Promise<boolean> {
     trainTrials.value = trials;
     trainThreads.value = threads;
@@ -436,8 +443,16 @@ export const useAppStore = defineStore('app', () => {
     saveTrainPrefs();
     const ok = await runAction(
       `train:${symbol}`,
-      () => ipcRequest('train', { symbol, strategy, trials, threads, history_days: trainHistoryDays.value }),
-      `已启动 ${symbol} 训练任务（${strategy}，${trials} 次试验，${threads} 线程），已启用模型继续盯盘。`,
+      () =>
+        ipcRequest('train', {
+          symbol,
+          strategy,
+          trials,
+          threads,
+          history_days: trainHistoryDays.value,
+          ...(options && Object.keys(options).length > 0 ? { options } : {}),
+        }),
+      `已启动 ${symbol} 训练任务（${strategy}，最多 ${trials} 次试验，${threads} 线程），已启用模型继续盯盘。`,
     );
     return ok;
   }
@@ -744,6 +759,7 @@ export const useAppStore = defineStore('app', () => {
     pauseSync,
     resumeSync,
     fetchCandles,
+    fetchStrategyMeta,
     startTrain,
     pauseTrain,
     resumeTrain,

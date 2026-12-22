@@ -2,6 +2,8 @@
 import {
   AlertTriangle,
   ArrowRight,
+  ChevronDown,
+  ChevronUp,
   Download,
   FlaskConical,
   HelpCircle,
@@ -9,19 +11,28 @@ import {
   Play,
   RotateCcw,
   ShieldCheck,
+  SlidersHorizontal,
   Square,
   Trash2,
   Upload,
 } from '@lucide/vue';
 import { NInputNumber, NPopconfirm, NPopover } from 'naive-ui';
-import { computed, nextTick, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue';
 import { formatIpcError, ipcRequest } from '@/api/ipc';
 import CoinBadge from '@/components/CoinBadge.vue';
 import ResearchPanel from '@/components/ResearchPanel.vue';
 import RollingReport from '@/components/RollingReport.vue';
 import TrainingHistory from '@/components/TrainingHistory.vue';
+import TrainingOptionsPanel from '@/components/TrainingOptionsPanel.vue';
 import { useAppStore } from '@/stores/app';
 import { historyPreview } from '@/utils/researchConfig';
+import {
+  createDefaultTrainingOptionsForm,
+  formatLabelSummary,
+  summarizeTrainingOptions,
+  syncDefaultsFromStrategyMeta,
+  validateAndBuildTrainOptions,
+} from '@/utils/trainingOptions';
 import {
   TIERS,
   type Metrics,
@@ -29,6 +40,7 @@ import {
   type ModelInfo,
   type ModelReport,
   type ModelTransferInfo,
+  type StrategyMeta,
   type TierMetric,
   type TierValue,
 } from '@/types/ipc';
@@ -62,6 +74,45 @@ const allowModelOverwrite = ref(false);
 const importWarnings = ref<string[]>([]);
 const lastExport = ref<ModelExportResult | null>(null);
 const researchOpen = ref(false);
+const optionsOpen = ref(false);
+const strategyMeta = shallowRef<StrategyMeta | null>(null);
+const strategyMetaLoading = ref(false);
+const strategyMetaError = ref('');
+const optionsForm = reactive(createDefaultTrainingOptionsForm());
+
+watch(
+  [() => store.selectedStrategy, () => store.strategies.join(','), () => store.generation],
+  async ([strategy], [prevStrategy], onCleanup) => {
+    let stale = false;
+    onCleanup(() => {
+      stale = true;
+    });
+    strategyMetaError.value = '';
+    if (strategy !== prevStrategy) {
+      optionsForm.whitelist = [];
+    }
+    if (!strategy || !store.strategies.includes(strategy)) {
+      strategyMeta.value = null;
+      return;
+    }
+    strategyMetaLoading.value = true;
+    try {
+      const meta = await store.fetchStrategyMeta(strategy);
+      if (stale) return;
+      strategyMeta.value = meta;
+      syncDefaultsFromStrategyMeta(optionsForm, meta);
+    } catch (err) {
+      if (!stale) strategyMetaError.value = formatIpcError(err);
+    } finally {
+      if (!stale) strategyMetaLoading.value = false;
+    }
+  },
+  { immediate: true },
+);
+
+const optionsSummaryText = computed(() =>
+  summarizeTrainingOptions(optionsForm, strategyMeta.value),
+);
 
 const symbolOptions = computed(() => {
   return Array.from(
@@ -229,7 +280,18 @@ function getSymbolAsideBadge(sym: string): { text: string; tone: string } {
 const isWaveReport = computed(
   () =>
     report.value?.acceptance_mode === 'wave' ||
-    report.value?.label_version === 'atr-tp25-sl20-72h-v1',
+    report.value?.label_config?.kind === 'atr_barrier' ||
+    (report.value?.label_version ?? '').startsWith('atr-'),
+);
+
+const reportLabelSummary = computed(() =>
+  report.value
+    ? formatLabelSummary(
+        report.value.label_config,
+        report.value.label_version,
+        report.value.acceptance_mode,
+      )
+    : '',
 );
 
 const displayedTiers = computed<TierValue[]>(() => {
@@ -351,11 +413,18 @@ const nextEvalText = computed(() => {
 
 async function handleStartTrain() {
   if (!currentSymbol.value || !store.selectedStrategy) return;
+  const built = validateAndBuildTrainOptions(optionsForm, strategyMeta.value);
+  if (!built.ok) {
+    store.setFeedback(built.error, 'warning');
+    optionsOpen.value = true;
+    return;
+  }
   await store.startTrain(
     currentSymbol.value,
     store.selectedStrategy,
     store.trainTrials,
     store.trainThreads,
+    built.options,
   );
 }
 
@@ -577,8 +646,8 @@ async function handleCancelTrain(): Promise<void> {
               <TrainingHistory v-model="store.trainHistoryDays" @update:model-value="store.saveTrainPrefs" />
             </div>
 
-            <label class="field-inline">
-              <span class="sub">试验</span>
+            <label class="field-inline" title="自动化搜索最大试验上限；收敛后自动早停">
+              <span class="sub">试验上限</span>
               <n-input-number
                 v-model:value="store.trainTrials"
                 size="small"
@@ -602,6 +671,19 @@ async function handleCancelTrain(): Promise<void> {
                 @update:value="store.saveTrainPrefs"
               />
             </label>
+
+            <button
+              type="button"
+              class="ui-btn"
+              :class="{ active: optionsOpen }"
+              title="配置标签/退出条件与特征白名单或自动消融"
+              @click="optionsOpen = !optionsOpen"
+            >
+              <SlidersHorizontal :size="12" aria-hidden="true" />
+              <span>训练选项</span>
+              <ChevronUp v-if="optionsOpen" :size="12" aria-hidden="true" />
+              <ChevronDown v-else :size="12" aria-hidden="true" />
+            </button>
 
             <n-popover trigger="hover" placement="bottom-start" :style="{ maxWidth: '340px' }">
               <template #trigger>
@@ -867,8 +949,15 @@ async function handleCancelTrain(): Promise<void> {
         </div>
 
         <div v-if="hasLocalData && !isResumableJob && symbolData?.end" class="sub" style="margin-top: 7px">
-          新训练预计范围 · {{ historyPreview(symbolData, store.trainHistoryDays) }}
+          新训练预计范围 · {{ historyPreview(symbolData, store.trainHistoryDays) }} · {{ optionsSummaryText }}
         </div>
+        <TrainingOptionsPanel
+          v-if="optionsOpen"
+          :form="optionsForm"
+          :meta="strategyMeta"
+          :loading="strategyMetaLoading"
+          :error="strategyMetaError"
+        />
         <div v-if="currentSymbol && !hasLocalData" class="warn-strip">
           <span class="gold actions-row" style="gap: 6px">
             <AlertTriangle :size="13" aria-hidden="true" />
@@ -1024,8 +1113,8 @@ async function handleCancelTrain(): Promise<void> {
               <span v-if="report.data_range?.start && report.data_range.end" class="sub mono">
                 UTC {{ report.data_range.start.slice(0, 10) }} 至 {{ report.data_range.end.slice(0, 10) }}
               </span>
-              <span v-if="isWaveReport" class="status-tag gold mono">
-                波段 TP 2.5×ATR / SL 2.0×ATR · 72h
+              <span v-if="isWaveReport || report.label_config" class="status-tag gold mono">
+                {{ reportLabelSummary }}
               </span>
 
               <n-popover trigger="hover" placement="bottom-start" :style="{ maxWidth: '380px' }">

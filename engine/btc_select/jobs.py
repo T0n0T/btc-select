@@ -120,7 +120,25 @@ def worker(output, parent, symbol, strategy, trials, threads):
         frame = History(directory.parents[1] / "data", None).read(symbol)
         cp = _read_checkpoint(directory)
         days = cp.get("history_days", "full") if cp is not None else DEFAULT_HISTORY_DAYS
-        train(frame, symbol, strategy, directory, int(trials), int(threads), progress, history_days=days)
+        train_cfg = cp.get("config") if cp is not None and isinstance(cp.get("config"), dict) else None
+        if train_cfg is not None:
+            resources = train_cfg.get("resources") if isinstance(train_cfg.get("resources"), dict) else {}
+            train_cfg = {
+                **train_cfg,
+                "strategy": strategy,
+                "resources": {**resources, "threads": int(threads)},
+            }
+        train(
+            frame,
+            symbol,
+            strategy,
+            directory,
+            int(trials),
+            int(threads),
+            progress,
+            config=train_cfg,
+            history_days=days,
+        )
     except Exception as exc:
         import traceback
 
@@ -195,7 +213,7 @@ class Jobs:
                 shutil.rmtree(target, ignore_errors=True)
         return True
 
-    def start(self, symbol, strategy, trials, threads, *, history_days=DEFAULT_HISTORY_DAYS):
+    def start(self, symbol, strategy, trials, threads, *, history_days=DEFAULT_HISTORY_DAYS, config=None):
         validate_history_days(history_days)
         if symbol in self.tasks:
             raise ValueError("该合约已有训练任务")
@@ -210,23 +228,23 @@ class Jobs:
             shutil.copyfile(self.root / "strategies" / (strategy + ".py"), output / "strategy.py")
         created = now_ms()
         init_msg = f"等待训练资源，最多 {threads} 个 CPU 线程"
-        _write_checkpoint(
-            output,
-            dict(
-                schema_version=1,
-                version=version,
-                symbol=symbol,
-                strategy=strategy,
-                trials=int(trials),
-                history_days=history_days,
-                threads=int(threads),
-                created=created,
-                updated=created,
-                stage="init",
-                progress=0,
-                message=init_msg,
-            ),
+        cp_payload = dict(
+            schema_version=1,
+            version=version,
+            symbol=symbol,
+            strategy=strategy,
+            trials=int(trials),
+            history_days=history_days,
+            threads=int(threads),
+            created=created,
+            updated=created,
+            stage="init",
+            progress=0,
+            message=init_msg,
         )
+        if config is not None:
+            cp_payload["config"] = config
+        _write_checkpoint(output, cp_payload)
         job = dict(
             status="running",
             progress=0,

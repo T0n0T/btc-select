@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { AlertTriangle, Copy, KeyRound, Plus } from '@lucide/vue';
+import { AlertTriangle, Copy, KeyRound, Plus, Terminal } from '@lucide/vue';
 import { NPopconfirm } from 'naive-ui';
 import { ref, watch } from 'vue';
 import { createGrant, revokeGrant } from '@/api/research';
@@ -11,6 +11,7 @@ import type {
   ResearchStudy,
 } from '@/types/research';
 import { DEFAULT_GRANT_HOURS } from '@/utils/researchConfig';
+import { buildAgentLaunchPrompt } from '@/utils/researchFormat';
 import { formatBeijingTime } from '@/utils/format';
 
 const props = defineProps<{
@@ -54,6 +55,11 @@ async function copyText(text: string, label: string): Promise<void> {
   } catch (err) {
     store.setFeedback(`复制失败：${formatIpcError(err)}`, 'error');
   }
+}
+
+async function copyAgentPrompt(path: string): Promise<void> {
+  if (!path) return;
+  await copyText(buildAgentLaunchPrompt(props.study, path), 'Agent 启动提示');
 }
 
 async function handleCreateGrant(): Promise<void> {
@@ -156,9 +162,19 @@ watch(
           <Copy :size="11" aria-hidden="true" />
           复制路径
         </button>
+        <button
+          type="button"
+          class="ui-btn"
+          :disabled="!lastGrant.path"
+          title="复制包含授权路径与 btc-select-research Skill 指引的启动提示（不含令牌正文）"
+          @click="copyAgentPrompt(lastGrant.path)"
+        >
+          <Terminal :size="11" aria-hidden="true" />
+          <span>复制 Agent 启动提示</span>
+        </button>
       </div>
       <p class="sub grant-note">
-        凭据正文不会显示在此处；请只在可信本机 Agent 配置中使用该路径，不要粘贴到聊天或日志。
+        凭据正文不会显示或复制到提示中；可将启动提示直接粘贴给支持终端与 Skill 的本机 Agent（如 T3 Code / Claude Code / Codex）。
       </p>
     </div>
 
@@ -184,9 +200,21 @@ watch(
               type="button"
               class="ui-link dim"
               :disabled="!grant.path"
+              title="复制授权文件路径"
               @click="copyText(grant.path, '授权文件路径')"
             >
               <Copy :size="11" aria-hidden="true" />
+            </button>
+            <button
+              v-if="grantDisplay(grant).label === '有效'"
+              type="button"
+              class="ui-link"
+              :disabled="!grant.path"
+              title="复制带授权路径与 btc-select-research Skill 指引的 Agent 启动提示"
+              @click="copyAgentPrompt(grant.path)"
+            >
+              <Terminal :size="11" aria-hidden="true" />
+              启动提示
             </button>
           </div>
         </div>

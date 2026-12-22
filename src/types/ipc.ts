@@ -57,9 +57,57 @@ export interface TierMetric {
   rolling_profit_factor?: number | null;
 }
 
+export type LabelKind = 'six_4h' | 'atr_barrier';
+
+export interface LabelConfig {
+  kind: LabelKind;
+  tp_atr?: number;
+  sl_atr?: number;
+  horizon_hours?: number;
+  fee_bps?: number;
+  slippage_bps?: number;
+}
+
+export interface FeatureMeta {
+  name: string;
+  group: 'core' | '15m' | '1h' | '4h' | '1d' | 'czsc' | string;
+  is_czsc: boolean;
+}
+
+export interface StrategyParamMeta {
+  low: number;
+  high: number;
+  default: number;
+  optimize: boolean;
+}
+
+export interface StrategyMeta {
+  strategy: string;
+  label_version: string;
+  acceptance_mode: 'standard' | 'wave';
+  label_config: LabelConfig;
+  params: Record<string, StrategyParamMeta>;
+  features: FeatureMeta[];
+}
+
+export interface TrainOptions {
+  label?: LabelConfig;
+  features?: {
+    czsc?: 'auto' | boolean;
+    include?: string[] | null;
+    exclude?: string[];
+    ablation?: 'off' | 'auto';
+  };
+}
+
 export type Metrics = Record<SignalSide, Record<string, TierMetric>>;
 interface Comparison {
   status: string;
+  label?: string;
+  feature_count?: number;
+  selected?: boolean;
+  score?: number;
+  adjusted_score?: number;
   common_metrics?: Metrics;
   metrics?: Metrics;
   calibration_brier?: Record<SignalSide, number | null>;
@@ -68,15 +116,18 @@ export interface ModelReport {
   metrics: Metrics;
   details: string;
   label_version?: string;
+  label_config?: LabelConfig;
   acceptance_mode?: 'standard' | 'wave';
   data_range?: { start: string; end: string; total_bars: number; sealed_start: string };
   use_czsc?: boolean;
+  feature_columns?: string[];
   params?: Record<string, number>;
   sides?: Record<SignalSide, { chosen_window: string | null; fit_samples: number; calibration_samples: number; sealed_candidates: number }>;
   rolling_validation?: {
     total_folds: number;
     window_comparison: Record<string, Comparison>;
     czsc_comparison: Record<string, Comparison>;
+    feature_ablation?: Record<string, Comparison>;
   };
   folds?: {
     fold_index: number;
@@ -233,8 +284,19 @@ export interface IpcRequestMap {
     };
     result: Candle[];
   };
+  strategy_meta: {
+    params: { strategy: string };
+    result: StrategyMeta;
+  };
   train: {
-    params: { symbol: string; strategy: string; trials: number; threads: number; history_days?: number | 'full' };
+    params: {
+      symbol: string;
+      strategy: string;
+      trials: number;
+      threads: number;
+      history_days?: number | 'full';
+      options?: TrainOptions;
+    };
     result: unknown;
   };
   pause_train: {

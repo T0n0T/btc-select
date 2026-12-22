@@ -31,8 +31,9 @@ from .features import (
 )
 from .ma144_strategy import Ma144MacdReversal
 from .ma_cross_strategy import MaCross4h
+from .macd_deep_reversal_strategy import Macd4hDeepReversal
 from .price_action_strategies import SqueezeExpansion, SqueezeExpansionRetest, SqueezeTrend4h, SwingBreakoutRetest
-from .signals import DIRECTIONS, LABEL_SPECS, LABEL_VERSION
+from .signals import DIRECTIONS, LABEL_SPECS, LABEL_VERSION, resolve_label_spec
 
 VALID_TRENDS: frozenset[str] = frozenset({"up", "down", "flat"})
 _DEFAULT_PAIR_QUOTE = "USDT"
@@ -327,6 +328,7 @@ BUILTIN_STRATEGY_CLASSES: dict[str, type[IStrategy]] = {
     "SqueezeExpansionRetest": SqueezeExpansionRetest,
     "SqueezeTrend4h": SqueezeTrend4h,
     "MaCross4h": MaCross4h,
+    "Macd4hDeepReversal": Macd4hDeepReversal,
 }
 assert set(BUILTIN_STRATEGY_CLASSES) == set(BUILTIN_STRATEGIES)
 
@@ -753,3 +755,88 @@ def analyze(
         out = pd.concat([out, pd.DataFrame(extra_cols, index=out.index)], axis=1)
 
     return out
+
+
+_STRATEGY_META_CACHE: dict[tuple[str, int | None], dict[str, Any]] = {}
+
+
+def is_czsc_feature(name: str) -> bool:
+    return name.startswith("%-czsc_") or name.startswith("%czsc_")
+
+
+def classify_feature_group(name: str) -> str:
+    if is_czsc_feature(name):
+        return "czsc"
+    lower = name.lower()
+    if lower.endswith("_1d") or "_1d_" in lower:
+        return "1d"
+    if lower.endswith("_4h") or "_4h_" in lower:
+        return "4h"
+    if lower.endswith("_1h") or "_1h_" in lower:
+        return "1h"
+    if lower.endswith("_15m") or "_15m_" in lower:
+        return "15m"
+    return "core"
+
+
+def _sample_meta_frame(bars: int = 320) -> pd.DataFrame:
+    dates = pd.date_range("2025-01-01", periods=bars, freq="15min", tz="UTC")
+    idx = np.arange(bars, dtype=np.float64)
+    base = 50000.0 + 900.0 * np.sin(idx / 17.0) + 450.0 * np.cos(idx / 7.0)
+    close = np.maximum(1000.0, base)
+    open_ = np.roll(close, 1)
+    open_[0] = close[0]
+    high = np.maximum(open_, close) + 120.0
+    low = np.maximum(100.0, np.minimum(open_, close) - 120.0)
+    volume = 1000.0 + 300.0 * (1.0 + np.sin(idx / 5.0))
+    return pd.DataFrame(
+        {
+            "date": dates,
+            "open": open_,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": volume,
+        }
+    )
+
+
+def strategy_meta(strategy: str, *, display_name: str | None = None) -> dict[str, Any]:
+    """Return cached strategy metadata: default label/exit spec, params, and grouped '%' features."""
+    mtime: int | None = None
+    if strategy not in BUILTIN_STRATEGY_CLASSES:
+        path = Path(strategy)
+        mtime = path.stat().st_mtime_ns if path.is_file() else None
+    cache_key = (str(strategy), mtime)
+    cached = _STRATEGY_META_CACHE.get(cache_key)
+    if cached is not None:
+        out = dict(cached)
+        if display_name:
+            out["strategy"] = display_name
+        return out
+
+    default_mode = strategy_label_mode(strategy)
+    spec = resolve_label_spec(default_mode)
+    params = declared_int_params(strategy)
+    analyzed = analyze(_sample_meta_frame(), "BTC", strategy, use_czsc=True, params=None)
+    feature_cols = [
+        c for c in analyzed.columns if isinstance(c, str) and c.startswith("%") and not c.startswith("%%")
+    ]
+    features = [
+        {
+            "name": col,
+            "group": classify_feature_group(col),
+            "is_czsc": is_czsc_feature(col),
+        }
+        for col in feature_cols
+    ]
+    meta = {
+        "strategy": display_name or (strategy if strategy in BUILTIN_STRATEGY_CLASSES else Path(strategy).stem),
+        "label_version": spec["label_version"],
+        "acceptance_mode": spec["acceptance_mode"],
+        "label_config": dict(spec["label_config"]),
+        "params": params,
+        "features": features,
+    }
+    _STRATEGY_META_CACHE[cache_key] = meta
+    return dict(meta)

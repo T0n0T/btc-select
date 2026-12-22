@@ -14,6 +14,15 @@
 
 研究目录与下载历史独立。删除下载历史会保留被实验引用的研究快照。封存使用记录也独立保存，不能通过清理研究或更换策略消除使用史。
 
+## 配套 Agent Skills（推荐）
+
+仓库内置了两份按需加载的 Skill（无需额外部署 MCP Server，支持终端的 Agent 自动发现）：
+
+- [btc-select-research](../.agents/skills/btc-select-research/SKILL.md)：面向桌面授权研究，规范 `btc-select-ctl` 的能力检查、单变量假设提交（含特征自动消融/白名单与标签退出参数）、共同折对比及提交人工推荐流程。
+- [btc-select-strategy-dev](../.agents/skills/btc-select-strategy-dev/SKILL.md)：面向工作区新策略研发，固化随机基准校验、Freqtrade v3 `IStrategy` 因果编码、点时扰动测试与离线两阶段训练验收流程。
+
+在桌面「外部 Agent 授权」卡片中可直接点击 **「复制 Agent 启动提示」**，一键带入研究信息与授权路径（不含凭据正文）启动本机 Agent。
+
 ## 使用 CLI
 
 Ubuntu 安装后命令为 `btc-select-ctl`。Windows 的 `btc-select-ctl.exe` 位于应用安装目录，可以使用完整路径调用。无需系统 Python，也无需打开调试端口。桌面必须运行，且授权文件必须有效。

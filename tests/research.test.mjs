@@ -12,6 +12,7 @@ import {
   validateStudyBudget,
 } from '../src/utils/researchConfig.ts';
 import {
+  buildAgentLaunchPrompt,
   budgetRows,
   holdoutStatusDisplay,
   shouldPollReportStatus,
@@ -522,4 +523,13 @@ test('acceptance results survive normalization and unfinished runs do not poll m
   assert.equal(shouldPollReportStatus('completed'), true);
   assert.equal(holdoutStatusDisplay('unused'), '尚无使用记录');
   assert.match(holdoutStatusDisplay('overlap'), /诊断复评/);
+
+  const prompt = buildAgentLaunchPrompt(
+    { study_id: 'study_1', symbol: 'BTC', strategy: 'Macd4hDeepReversal', tier: 50 },
+    "/tmp/user's/grant_abc.json",
+  );
+  assert.match(prompt, /btc-select-research/);
+  assert.match(prompt, /study_1/);
+  assert.match(prompt, /BTC_SELECT_GRANT='\/tmp\/user'\\''s\/grant_abc\.json'/);
+  assert.match(prompt, /不要读取封存集/);
 });

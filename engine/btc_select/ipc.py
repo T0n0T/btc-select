@@ -5,7 +5,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 
 
-READS = {"candles", "model_metrics", "model_report", "signal_page"}
+READS = {"candles", "model_metrics", "model_report", "signal_page", "strategy_meta"}
 MAX_REQUESTS = 32
 COALESCE_SECONDS = 0.15
 HEARTBEAT_SECONDS = 10

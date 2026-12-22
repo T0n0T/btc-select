@@ -12,7 +12,15 @@ import math
 from typing import Any, Callable
 
 from . import BUILTIN_STRATEGIES
-from .signals import label_spec
+from .signals import (
+    DEFAULT_FEE_BPS,
+    DEFAULT_SLIPPAGE_BPS,
+    LABEL_KINDS,
+    LABEL_VERSION,
+    label_spec,
+    normalize_label_config,
+    resolve_label_spec,
+)
 from .validation import DEFAULT_HISTORY_DAYS, MIN_HISTORY_DAYS, WINDOW_SPECS, validate_history_days
 
 SCHEMA_VERSION = 1
@@ -25,6 +33,7 @@ TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {
         "schema_version",
         "strategy",
+        "label",
         "features",
         "windows",
         "history_days",
@@ -34,7 +43,8 @@ TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "resources",
     }
 )
-FEATURE_KEYS: frozenset[str] = frozenset({"czsc", "include", "exclude"})
+FEATURE_KEYS: frozenset[str] = frozenset({"czsc", "include", "exclude", "ablation"})
+ABLATION_MODES: tuple[str, ...] = ("off", "auto")
 RANGE_KEYS: frozenset[str] = frozenset({"min", "max", "step"})
 XGB_RANGE_KEYS: frozenset[str] = frozenset({"min", "max", "step", "log"})
 SEARCH_KEYS: frozenset[str] = frozenset({"strategy_trials", "xgb_trials", "seed"})
@@ -172,6 +182,16 @@ LEGACY_XGB_SEARCH_RANGES: dict[str, dict[str, Any]] = {
     for name in XGB_PARAM_ORDER
 }
 
+WAVE_XGB_SEARCH_RANGES: dict[str, dict[str, Any]] = {
+    "n_estimators": {"min": 60, "max": 150, "step": 30},
+    "max_depth": {"min": 2, "max": 4, "step": 1},
+    "learning_rate": {"min": 0.03, "max": 0.10, "step": None, "log": True},
+    "min_child_weight": {"min": 3, "max": 10, "step": 1},
+    "subsample": {"min": 0.70, "max": 0.95, "step": None, "log": False},
+    "colsample_bytree": {"min": 0.65, "max": 0.95, "step": None, "log": False},
+    "reg_lambda": {"min": 2.0, "max": 10.0, "step": None, "log": False},
+}
+
 DEFAULT_FEATURES: dict[str, Any] = {"czsc": "auto", "include": None, "exclude": []}
 DEFAULT_SEARCH: dict[str, Any] = {
     "strategy_trials": 0,
@@ -306,17 +326,44 @@ def _parse_features_section(
             start["include"] = names
     if "exclude" in section:
         start["exclude"] = _parse_feature_list(section["exclude"], "features.exclude")
+    if "ablation" in section:
+        ablation_raw = section["ablation"]
+        if not isinstance(ablation_raw, str) or ablation_raw not in ABLATION_MODES:
+            _fail(f"features.ablation 必须是 {ABLATION_MODES} 之一")
+        if ablation_raw == "auto":
+            start["ablation"] = "auto"
+        else:
+            start.pop("ablation", None)
     include = start.get("include")
     exclude = start.get("exclude") or []
     if include is not None:
         overlap = sorted(set(include) & set(exclude))
         if overlap:
             _fail(f"features.include 与 features.exclude 冲突: {overlap[0]!r}")
-    return {
+    out = {
         "czsc": start["czsc"],
         "include": list(include) if include is not None else None,
         "exclude": list(exclude),
     }
+    if start.get("ablation") == "auto":
+        out["ablation"] = "auto"
+    return out
+
+
+def _parse_label_section(
+    raw: Any,
+    base: dict[str, Any] | None,
+    default_label_mode: str,
+) -> dict[str, Any] | None:
+    if raw is None:
+        return copy.deepcopy(base) if base is not None else None
+    section = _require_mapping(raw, "label")
+    merged = copy.deepcopy(base) if base is not None else {}
+    if "kind" in section and merged.get("kind") != section["kind"]:
+        # Switching label kind drops incompatible barrier keys from baseline.
+        merged = {}
+    merged.update(section)
+    return normalize_label_config(merged, default_mode=default_label_mode)
 
 
 def _parse_windows_section(raw: Any) -> list[str]:
@@ -579,7 +626,12 @@ def _resolve_single(
     if not isinstance(strategy_raw, str) or not strategy_raw.strip():
         _fail("strategy 必须是非空字符串")
     info = _strategy_info(strategy_raw, info_fn)
-    acceptance_mode = str(info.get("acceptance_mode") or "standard")
+    default_label_mode = str(info.get("label_version") or LABEL_VERSION)
+    if "label" in mapping and mapping["label"] is None:
+        _fail("label 必须是对象")
+    label_cfg = _parse_label_section(mapping.get("label"), None, default_label_mode)
+    effective_label = resolve_label_spec(default_label_mode, label_cfg)
+    acceptance_mode = str(effective_label["acceptance_mode"])
     for key, label in (
         ("features", "features"),
         ("strategy_params", "strategy_params"),
@@ -601,7 +653,7 @@ def _resolve_single(
     xgb = _parse_xgb_section(mapping.get("xgb"), None, acceptance_mode)
     search = _parse_search_section(mapping.get("search"), None)
     resources = _parse_resources_section(mapping.get("resources"), None)
-    return {
+    resolved: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "strategy": strategy_raw,
         "features": features,
@@ -612,6 +664,9 @@ def _resolve_single(
         "search": search,
         "resources": resources,
     }
+    if label_cfg is not None:
+        resolved["label"] = label_cfg
+    return resolved
 
 
 def _resolve_with_base(
@@ -633,7 +688,16 @@ def _resolve_with_base(
     if not isinstance(strategy_raw, str) or not strategy_raw.strip():
         _fail("strategy 必须是非空字符串")
     info = _strategy_info(strategy_raw, info_fn)
-    acceptance_mode = str(info.get("acceptance_mode") or "standard")
+    default_label_mode = str(info.get("label_version") or LABEL_VERSION)
+    if "label" in mapping and mapping["label"] is None:
+        _fail("label 必须是对象")
+    label_cfg = _parse_label_section(
+        mapping.get("label") if "label" in mapping else None,
+        base.get("label"),
+        default_label_mode,
+    )
+    effective_label = resolve_label_spec(default_label_mode, label_cfg)
+    acceptance_mode = str(effective_label["acceptance_mode"])
     same_strategy = strategy_raw == base.get("strategy")
 
     if "features" in mapping and mapping["features"] is None:
@@ -669,7 +733,7 @@ def _resolve_with_base(
         mapping.get("resources") if "resources" in mapping else None,
         base.get("resources"),
     )
-    return {
+    resolved = {
         "schema_version": SCHEMA_VERSION,
         "strategy": strategy_raw,
         "features": features,
@@ -680,6 +744,9 @@ def _resolve_with_base(
         "search": search,
         "resources": resources,
     }
+    if label_cfg is not None:
+        resolved["label"] = label_cfg
+    return resolved
 
 
 def resolve_config(
@@ -787,6 +854,11 @@ def capabilities() -> dict[str, Any]:
                 "values": ["auto", True, False],
                 "default": "auto",
             },
+            "ablation": {
+                "type": "enum",
+                "values": list(ABLATION_MODES),
+                "default": "off",
+            },
             "include": {
                 "type": "string_list",
                 "optional": True,
@@ -801,6 +873,19 @@ def capabilities() -> dict[str, Any]:
             },
             "known_builtin_features": known_features,
             "forbidden_prefixes": list(_FORBIDDEN_FEATURE_PREFIXES),
+        },
+        "label": {
+            "kinds": list(LABEL_KINDS),
+            "tp_atr": {"type": "float", "min": 0.5, "max": 10.0, "default": 2.5},
+            "sl_atr": {"type": "float", "min": 0.5, "max": 10.0, "default": 2.0},
+            "horizon_hours": {"type": "int", "min": 12, "max": 336, "default": 72},
+            "fee_bps": {"type": "float", "min": 0.0, "max": 200.0, "default": DEFAULT_FEE_BPS},
+            "slippage_bps": {
+                "type": "float",
+                "min": 0.0,
+                "max": 100.0,
+                "default": DEFAULT_SLIPPAGE_BPS,
+            },
         },
         "history_days": {
             "default": DEFAULT_HISTORY_DAYS,
