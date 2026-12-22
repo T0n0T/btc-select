@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   CloudDownload,
+  Eye,
+  EyeOff,
   Loader2,
   PauseCircle,
   Plus,
@@ -72,10 +74,26 @@ function getRowSignal(symbol: string) {
         <span class="toolbar-hint dim">点击任意合约打开 K 线看盘弹窗</span>
       </div>
 
-      <button class="ui-btn strong" @click="searching = true">
-        <Plus :size="13" aria-hidden="true" />
-        <span>添加 / 查找合约</span>
-      </button>
+      <div class="actions-row">
+        <button
+          type="button"
+          class="ui-btn"
+          :class="{ active: store.tickerVisible }"
+          :aria-pressed="store.tickerVisible"
+          :disabled="store.isBusy('set_ticker')"
+          :title="store.tickerVisible ? '隐藏桌面悬浮行情条' : '显示桌面悬浮行情条'"
+          @click="store.toggleTickerWindow()"
+        >
+          <EyeOff v-if="store.tickerVisible" :size="13" aria-hidden="true" />
+          <Eye v-else :size="13" aria-hidden="true" />
+          <span>{{ store.tickerVisible ? '隐藏行情条' : '显示行情条' }}</span>
+        </button>
+
+        <button class="ui-btn strong" @click="searching = true">
+          <Plus :size="13" aria-hidden="true" />
+          <span>添加 / 查找合约</span>
+        </button>
+      </div>
     </div>
 
     <ContractSearchModal v-model:open="searching" />
