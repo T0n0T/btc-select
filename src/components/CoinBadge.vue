@@ -65,6 +65,7 @@ const fallbackColor = computed(() => getSymbolColor(upper.value));
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  min-width: 0;
   white-space: nowrap;
   color: var(--text-light);
 }
@@ -75,5 +76,7 @@ const fallbackColor = computed(() => getSymbolColor(upper.value));
 
 .coin-symbol {
   font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 </style>
