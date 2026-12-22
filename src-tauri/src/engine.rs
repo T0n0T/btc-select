@@ -74,13 +74,20 @@ fn start(data: &Path) -> Result<Child, String> {
         .env("OMP_NUM_THREADS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // A GUI process may have no valid stderr handle on Windows.
     #[cfg(windows)]
-    command.stderr(Stdio::null()).creation_flags(0x08000000);
+    command.creation_flags(0x08000000);
     command
         .spawn()
         .map_err(|e| format!("无法启动 Python 运行环境 {}: {e}", python.display()))
+}
+
+async fn read_stderr(stderr: tokio::process::ChildStderr) {
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        crate::logger::engine_stderr_line(&line);
+    }
 }
 
 // Only the bytes of a single frame are serialized. No mutex spans a pipe
@@ -177,6 +184,9 @@ async fn run_session(
     stop: &mut watch::Receiver<bool>,
     emit: &Emit,
 ) -> Result<(), String> {
+    if let Some(stderr) = child.stderr.take() {
+        tauri::async_runtime::spawn(read_stderr(stderr));
+    }
     let (outgoing, queue) = mpsc::channel(MAX_PENDING);
     let mut cache = Cache::default();
     cache.generation = generation;
@@ -204,10 +214,18 @@ async fn supervise(
     let mut retry = 1;
     while !*stop.borrow() {
         generation += 1;
+        crate::logger::info(
+            "engine",
+            format!("starting Python engine (gen={generation})"),
+        );
         let error = match start(&data) {
             Ok(mut child) => {
                 let result = run_session(&mut child, generation, &status, &mut stop, &emit).await;
                 if result.is_ok() {
+                    crate::logger::info(
+                        "engine",
+                        format!("stopping Python engine (gen={generation})"),
+                    );
                     if timeout(Duration::from_secs(3), child.wait()).await.is_err() {
                         let _ = child.kill().await;
                     }
@@ -218,6 +236,12 @@ async fn supervise(
             }
             Err(error) => error,
         };
+        crate::logger::error(
+            "engine",
+            format!(
+                "Python engine exited/disconnected (gen={generation}): {error}; retry in {retry}s"
+            ),
+        );
         if matches!(*status.borrow(), Some(Ok(_))) {
             retry = 1;
         }

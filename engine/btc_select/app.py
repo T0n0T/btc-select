@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import OrderedDict
+import logging
 import os
 import re
 import shutil
@@ -23,6 +24,8 @@ from .replay import close_times, replay
 from .signals import TIERS
 from .store import Store
 from .validation import DEFAULT_HISTORY_DAYS, training_history, validate_history_days
+
+log = logging.getLogger("btc_select.app")
 
 
 def coverage(frame):
@@ -146,6 +149,8 @@ class Desktop:
     def set_error(self, message):
         if self.error != message:
             self.error = message
+            if message:
+                log.warning("market error: %s", message)
             self.mark("error")
 
     def online(self, symbol):
@@ -237,6 +242,7 @@ class Desktop:
         except Exception as exc:
             self.retry_after[symbol] = now_ms() + 30000
             meta.update(status="error", error=str(exc) or type(exc).__name__)
+            log.error("sync failed for %s: %s", symbol, exc)
             if not incremental:
                 try:
                     meta.update(coverage(await asyncio.to_thread(self.history.read, symbol)))
@@ -901,13 +907,22 @@ class Desktop:
 
 
 async def serve(root, stream):
+    log.info("engine starting: root=%s proxy_configured=%s", root, bool(os.getenv("BTC_SELECT_PROXY")))
     app = Desktop(root)
     await app.start()
     try:
         await serve_commands(app, sys.stdin, stream)
     finally:
+        log.info("engine closing")
         await app.close()
 
 
 if __name__ == "__main__":
-    asyncio.run(serve(sys.argv[1], protocol_stream()))
+    out = protocol_stream()
+    logging.basicConfig(
+        stream=sys.stderr,
+        level=logging.INFO,
+        format="[%(levelname)s] [%(name)s] %(message)s",
+        force=True,
+    )
+    asyncio.run(serve(sys.argv[1], out))

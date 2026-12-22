@@ -340,7 +340,7 @@ fn supervise(core: Arc<ServerCore>, paths: EndpointPaths, stop: Arc<AtomicBool>)
                 }
                 Err(error) => {
                     if last_bind_error.as_deref() != Some(error.as_str()) {
-                        eprintln!("无法开启本机接入端点: {error}");
+                        crate::logger::error("control", format!("无法开启本机接入端点: {error}"));
                         last_bind_error = Some(error);
                     }
                 }

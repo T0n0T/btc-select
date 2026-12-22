@@ -7,7 +7,7 @@ use btc_select::{
     control::{ControlConfig, ControlServer, EngineDispatcher},
     engine::Engine,
     instance::InstanceLock,
-    runtime,
+    logger, runtime,
 };
 use serde_json::{json, Value};
 use std::{
@@ -25,13 +25,11 @@ use tauri::{
 };
 
 const TICKER_WIDTH: f64 = 435.0;
-const MAX_MODEL_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 const PREFS_EVENT: &str = "btc-select:prefs";
 const OPEN_SETTINGS_EVENT: &str = "btc-select:open-settings";
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicBool = AtomicBool::new(false);
-static MODEL_UPLOAD_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(target_os = "linux")]
 static THEME_PINNED: AtomicBool = AtomicBool::new(false);
@@ -370,91 +368,73 @@ fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
     }
 }
 
-struct TempUploadGuard(std::path::PathBuf);
+#[tauri::command]
+async fn pick_model_package(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
 
-impl Drop for TempUploadGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title("选择 BTC Select 模型包")
+        .add_filter("BTC Select 模型包", &["zip"]);
+    if let Ok(window) = main_window(&app) {
+        builder = builder.set_parent(&window);
     }
-}
-
-fn parse_overwrite_header(headers: &tauri::http::HeaderMap) -> bool {
-    headers
-        .get("x-btc-overwrite")
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
-}
-
-fn write_temp_model_upload(data_dir: &Path, bytes: &[u8]) -> Result<TempUploadGuard, String> {
-    use std::io::Write;
-
-    if bytes.is_empty() {
-        return Err("模型包文件为空".into());
+    builder.pick_file(move |picked| {
+        let _ = tx.send(picked);
+    });
+    match rx.await.map_err(|_| "文件选择对话框已中断".to_owned())? {
+        None => Ok(None),
+        Some(file_path) => {
+            let path = file_path
+                .into_path()
+                .map_err(|_| "无法读取所选文件的本地路径".to_owned())?;
+            logger::info(
+                "dialog",
+                format!("picked model package: {}", path.display()),
+            );
+            Ok(Some(path.to_string_lossy().into_owned()))
+        }
     }
-    if bytes.len() > MAX_MODEL_UPLOAD_BYTES {
-        return Err("模型包文件超过 64 MB 限制".into());
-    }
-    let dir = data_dir.join(".tmp-imports");
-    fs::create_dir_all(&dir).map_err(|e| format!("无法创建临时导入目录: {e}"))?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = MODEL_UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = dir.join(format!(
-        ".btcmodel-upload-{}-{}-{seq}.zip",
-        std::process::id(),
-        stamp
-    ));
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&path)
-        .map_err(|e| format!("无法写入临时模型包: {e}"))?;
-    let guard = TempUploadGuard(path);
-    file.write_all(bytes)
-        .and_then(|_| file.flush())
-        .map_err(|e| format!("无法写入临时模型包: {e}"))?;
-    drop(file);
-    Ok(guard)
 }
 
 #[tauri::command]
-async fn import_model_file(
+fn get_logs_info(state: State<'_, Engine>) -> Value {
+    logger::init(&state.data).info_json()
+}
+
+#[tauri::command]
+fn read_log_tail(
     state: State<'_, Engine>,
-    req: tauri::ipc::Request<'_>,
+    name: String,
+    lines: Option<usize>,
 ) -> Result<Value, String> {
-    let overwrite = parse_overwrite_header(req.headers());
-    let bytes = match req.body() {
-        tauri::ipc::InvokeBody::Raw(raw) => {
-            if raw.is_empty() {
-                return Err("模型包文件为空".into());
-            }
-            if raw.len() > MAX_MODEL_UPLOAD_BYTES {
-                return Err("模型包文件超过 64 MB 限制".into());
-            }
-            raw.clone()
-        }
-        tauri::ipc::InvokeBody::Json(_) => return Err("模型包上传格式无效".into()),
-    };
-    let data_dir = state.data.clone();
-    let guard = tokio::task::spawn_blocking(move || write_temp_model_upload(&data_dir, &bytes))
-        .await
-        .map_err(|_| "写入临时模型包失败".to_owned())??;
-    let path = guard.0.to_string_lossy().into_owned();
-    let result = state
-        .request(
-            "import_model".to_owned(),
-            json!({ "path": path, "overwrite": overwrite }),
-        )
-        .await;
-    drop(guard);
+    logger::init(&state.data).read_tail_json(&name, lines)
+}
+
+#[tauri::command]
+fn clear_log(state: State<'_, Engine>, name: String) -> Result<(), String> {
+    let result = logger::init(&state.data).clear(&name);
+    if result.is_ok() {
+        logger::info("logger", format!("cleared log: {name}.log"));
+    }
     result
+}
+
+#[tauri::command]
+fn open_logs_dir(state: State<'_, Engine>) -> Result<(), String> {
+    let dir = logger::init(&state.data).dir();
+    fs::create_dir_all(dir).map_err(|e| format!("无法创建日志目录: {e}"))?;
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("explorer").arg(dir).spawn();
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(dir).spawn();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(dir).spawn();
+    status
+        .map(|_| ())
+        .map_err(|e| format!("无法打开日志目录: {e}"))
 }
 
 #[tauri::command]
@@ -475,7 +455,24 @@ async fn request(
     if method == "add" {
         params["capacity"] = json!(capacity(&ticker(&app)?));
     }
-    state.request(method, params).await
+    let reply = state.request(method.clone(), params).await;
+    if let Err(ref error) = reply {
+        logger::warn("ipc", format!("{method} failed: {error}"));
+    } else if matches!(
+        method.as_str(),
+        "train"
+            | "cancel_train"
+            | "import_model"
+            | "export_model"
+            | "delete_model"
+            | "activate"
+            | "deactivate"
+            | "import_strategy"
+            | "delete_strategy"
+    ) {
+        logger::info("ipc", format!("{method} succeeded"));
+    }
+    reply
 }
 
 #[tauri::command]
@@ -583,7 +580,21 @@ fn main() {
         }
     };
 
+    logger::init(&data);
+    logger::install_panic_hook();
+    logger::info(
+        "app",
+        format!(
+            "BTC Select v{} starting ({} / {}), data_dir={}",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            data.display()
+        ),
+    );
+
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .on_menu_event(handle_menu_event)
         .setup(move |app| {
             let prefs = UiPrefs::load(&data);
@@ -596,7 +607,7 @@ fn main() {
             let handle = app.handle().clone();
             let engine = Engine::new(data.clone(), move |label, frame| {
                 if let Err(error) = handle.emit_to(label, "btc-select:state", frame) {
-                    eprintln!("无法向 {label} 发送状态更新: {error}");
+                    logger::warn("ipc", format!("无法向 {label} 发送状态更新: {error}"));
                 }
             });
             let status_engine = engine.clone();
@@ -611,7 +622,7 @@ fn main() {
             let control = match control {
                 Ok(server) => Some(server),
                 Err(error) => {
-                    eprintln!("本机接入服务未启动: {error}");
+                    logger::error("control", format!("本机接入服务未启动: {error}"));
                     None
                 }
             };
@@ -702,7 +713,11 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             request,
-            import_model_file,
+            pick_model_package,
+            get_logs_info,
+            read_log_tail,
+            clear_log,
+            open_logs_dir,
             get_ui_prefs,
             set_ui_pref,
             resize_ticker,
@@ -733,41 +748,10 @@ fn main() {
             }
         }
         tauri::RunEvent::Exit => {
+            logger::info("app", "BTC Select exiting");
             save_ticker_position(handle);
             stop_engine_once(handle);
         }
         _ => {}
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn overwrite_header_and_temp_upload_lifecycle() {
-        let mut headers = tauri::http::HeaderMap::new();
-        assert!(!parse_overwrite_header(&headers));
-        headers.insert("x-btc-overwrite", "false".parse().unwrap());
-        assert!(!parse_overwrite_header(&headers));
-        headers.insert("x-btc-overwrite", "true".parse().unwrap());
-        assert!(parse_overwrite_header(&headers));
-
-        let dir = std::env::temp_dir().join(format!(
-            "btc-select-upload-test-{}-{}",
-            std::process::id(),
-            MODEL_UPLOAD_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        assert!(write_temp_model_upload(&dir, &[]).is_err());
-        let oversized = vec![0u8; MAX_MODEL_UPLOAD_BYTES + 1];
-        assert!(write_temp_model_upload(&dir, &oversized).is_err());
-
-        let guard = write_temp_model_upload(&dir, b"PK\x03\x04test").unwrap();
-        let temp_path = guard.0.clone();
-        assert!(temp_path.is_file());
-        assert_eq!(fs::read(&temp_path).unwrap(), b"PK\x03\x04test");
-        drop(guard);
-        assert!(!temp_path.exists());
-        let _ = fs::remove_dir_all(&dir);
-    }
 }

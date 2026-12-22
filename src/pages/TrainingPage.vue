@@ -18,7 +18,7 @@ import {
 } from '@lucide/vue';
 import { NInputNumber, NPopconfirm, NPopover } from 'naive-ui';
 import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue';
-import { formatIpcError, ipcRequest } from '@/api/ipc';
+import { formatIpcError, ipcRequest, pickModelPackage } from '@/api/ipc';
 import CoinBadge from '@/components/CoinBadge.vue';
 import ResearchPanel from '@/components/ResearchPanel.vue';
 import RollingReport from '@/components/RollingReport.vue';
@@ -60,8 +60,8 @@ import {
 const store = useAppStore();
 
 const fileInputRef = ref<HTMLInputElement | null>(null);
-const modelFileInputRef = ref<HTMLInputElement | null>(null);
-const selectedLocalModelFile = ref<File | null>(null);
+const pickedModelPath = ref<string>('');
+const pickingModel = ref(false);
 const inspectedVersion = ref<string>('');
 const cancelDiscardCheckpoint = ref(false);
 const pendingStrategyOverwrite = ref<{
@@ -520,29 +520,36 @@ async function handleModelImportPanel(show: boolean): Promise<void> {
   importPanelOpen.value = show;
   if (show) {
     allowModelOverwrite.value = false;
-    selectedLocalModelFile.value = null;
+    pickedModelPath.value = '';
     await refreshModelTransferInfo();
   }
 }
 
-function triggerModelFileClick(): void {
-  modelFileInputRef.value?.click();
+function basenameOfPath(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
 }
 
-function handleModelFileSelected(e: Event): void {
-  const input = e.target as HTMLInputElement;
-  const file = input.files?.[0] ?? null;
-  input.value = '';
-  if (!file) return;
-  if (!file.name.toLowerCase().endsWith('.zip')) {
-    store.setFeedback('请选择 .btcmodel.zip 或 .zip 模型包文件', 'warning');
-    return;
+async function handlePickModelPackage(): Promise<void> {
+  if (pickingModel.value) return;
+  pickingModel.value = true;
+  try {
+    const path = await pickModelPackage();
+    if (!path) return;
+    if (!path.toLowerCase().endsWith('.zip')) {
+      store.setFeedback('请选择 .btcmodel.zip 或 .zip 模型包文件', 'warning');
+      return;
+    }
+    pickedModelPath.value = path;
+  } catch (err) {
+    store.setFeedback(formatIpcError(err), 'error');
+  } finally {
+    pickingModel.value = false;
   }
-  selectedLocalModelFile.value = file;
 }
 
-function clearLocalModelFile(): void {
-  selectedLocalModelFile.value = null;
+function clearPickedModelPath(): void {
+  pickedModelPath.value = '';
 }
 
 async function handleExportModel(model: ModelInfo): Promise<void> {
@@ -551,20 +558,18 @@ async function handleExportModel(model: ModelInfo): Promise<void> {
 }
 
 async function handleImportModel(): Promise<void> {
-  const localFile = selectedLocalModelFile.value;
-  if (!localFile && !selectedImportPath.value) {
+  const targetPath = pickedModelPath.value || selectedImportPath.value;
+  if (!targetPath) {
     store.setFeedback('请先选择本地 .zip 模型包文件', 'warning');
     return;
   }
-  const result = localFile
-    ? await store.importModelFromFile(localFile, allowModelOverwrite.value)
-    : await store.importModel(selectedImportPath.value, allowModelOverwrite.value);
+  const result = await store.importModel(targetPath, allowModelOverwrite.value);
   if (!result) return;
   importWarnings.value = result.warnings;
   inspectedVersion.value = result.version;
   importPanelOpen.value = false;
   allowModelOverwrite.value = false;
-  selectedLocalModelFile.value = null;
+  pickedModelPath.value = '';
   await nextTick();
   inspectedVersion.value = result.version;
   await refreshModelTransferInfo();
@@ -804,36 +809,38 @@ async function handleCancelTrain(): Promise<void> {
                 <p class="sub">
                   仅支持新版 CPU 可移植模型包（<span class="mono">.btcmodel.zip</span>）。导入与启用前会验证特征处理和预测概率，旧模型需重新训练。
                 </p>
-                <input
-                  ref="modelFileInputRef"
-                  type="file"
-                  accept=".zip"
-                  style="display: none"
-                  @change="handleModelFileSelected"
-                />
                 <div class="model-local-picker">
                   <button
                     type="button"
                     class="ui-btn"
-                    :disabled="store.isBusy('import_model')"
-                    @click="triggerModelFileClick"
+                    :disabled="store.isBusy('import_model') || pickingModel"
+                    @click="handlePickModelPackage"
                   >
                     <Upload :size="12" aria-hidden="true" />
-                    <span>{{ selectedLocalModelFile ? '重新选择文件' : '选择本地 .zip 模型包' }}</span>
+                    <span>
+                      {{
+                        pickingModel
+                          ? '打开中…'
+                          : pickedModelPath
+                            ? '重新选择文件'
+                            : '选择模型包 (.zip)'
+                      }}
+                    </span>
                   </button>
-                  <template v-if="selectedLocalModelFile">
-                    <span class="model-local-name mono" :title="selectedLocalModelFile.name">
-                      {{ selectedLocalModelFile.name }} ({{ formatFileSize(selectedLocalModelFile.size) }})
+                  <template v-if="pickedModelPath">
+                    <span class="model-local-name mono" :title="pickedModelPath">
+                      {{ basenameOfPath(pickedModelPath) }}
                     </span>
                     <button
                       type="button"
                       class="ui-link dim"
-                      @click="clearLocalModelFile"
+                      @click="clearPickedModelPath"
                     >
                       清除
                     </button>
                   </template>
                 </div>
+                <code v-if="pickedModelPath" class="model-path">{{ pickedModelPath }}</code>
                 <details class="model-dir-fallback">
                   <summary class="sub">或从默认导入目录选择</summary>
                   <div class="model-dir-body">
@@ -853,7 +860,7 @@ async function handleCancelTrain(): Promise<void> {
                       v-model="selectedImportPath"
                       class="ui-select model-path-select"
                       aria-label="选择模型包文件"
-                      @change="selectedLocalModelFile = null"
+                      @change="pickedModelPath = ''"
                     >
                       <option v-if="!modelTransferInfo?.importFiles.length" value="">
                         导入目录中暂无 .zip 模型包
@@ -887,7 +894,7 @@ async function handleCancelTrain(): Promise<void> {
                     class="ui-btn strong"
                     :disabled="
                       store.isBusy('import_model') ||
-                      (!selectedLocalModelFile && !selectedImportPath)
+                      (!pickedModelPath && !selectedImportPath)
                     "
                     @click="handleImportModel"
                   >

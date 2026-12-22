@@ -1,9 +1,30 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import type { IpcMethod, IpcRequestMap, ModelImportResult, StateEvent } from '@/types/ipc';
+import type { IpcMethod, IpcRequestMap, StateEvent } from '@/types/ipc';
 
-export const MAX_MODEL_UPLOAD_BYTES = 64 * 1024 * 1024;
+export type LogStreamName = 'desktop' | 'engine';
+
+export interface LogFileInfo {
+  name: LogStreamName;
+  filename: string;
+  path: string;
+  size: number;
+  modified: number | null;
+}
+
+export interface LogsInfo {
+  dir: string;
+  files: LogFileInfo[];
+}
+
+export interface LogTail {
+  name: LogStreamName;
+  filename: string;
+  path: string;
+  size: number;
+  content: string;
+}
 
 export type WindowRole = 'main' | 'ticker';
 
@@ -59,24 +80,56 @@ export async function ipcRequest<M extends IpcMethod>(
   }
 }
 
-export async function importModelFile(
-  file: File,
-  overwrite = false,
-): Promise<ModelImportResult> {
+export async function pickModelPackage(): Promise<string | null> {
   if (!isDesktopRuntime()) {
     throw new Error('未检测到 Tauri 桌面运行时，请通过桌面客户端启动 BTC Select');
   }
-  if (file.size <= 0) {
-    throw new Error('模型包文件为空');
-  }
-  if (file.size > MAX_MODEL_UPLOAD_BYTES) {
-    throw new Error('模型包文件超过 64 MB 限制');
-  }
-  const bytes = new Uint8Array(await file.arrayBuffer());
   try {
-    return await invoke<ModelImportResult>('import_model_file', bytes, {
-      headers: { 'x-btc-overwrite': overwrite ? 'true' : 'false' },
-    });
+    return await invoke<string | null>('pick_model_package');
+  } catch (err) {
+    throw new Error(formatIpcError(err));
+  }
+}
+
+export async function getLogsInfo(): Promise<LogsInfo> {
+  if (!isDesktopRuntime()) {
+    throw new Error('未检测到 Tauri 桌面运行时');
+  }
+  try {
+    return await invoke<LogsInfo>('get_logs_info');
+  } catch (err) {
+    throw new Error(formatIpcError(err));
+  }
+}
+
+export async function readLogTail(name: LogStreamName, lines = 200): Promise<LogTail> {
+  if (!isDesktopRuntime()) {
+    throw new Error('未检测到 Tauri 桌面运行时');
+  }
+  try {
+    return await invoke<LogTail>('read_log_tail', { name, lines });
+  } catch (err) {
+    throw new Error(formatIpcError(err));
+  }
+}
+
+export async function clearLog(name: LogStreamName): Promise<void> {
+  if (!isDesktopRuntime()) {
+    throw new Error('未检测到 Tauri 桌面运行时');
+  }
+  try {
+    await invoke('clear_log', { name });
+  } catch (err) {
+    throw new Error(formatIpcError(err));
+  }
+}
+
+export async function openLogsDir(): Promise<void> {
+  if (!isDesktopRuntime()) {
+    throw new Error('未检测到 Tauri 桌面运行时');
+  }
+  try {
+    await invoke('open_logs_dir');
   } catch (err) {
     throw new Error(formatIpcError(err));
   }

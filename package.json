@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "@lucide/vue": "^1.94.0",
-    "@tauri-apps/api": "^2.11.1",
+    "@tauri-apps/api": "^2.13.0",
     "lightweight-charts": "^5.4.0",
     "naive-ui": "^2.45.3",
     "pinia": "^4.1.1",
