@@ -36,10 +36,17 @@ const USAGE: &str = "\
   experiment compare --baseline <run_id> --candidate <run_id>
   recommendation submit --file <recommendation.json>
   indicator import --file <indicator.json> [--no-activate]
+  indicator list
+  indicator activate <指标ID或标题>
+  indicator deactivate
+  indicator remove <指标ID或标题>
+  indicator export <指标ID或标题> --out <file.json> [--force]
 
 通用选项:
   --grant <授权文件>       也可通过环境变量 BTC_SELECT_GRANT 指定
   --request-id <id>        幂等请求编号
+  --out <文件>             indicator export 的输出路径
+  --force                  indicator export 覆盖已存在文件
   --json                   始终输出稳定 JSON（兼容保留）
   --help, --version
 ";
@@ -62,6 +69,7 @@ impl CliEnv {
     }
 }
 
+#[derive(Debug)]
 struct CliError {
     code: &'static str,
     message: String,
@@ -89,6 +97,8 @@ struct ParsedArgs {
     baseline: Option<String>,
     candidate: Option<String>,
     activate: Option<bool>,
+    out: Option<String>,
+    force: bool,
     positional: Vec<String>,
 }
 
@@ -151,6 +161,8 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, CliError> {
                 "--candidate" => parsed.candidate = Some(take_value("--candidate")?),
                 "--activate" => parsed.activate = Some(true),
                 "--no-activate" => parsed.activate = Some(false),
+                "--out" => parsed.out = Some(take_value("--out")?),
+                "--force" => parsed.force = true,
                 other => {
                     return Err(CliError::new(
                         codes::INVALID_REQUEST,
@@ -175,6 +187,8 @@ fn check_flags(parsed: &ParsedArgs, allowed: &[&str]) -> Result<(), CliError> {
         ("baseline", parsed.baseline.is_some()),
         ("candidate", parsed.candidate.is_some()),
         ("activate", parsed.activate.is_some()),
+        ("out", parsed.out.is_some()),
+        ("force", parsed.force),
     ];
     for (name, present) in presence {
         if present && !allowed.contains(&name) {
@@ -235,10 +249,16 @@ fn fill_study_id(params: &mut Map<String, Value>, study_id: &str) {
     }
 }
 
+#[derive(Debug)]
+struct IndicatorExportTarget {
+    path: PathBuf,
+    force: bool,
+}
+
 fn resolve_command(
     parsed: ParsedArgs,
     grant: &protocol::Grant,
-) -> Result<(String, Value), CliError> {
+) -> Result<(String, Value, Option<IndicatorExportTarget>), CliError> {
     let mut positionals = parsed.positional.clone();
     if positionals.is_empty() {
         return Err(CliError::new(codes::INVALID_REQUEST, "缺少命令"));
@@ -272,6 +292,11 @@ fn resolve_command(
             ("experiment", "compare") => "experiment.compare",
             ("recommendation", "submit") => "recommendation.submit",
             ("indicator", "import") => "indicator.import",
+            ("indicator", "list") => "indicator.list",
+            ("indicator", "activate") => "indicator.activate",
+            ("indicator", "deactivate") => "indicator.deactivate",
+            ("indicator", "remove") => "indicator.remove",
+            ("indicator", "export") => "indicator.export",
             _ => return Err(CliError::new(codes::INVALID_REQUEST, "未知命令")),
         }
         .to_owned();
@@ -446,9 +471,53 @@ fn resolve_command(
                 "activate": parsed.activate.unwrap_or(true),
             })
         }
+        "indicator.list" | "indicator.deactivate" => {
+            check_flags(&parsed, &[])?;
+            if let Some(extra) = unique_positional(rest, &method)? {
+                return Err(CliError::new(
+                    codes::INVALID_REQUEST,
+                    format!("{method} 不接受位置参数 {extra}"),
+                ));
+            }
+            json!({})
+        }
+        "indicator.activate" | "indicator.remove" | "indicator.export" => {
+            check_flags(
+                &parsed,
+                if method == "indicator.export" {
+                    &["out", "force"]
+                } else {
+                    &[]
+                },
+            )?;
+            let selector = unique_positional(rest, &method)?
+                .ok_or_else(|| CliError::new(codes::INVALID_REQUEST, "缺少指标 ID 或标题"))?;
+            if !protocol::is_valid_text_field(&selector, 512) {
+                return Err(CliError::new(
+                    codes::INVALID_REQUEST,
+                    "指标 ID 或标题格式无效",
+                ));
+            }
+            json!({"selector": selector})
+        }
         _ => unreachable!("method was checked against the allow-list"),
     };
-    Ok((method, params))
+    let export_target = if method == "indicator.export" {
+        let out = parsed
+            .out
+            .clone()
+            .ok_or_else(|| CliError::new(codes::INVALID_REQUEST, "缺少 --out 参数"))?;
+        if out.is_empty() || out.contains('\0') {
+            return Err(CliError::new(codes::INVALID_REQUEST, "导出文件路径无效"));
+        }
+        Some(IndicatorExportTarget {
+            path: PathBuf::from(out),
+            force: parsed.force,
+        })
+    } else {
+        None
+    };
+    Ok((method, params, export_target))
 }
 
 fn generate_request_id() -> String {
@@ -516,17 +585,17 @@ fn load_grant(parsed: &ParsedArgs, env: &CliEnv) -> Result<protocol::Grant, CliE
 }
 
 fn is_indicator_command(parsed: &ParsedArgs) -> bool {
-    matches!(
-        parsed.positional.first().map(String::as_str),
-        Some("indicator") | Some("indicator.import")
-    )
+    parsed
+        .positional
+        .first()
+        .is_some_and(|first| first == "indicator" || first.starts_with("indicator."))
 }
 
 fn read_indicator_grant(path: &str) -> Result<protocol::Grant, CliError> {
     let metadata = fs::metadata(path)
-        .map_err(|_| CliError::new(codes::UNAUTHORIZED, "无法读取指标导入授权文件"))?;
+        .map_err(|_| CliError::new(codes::UNAUTHORIZED, "无法读取指标授权文件"))?;
     if !metadata.is_file() || metadata.len() > protocol::MAX_GRANT_BYTES as u64 {
-        return Err(CliError::new(codes::UNAUTHORIZED, "指标导入授权文件无效"));
+        return Err(CliError::new(codes::UNAUTHORIZED, "指标授权文件无效"));
     }
     #[cfg(unix)]
     {
@@ -534,18 +603,18 @@ fn read_indicator_grant(path: &str) -> Result<protocol::Grant, CliError> {
         if metadata.uid() != runtime::current_uid() {
             return Err(CliError::new(
                 codes::UNAUTHORIZED,
-                "指标导入授权文件不属于当前用户",
+                "指标授权文件不属于当前用户",
             ));
         }
     }
-    let bytes = fs::read(path)
-        .map_err(|_| CliError::new(codes::UNAUTHORIZED, "无法读取指标导入授权文件"))?;
+    let bytes =
+        fs::read(path).map_err(|_| CliError::new(codes::UNAUTHORIZED, "无法读取指标授权文件"))?;
     let grant = protocol::parse_grant(&bytes)
         .map_err(|message| CliError::new(codes::UNAUTHORIZED, message))?;
     if grant.grant_id != protocol::INDICATOR_GRANT_ID {
         return Err(CliError::new(
             codes::UNAUTHORIZED,
-            "该文件不是独立的指标导入授权",
+            "该文件不是独立的指标授权",
         ));
     }
     Ok(grant)
@@ -566,7 +635,7 @@ fn load_indicator_grant(parsed: &ParsedArgs, env: &CliEnv) -> Result<protocol::G
     read_indicator_grant(&path.to_string_lossy()).map_err(|_| {
         CliError::new(
             codes::UNAUTHORIZED,
-            "未找到指标导入授权，请先启动新版 BTC Select 后重试",
+            "未找到指标授权，请先启动新版 BTC Select 后重试",
         )
     })
 }
@@ -692,7 +761,7 @@ fn run_request(
     } else {
         load_grant(&parsed, env)?
     };
-    let (method, params) = resolve_command(parsed, &grant)?;
+    let (method, params, export_target) = resolve_command(parsed, &grant)?;
     let paths = runtime::endpoint_paths(&grant.data_dir_path(), env.runtime_root.as_deref())
         .map_err(|message| CliError::new(codes::NOT_RUNNING, message))?;
     runtime::verify_existing_runtime_dir(&paths)
@@ -743,8 +812,69 @@ fn run_request(
     }
     protocol::validate_business_response(&response, request_id)
         .map_err(|message| CliError::new(codes::ENGINE_UNAVAILABLE, message))?;
+    if let Some(target) = export_target {
+        if response["ok"].as_bool() == Some(true) {
+            write_indicator_export(&mut response, &target)?;
+        }
+    }
     let _ = out;
     Ok(response)
+}
+
+fn write_indicator_export(
+    response: &mut Value,
+    target: &IndicatorExportTarget,
+) -> Result<(), CliError> {
+    let result = response.get("result").cloned().unwrap_or(Value::Null);
+    let content = result
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CliError::new(codes::INTERNAL, "指标导出响应缺少内容"))?;
+    let id = result.get("id").and_then(Value::as_str).unwrap_or("");
+    let title = result.get("title").and_then(Value::as_str).unwrap_or("");
+    if !serde_json::from_str::<Value>(content).is_ok_and(|value| value.is_object()) {
+        return Err(CliError::new(
+            codes::INTERNAL,
+            "指标导出内容不是有效的 JSON 对象",
+        ));
+    }
+    if let Ok(metadata) = fs::symlink_metadata(&target.path) {
+        if metadata.is_dir() {
+            return Err(CliError::new(
+                codes::INVALID_CONFIG,
+                format!("导出路径是目录：{}", target.path.display()),
+            ));
+        }
+        if !target.force {
+            return Err(CliError::new(
+                codes::INVALID_CONFIG,
+                format!(
+                    "导出文件已存在：{}（使用 --force 覆盖）",
+                    target.path.display()
+                ),
+            ));
+        }
+    }
+    let mut bytes = content.as_bytes().to_vec();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    fs::write(&target.path, &bytes).map_err(|_| {
+        CliError::new(
+            codes::INVALID_CONFIG,
+            format!("无法写入导出文件：{}", target.path.display()),
+        )
+    })?;
+    let path = std::path::absolute(&target.path)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| target.path.to_string_lossy().into_owned());
+    response["result"] = json!({
+        "id": id,
+        "title": title,
+        "path": path,
+        "bytes": bytes.len(),
+    });
+    Ok(())
 }
 
 fn write_json_line(out: &mut dyn Write, value: &Value) -> bool {
@@ -825,6 +955,92 @@ fn main() {
     let mut err = stderr.lock();
     let code = execute(&args, &env, &mut out, &mut err);
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    fn grant() -> protocol::Grant {
+        protocol::Grant {
+            grant_id: protocol::INDICATOR_GRANT_ID.to_owned(),
+            token: "indicator-token".to_owned(),
+            study_id: protocol::INDICATOR_STUDY_ID.to_owned(),
+            data_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+        }
+    }
+
+    fn resolve(args: &[&str]) -> (String, Value, Option<IndicatorExportTarget>) {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let parsed = parse_args(&args).unwrap();
+        resolve_command(parsed, &grant()).unwrap()
+    }
+
+    fn resolve_error(args: &[&str]) -> CliError {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let parsed = parse_args(&args).unwrap();
+        resolve_command(parsed, &grant()).unwrap_err()
+    }
+
+    #[test]
+    fn maps_indicator_management_commands() {
+        let (method, params, target) = resolve(&["indicator", "list"]);
+        assert_eq!(method, "indicator.list");
+        assert_eq!(params, json!({}));
+        assert!(target.is_none());
+
+        let (method, params, target) = resolve(&["indicator", "activate", "倍量K线变色"]);
+        assert_eq!(method, "indicator.activate");
+        assert_eq!(params, json!({"selector": "倍量K线变色"}));
+        assert!(target.is_none());
+
+        let (method, params, target) = resolve(&["indicator", "deactivate"]);
+        assert_eq!(method, "indicator.deactivate");
+        assert_eq!(params, json!({}));
+        assert!(target.is_none());
+
+        let (method, params, target) = resolve(&["indicator", "remove", "btc-imported-demo"]);
+        assert_eq!(method, "indicator.remove");
+        assert_eq!(params, json!({"selector": "btc-imported-demo"}));
+        assert!(target.is_none());
+
+        let (method, params, target) = resolve(&[
+            "indicator",
+            "export",
+            "btc-imported-demo",
+            "--out",
+            "indicator-export.json",
+            "--force",
+        ]);
+        assert_eq!(method, "indicator.export");
+        assert_eq!(params, json!({"selector": "btc-imported-demo"}));
+        let target = target.unwrap();
+        assert_eq!(target.path, PathBuf::from("indicator-export.json"));
+        assert!(target.force);
+
+        let (method, _, _) = resolve(&["indicator.list"]);
+        assert_eq!(method, "indicator.list");
+    }
+
+    #[test]
+    fn validates_indicator_management_options() {
+        assert_eq!(
+            resolve_error(&["indicator", "list", "--out", "x"]).code,
+            codes::INVALID_REQUEST
+        );
+        assert_eq!(
+            resolve_error(&["indicator", "activate"]).code,
+            codes::INVALID_REQUEST
+        );
+        assert_eq!(
+            resolve_error(&["indicator", "remove", "",]).code,
+            codes::INVALID_REQUEST
+        );
+        assert_eq!(
+            resolve_error(&["indicator", "export", "some-id"]).code,
+            codes::INVALID_REQUEST
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1352,11 +1568,7 @@ mod tests {
     fn indicator_import_uses_the_indicator_grant_and_maps_the_file_path() {
         let fixture = Fixture::new("indicator-import");
         let _server = FakeServer::start(&fixture.root.0, &fixture.data, echo_responder);
-        let indicator_grant_path = fixture
-            .data
-            .join("research")
-            .join("grants")
-            .join(format!("{}.json", protocol::INDICATOR_GRANT_ID));
+        let indicator_grant_path = runtime::indicator_grant_path(&fixture.data);
         let indicator_grant = json!({
             "grant_id": protocol::INDICATOR_GRANT_ID,
             "expires_at": u64::MAX,
@@ -1364,6 +1576,7 @@ mod tests {
             "study_id": protocol::INDICATOR_STUDY_ID,
             "data_dir": fixture.data.to_string_lossy(),
         });
+        fs::create_dir_all(indicator_grant_path.parent().unwrap()).unwrap();
         fs::write(&indicator_grant_path, indicator_grant.to_string()).unwrap();
         fs::set_permissions(&indicator_grant_path, fs::Permissions::from_mode(0o600)).unwrap();
         let env = CliEnv {

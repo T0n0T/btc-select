@@ -6,7 +6,7 @@
 use btc_select::{
     control::{ControlConfig, ControlServer},
     engine::Engine,
-    indicator_import::{ensure_agent_grant, IndicatorDispatcher, IndicatorImportBridge},
+    indicator_import::{ensure_agent_grant, IndicatorBridge, IndicatorDispatcher},
     instance::InstanceLock,
     logger, runtime,
 };
@@ -507,8 +507,8 @@ fn set_ui_pref(app: AppHandle, key: String, value: Value) -> Result<Value, Strin
 }
 
 #[tauri::command]
-fn indicator_import_result(
-    state: State<'_, Arc<IndicatorImportBridge>>,
+fn indicator_request_result(
+    state: State<'_, Arc<IndicatorBridge>>,
     ack: Value,
 ) -> Result<(), String> {
     state.complete(&ack)
@@ -620,9 +620,9 @@ fn main() {
                 }
             });
             let status_engine = engine.clone();
-            let indicator_bridge = Arc::new(IndicatorImportBridge::new(app.handle().clone()));
+            let indicator_bridge = Arc::new(IndicatorBridge::new(app.handle().clone()));
             if let Err(error) = ensure_agent_grant(&data) {
-                logger::error("control", format!("无法准备指标导入授权: {error}"));
+                logger::error("control", format!("无法准备指标授权: {error}"));
             }
             let control = ControlServer::start(
                 ControlConfig::default(),
@@ -735,7 +735,7 @@ fn main() {
             open_logs_dir,
             get_ui_prefs,
             set_ui_pref,
-            indicator_import_result,
+            indicator_request_result,
             resize_ticker,
             set_ticker,
             show_main,

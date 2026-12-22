@@ -80,9 +80,11 @@ node --experimental-strip-types scripts/validate-indicator.mjs examples/indicato
 - 独立副图指标、参数交互、提醒和跨周期/跨品种数据暂不在这版导入能力内。
 - 公式只用于显示，不自动参与选币、训练或信号逻辑。
 
-## 外部 Agent 直接导入
+## 外部 Agent 导入与管理
 
-应用启动时会在数据目录的 `indicator-agent/grant.json` 生成独立的**指标导入授权**。它与研究授权分开存放，只能调用 `indicator.import`，研究授权也不能调用指标导入。桌面主窗口必须正在运行；CLI 会自动找到这份授权，不需要设置研究 grant。
+应用启动时会在数据目录的 `indicator-agent/grant.json` 生成独立的**指标导入与管理授权**。它与研究授权分开存放，只能调用指标相关方法，研究授权也不能调用这些方法。桌面主窗口必须正在运行；CLI 会自动找到这份授权，不需要设置研究 grant。
+
+### 导入
 
 ```sh
 btc-select-ctl indicator import --file examples/indicators/double-volume-color.json --json
@@ -92,9 +94,10 @@ btc-select-ctl indicator import --file examples/indicators/double-volume-color.j
 - 加 `--no-activate` 只保存、不切换当前公式；
 - 同名会替换旧指标；
 - 成功结果包含 `id`、`title`、`replaced`、`activated`；
+- `activated` 表示操作完成后的状态；如果 `--no-activate` 的指标本来就已经激活，结果仍为 `true`；
 - 校验失败返回 `ok:false` 和具体 `error.message`，不会切换当前公式。
 
-成功示例：
+导入成功示例：
 
 ```json
 {
@@ -110,4 +113,53 @@ btc-select-ctl indicator import --file examples/indicators/double-volume-color.j
 }
 ```
 
-CLI 会等待主窗口用同一套 `oakscriptjs` 校验器完成校验后再返回；因此 Agent 拿到成功结果时，公式已经通过校验并激活。若使用自定义 `BTC_SELECT_DATA`，运行 CLI 时使用同一环境变量即可。也可以显式指定 `--grant <数据目录>/indicator-agent/grant.json`。
+### 查询
+
+```sh
+btc-select-ctl indicator list --json
+```
+
+返回当前指标和激活项，结果中的数组顺序与指标库一致：
+
+```json
+{
+  "ok": true,
+  "result": {
+    "active_id": "btc-imported-11mbsjd",
+    "indicators": [
+      {
+        "id": "btc-imported-11mbsjd",
+        "title": "加密适配 · 阳包阴 / B2 / 卖出",
+        "file_name": "crypto-adapted-b2-signals.json",
+        "imported_at": 1797960000000,
+        "active": true
+      }
+    ]
+  }
+}
+```
+
+### 切换、停止与删除
+
+```sh
+btc-select-ctl indicator activate btc-imported-11mbsjd --json
+btc-select-ctl indicator activate "加密适配 · 阳包阴 / B2 / 卖出" --json
+btc-select-ctl indicator deactivate --json
+btc-select-ctl indicator remove btc-imported-11mbsjd --json
+```
+
+- `activate` 接受指标 `id` 或完整标题，匹配时忽略大小写；找不到返回 `not_found`（退出码 7）；
+- `deactivate` 只停用当前主图公式，不删除指标；
+- `remove` 删除指标；如果删除的是当前激活项，`active_id` 会变为 `null`，不会自动切到其他指标；
+- 每次切换或删除都会立即更新本地指标库和当前主图。
+
+### 导出
+
+```sh
+btc-select-ctl indicator export btc-imported-11mbsjd --out .\crypto-b2.json
+btc-select-ctl indicator export btc-imported-11mbsjd --out .\crypto-b2.json --force
+```
+
+导出内容由当前保存的指标 spec 重新序列化，可直接作为 `indicator import --file` 的输入。已存在的目标文件默认不覆盖，需要显式加 `--force`。成功结果包含 `id`、`title`、`path` 和写入的 `bytes`。
+
+CLI 会等待主窗口用同一套 store 和 `oakscriptjs` 校验器完成操作后再返回；因此 Agent 拿到成功结果时，本地指标库与主图状态已经更新。若使用自定义 `BTC_SELECT_DATA`，运行 CLI 时使用同一环境变量即可。也可以显式指定 `--grant <数据目录>/indicator-agent/grant.json`。

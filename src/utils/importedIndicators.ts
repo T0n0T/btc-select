@@ -132,6 +132,53 @@ export function parseImportedIndicatorText(text: string): ParsedImportedIndicato
   };
 }
 
+export type ImportedIndicatorLookupErrorCode = 'invalid_request' | 'not_found' | 'conflict';
+
+export class ImportedIndicatorLookupError extends Error {
+  readonly code: ImportedIndicatorLookupErrorCode;
+
+  constructor(code: ImportedIndicatorLookupErrorCode, message: string) {
+    super(message);
+    this.name = 'ImportedIndicatorLookupError';
+    this.code = code;
+  }
+}
+
+/**
+ * Resolve a CLI selector against the user's saved indicators. IDs take priority over
+ * titles, and both are matched case-insensitively to make copied values convenient.
+ */
+export function resolveImportedIndicatorRecord(
+  records: readonly ImportedIndicatorRecord[],
+  selector: string,
+): ImportedIndicatorRecord {
+  const trimmed = selector.trim();
+  if (!trimmed) {
+    throw new ImportedIndicatorLookupError('invalid_request', '缺少指标 ID 或标题');
+  }
+  const normalized = trimmed.toLowerCase();
+  const byId = records.find((record) => record.id.toLowerCase() === normalized);
+  if (byId) return byId;
+
+  const byTitle = records.filter((record) => record.title.trim().toLowerCase() === normalized);
+  if (byTitle.length === 1) return byTitle[0];
+  if (byTitle.length > 1) {
+    throw new ImportedIndicatorLookupError(
+      'conflict',
+      `存在多个同名指标：${trimmed}，请使用指标 ID`,
+    );
+  }
+  throw new ImportedIndicatorLookupError('not_found', `未找到指标：${trimmed}`);
+}
+
+export function exportImportedIndicatorText(record: ImportedIndicatorRecord): string {
+  const pretty = `${JSON.stringify(record.spec, null, 2)}\n`;
+  if (new TextEncoder().encode(pretty).byteLength <= MAX_IMPORTED_INDICATOR_BYTES) {
+    return pretty;
+  }
+  return `${JSON.stringify(record.spec)}\n`;
+}
+
 function isImportedIndicatorRecord(value: unknown): value is ImportedIndicatorRecord {
   if (!value || typeof value !== 'object') return false;
   const candidate = value as Partial<ImportedIndicatorRecord>;

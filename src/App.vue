@@ -12,13 +12,18 @@ import type { UnlistenFn } from '@tauri-apps/api/event';
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted } from 'vue';
 import {
   detectWindowRole,
-  listenIndicatorImportRequests,
-  respondIndicatorImport,
-  type IndicatorImportRequestPayload,
+  listenIndicatorRequests,
+  respondIndicatorRequest,
+  type IndicatorRequestPayload,
 } from '@/api/ipc';
 import { useAppStore } from '@/stores/app';
 import { useImportedIndicatorsStore } from '@/stores/importedIndicators';
 import { usePrefsStore } from '@/stores/prefs';
+import {
+  exportImportedIndicatorText,
+  ImportedIndicatorLookupError,
+  resolveImportedIndicatorRecord,
+} from '@/utils/importedIndicators';
 
 const MainWindow = defineAsyncComponent(() => import('@/components/MainWindow.vue'));
 const TickerWindow = defineAsyncComponent(() => import('@/components/TickerWindow.vue'));
@@ -27,7 +32,7 @@ const role = detectWindowRole();
 const appStore = useAppStore();
 const prefs = usePrefsStore();
 const importedIndicators = useImportedIndicatorsStore();
-let indicatorImportUnlisten: UnlistenFn | null = null;
+let indicatorRequestUnlisten: UnlistenFn | null = null;
 let disposed = false;
 
 const themeOverrides = computed<GlobalThemeOverrides>(() => {
@@ -146,25 +151,101 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
   };
 });
 
-async function handleIndicatorImportRequest(request: IndicatorImportRequestPayload) {
+async function handleIndicatorRequest(request: IndicatorRequestPayload) {
   try {
-    const imported = importedIndicators.importFile(request.file_name, request.content, {
-      activate: request.activate,
-    });
-    await respondIndicatorImport({
+    let result: Record<string, unknown>;
+    switch (request.method) {
+      case 'indicator.import': {
+        const imported = importedIndicators.importFile(
+          request.params.file_name,
+          request.params.content,
+          { activate: request.params.activate },
+        );
+        result = {
+          id: imported.record.id,
+          title: imported.record.title,
+          replaced: imported.replaced,
+          activated: importedIndicators.activeId === imported.record.id,
+        };
+        break;
+      }
+      case 'indicator.list':
+        result = {
+          active_id: importedIndicators.activeId,
+          indicators: importedIndicators.records.map((record) => ({
+            id: record.id,
+            title: record.title,
+            file_name: record.fileName,
+            imported_at: record.importedAt,
+            active: record.id === importedIndicators.activeId,
+          })),
+        };
+        break;
+      case 'indicator.activate': {
+        const record = resolveImportedIndicatorRecord(
+          importedIndicators.records,
+          request.params.selector,
+        );
+        importedIndicators.setActive(record.id);
+        result = {
+          id: record.id,
+          title: record.title,
+          active_id: importedIndicators.activeId,
+          activated: true,
+        };
+        break;
+      }
+      case 'indicator.deactivate': {
+        const previousId = importedIndicators.activeId;
+        importedIndicators.setActive(null);
+        result = {
+          active_id: importedIndicators.activeId,
+          previous_id: previousId,
+          deactivated: previousId !== null,
+        };
+        break;
+      }
+      case 'indicator.remove': {
+        const record = resolveImportedIndicatorRecord(
+          importedIndicators.records,
+          request.params.selector,
+        );
+        const wasActive = importedIndicators.activeId === record.id;
+        importedIndicators.remove(record.id);
+        result = {
+          id: record.id,
+          title: record.title,
+          removed: true,
+          was_active: wasActive,
+          active_id: importedIndicators.activeId,
+        };
+        break;
+      }
+      case 'indicator.export': {
+        const record = resolveImportedIndicatorRecord(
+          importedIndicators.records,
+          request.params.selector,
+        );
+        result = {
+          id: record.id,
+          title: record.title,
+          content: exportImportedIndicatorText(record),
+        };
+        break;
+      }
+      default:
+        throw new ImportedIndicatorLookupError('invalid_request', '不支持的指标操作');
+    }
+    await respondIndicatorRequest({
       request_id: request.request_id,
       ok: true,
-      result: {
-        id: imported.record.id,
-        title: imported.record.title,
-        replaced: imported.replaced,
-        activated: importedIndicators.activeId === imported.record.id,
-      },
+      result,
     });
   } catch (error) {
-    await respondIndicatorImport({
+    await respondIndicatorRequest({
       request_id: request.request_id,
       ok: false,
+      code: error instanceof ImportedIndicatorLookupError ? error.code : 'invalid_config',
       error: error instanceof Error ? error.message : String(error),
     }).catch(() => {});
   }
@@ -180,13 +261,13 @@ onMounted(() => {
   });
   if (role === 'main') {
     importedIndicators.init();
-    void listenIndicatorImportRequests((request) => {
-      void handleIndicatorImportRequest(request);
+    void listenIndicatorRequests((request) => {
+      void handleIndicatorRequest(request);
     }).then((unlisten) => {
       if (disposed) {
         unlisten?.();
       } else {
-        indicatorImportUnlisten = unlisten;
+        indicatorRequestUnlisten = unlisten;
       }
     });
   }
@@ -194,8 +275,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true;
-  indicatorImportUnlisten?.();
-  indicatorImportUnlisten = null;
+  indicatorRequestUnlisten?.();
+  indicatorRequestUnlisten = null;
   prefs.dispose();
   document.documentElement.classList.remove('is-ticker');
   document.body.classList.remove('is-ticker', 'ticker-transparent');

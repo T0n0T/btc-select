@@ -30,11 +30,16 @@ pub const ALLOWED_METHODS: &[&str] = &[
     "experiment.compare",
     "recommendation.submit",
     "indicator.import",
+    "indicator.list",
+    "indicator.activate",
+    "indicator.deactivate",
+    "indicator.remove",
+    "indicator.export",
 ];
 
 pub const INDICATOR_GRANT_ID: &str = "indicator_agent";
 pub const INDICATOR_STUDY_ID: &str = "chart-indicators";
-pub const INDICATOR_IMPORT_EVENT: &str = "btc-select:indicator-import";
+pub const INDICATOR_REQUEST_EVENT: &str = "btc-select:indicator-request";
 pub const MAX_INDICATOR_FILE_BYTES: usize = 128 * 1024;
 
 const READ_METHODS: &[&str] = &[
@@ -74,7 +79,15 @@ pub fn is_read_method(method: &str) -> bool {
 }
 
 pub fn is_indicator_method(method: &str) -> bool {
-    method == "indicator.import"
+    matches!(
+        method,
+        "indicator.import"
+            | "indicator.list"
+            | "indicator.activate"
+            | "indicator.deactivate"
+            | "indicator.remove"
+            | "indicator.export"
+    )
 }
 
 /// Research grants may call only research methods and the dedicated indicator
@@ -385,15 +398,24 @@ mod tests {
 
     #[test]
     fn whitelist_is_exact_and_stable() {
-        assert_eq!(ALLOWED_METHODS.len(), 14);
+        assert_eq!(ALLOWED_METHODS.len(), 19);
         assert!(is_allowed_method("capabilities"));
         assert!(is_allowed_method("recommendation.submit"));
-        assert!(is_allowed_method("indicator.import"));
-        assert!(is_indicator_method("indicator.import"));
+        for method in [
+            "indicator.import",
+            "indicator.list",
+            "indicator.activate",
+            "indicator.deactivate",
+            "indicator.remove",
+            "indicator.export",
+        ] {
+            assert!(is_allowed_method(method), "{method}");
+            assert!(is_indicator_method(method), "{method}");
+            assert!(grant_allows_method(INDICATOR_GRANT_ID, method), "{method}");
+        }
         assert!(!is_indicator_method("experiment.submit"));
         assert!(grant_allows_method("grant_01", "capabilities"));
         assert!(!grant_allows_method("grant_01", "indicator.import"));
-        assert!(grant_allows_method(INDICATOR_GRANT_ID, "indicator.import"));
         assert!(!grant_allows_method(INDICATOR_GRANT_ID, "capabilities"));
         for forbidden in [
             "agent_request",

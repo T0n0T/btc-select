@@ -38,24 +38,48 @@ export interface UiPrefsPayload {
 const FOCUS_SYMBOL_EVENT = 'btc-select:focus-symbol';
 const PREFS_EVENT = 'btc-select:prefs';
 const OPEN_SETTINGS_EVENT = 'btc-select:open-settings';
-const INDICATOR_IMPORT_EVENT = 'btc-select:indicator-import';
+const INDICATOR_REQUEST_EVENT = 'btc-select:indicator-request';
 
-export interface IndicatorImportRequestPayload {
-  request_id: string;
-  file_name: string;
-  content: string;
-  activate: boolean;
-}
+export type IndicatorRequestMethod =
+  | 'indicator.import'
+  | 'indicator.list'
+  | 'indicator.activate'
+  | 'indicator.deactivate'
+  | 'indicator.remove'
+  | 'indicator.export';
 
-export interface IndicatorImportAckPayload {
+export type IndicatorRequestPayload =
+  | {
+      request_id: string;
+      method: 'indicator.import';
+      params: {
+        file_name: string;
+        content: string;
+        activate: boolean;
+      };
+    }
+  | {
+      request_id: string;
+      method: 'indicator.list' | 'indicator.deactivate';
+      params: Record<string, never>;
+    }
+  | {
+      request_id: string;
+      method: 'indicator.activate' | 'indicator.remove' | 'indicator.export';
+      params: { selector: string };
+    };
+
+export type IndicatorAckErrorCode =
+  | 'invalid_config'
+  | 'not_found'
+  | 'conflict'
+  | 'invalid_request';
+
+export interface IndicatorAckPayload {
   request_id: string;
   ok: boolean;
-  result?: {
-    id: string;
-    title: string;
-    replaced: boolean;
-    activated: boolean;
-  };
+  result?: unknown;
+  code?: IndicatorAckErrorCode;
   error?: string;
 }
 
@@ -280,12 +304,12 @@ export async function listenUiPrefs(
   }
 }
 
-export async function listenIndicatorImportRequests(
-  handler: (request: IndicatorImportRequestPayload) => void,
+export async function listenIndicatorRequests(
+  handler: (request: IndicatorRequestPayload) => void,
 ): Promise<UnlistenFn | null> {
   if (!isDesktopRuntime()) return null;
   try {
-    return await listen<IndicatorImportRequestPayload>(INDICATOR_IMPORT_EVENT, (event) => {
+    return await listen<IndicatorRequestPayload>(INDICATOR_REQUEST_EVENT, (event) => {
       if (event.payload?.request_id) handler(event.payload);
     });
   } catch {
@@ -293,9 +317,9 @@ export async function listenIndicatorImportRequests(
   }
 }
 
-export async function respondIndicatorImport(ack: IndicatorImportAckPayload): Promise<void> {
+export async function respondIndicatorRequest(ack: IndicatorAckPayload): Promise<void> {
   if (!isDesktopRuntime()) return;
-  await invoke('indicator_import_result', { ack });
+  await invoke('indicator_request_result', { ack });
 }
 
 export async function listenOpenSettings(handler: () => void): Promise<UnlistenFn | null> {

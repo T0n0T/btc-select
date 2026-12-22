@@ -2,10 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
+  exportImportedIndicatorText,
+  ImportedIndicatorLookupError,
   importedIndicatorId,
   MAX_IMPORTED_INDICATOR_BYTES,
   parseImportedIndicatorText,
   readImportedIndicatorState,
+  resolveImportedIndicatorRecord,
 } from '../src/utils/importedIndicators.ts';
 
 const examplePath = new URL('../examples/indicators/double-volume-color.json', import.meta.url);
@@ -91,6 +94,59 @@ test('reads stored records and drops an active id without a record', () => {
   assert.equal(state.records.length, 1);
   assert.equal(state.activeId, record.id);
   assert.equal(readImportedIndicatorState(JSON.stringify({ records: [record], activeId: 'nope' })).activeId, null);
+});
+
+test('resolves indicator selectors by id or title and reports structured errors', () => {
+  const first = {
+    id: 'btc-imported-first',
+    title: '倍量K线变色',
+    fileName: 'first.json',
+    importedAt: 1,
+    spec: validSpec(),
+  };
+  const second = {
+    id: 'btc-imported-second',
+    title: '另一个指标',
+    fileName: 'second.json',
+    importedAt: 2,
+    spec: validSpec({ title: '另一个指标' }),
+  };
+  const records = [first, second];
+  assert.equal(resolveImportedIndicatorRecord(records, first.id), first);
+  assert.equal(resolveImportedIndicatorRecord(records, first.id.toUpperCase()), first);
+  assert.equal(resolveImportedIndicatorRecord(records, '  倍量K线变色  '), first);
+  assert.throws(
+    () => resolveImportedIndicatorRecord(records, 'missing'),
+    (error) => error instanceof ImportedIndicatorLookupError && error.code === 'not_found',
+  );
+  assert.throws(
+    () => resolveImportedIndicatorRecord(records, '   '),
+    (error) => error instanceof ImportedIndicatorLookupError && error.code === 'invalid_request',
+  );
+  assert.throws(
+    () =>
+      resolveImportedIndicatorRecord(
+        [first, { ...first, id: 'btc-imported-duplicate' }],
+        first.title,
+      ),
+    (error) => error instanceof ImportedIndicatorLookupError && error.code === 'conflict',
+  );
+});
+
+test('exported indicator text round-trips through the importer', () => {
+  const parsed = parseImportedIndicatorText(readFileSync(examplePath, 'utf8'));
+  const record = {
+    id: parsed.id,
+    title: parsed.title,
+    fileName: 'double-volume-color.json',
+    importedAt: 1,
+    spec: parsed.spec,
+  };
+  const exported = exportImportedIndicatorText(record);
+  assert.notEqual(exported.length, 0);
+  const reparsed = parseImportedIndicatorText(exported);
+  assert.equal(reparsed.id, parsed.id);
+  assert.deepEqual(reparsed.spec, parsed.spec);
 });
 
 test('crypto-adapted TDX example can emit 阳包阴, B2 and 卖出 signals', () => {
