@@ -14,16 +14,16 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import BUILTIN_STRATEGIES
-from .candles import PERIOD_MS, STEP_MS, to_chart
-from .history import History, fetch_chart_preview
-from .jobs import Jobs, now_ms, protocol_stream
-from .ipc import serve_commands
-from .market import Market
-from .model_packages import export_model_package, prepare_model_package_import, validate_model_inference
-from .replay import close_times, replay
-from .signals import TIERS
-from .store import Store
-from .validation import DEFAULT_HISTORY_DAYS, training_history, validate_history_days
+from .runtime.candles import PERIOD_MS, STEP_MS, to_chart
+from .runtime.history import History, fetch_chart_preview
+from .runtime.jobs import Jobs, now_ms, protocol_stream
+from .runtime.ipc import serve_commands
+from .runtime.market import Market
+from .ml.model_packages import export_model_package, prepare_model_package_import, validate_model_inference
+from .runtime.replay import close_times, replay
+from .ml.signals import TIERS
+from .runtime.store import Store
+from .ml.validation import DEFAULT_HISTORY_DAYS, training_history, validate_history_days
 
 log = logging.getLogger("btc_select.app")
 
@@ -93,7 +93,7 @@ class Desktop:
                 self.mark("models")
 
     async def start(self):
-        for symbol, meta in self.data.items():
+        for meta in self.data.values():
             if meta["status"] == "syncing" or (meta.get("incremental") and meta["status"] == "paused"):
                 meta["status"] = "synced" if meta.get("incremental") else "paused"
         # Publish the saved state immediately, then examine local files without
@@ -270,7 +270,7 @@ class Desktop:
 
         def validate(candidate):
             # Freqtrade and CZSC imports can themselves be slow on the first import.
-            from .strategy import validate_strategy
+            from .strategies.loader import validate_strategy
 
             candidate.write_text(source, encoding="utf-8")
             validate_strategy(str(candidate))
@@ -357,9 +357,7 @@ class Desktop:
             )
 
     async def import_model(self, path, overwrite=False):
-        if isinstance(path, os.PathLike):
-            source_path = Path(path).expanduser()
-        elif isinstance(path, str) and path.strip():
+        if isinstance(path, os.PathLike) or (isinstance(path, str) and path.strip()):
             source_path = Path(path).expanduser()
         else:
             raise ValueError("请选择有效的模型包文件")
@@ -676,7 +674,7 @@ class Desktop:
 
     def research_service(self):
         if not hasattr(self, "research"):
-            from .research import Research
+            from .research.service import Research
             self.research = Research(self)
         return self.research
 
@@ -706,7 +704,7 @@ class Desktop:
                 else str(self.plugins / (strategy + ".py"))
             )
             async with self.query_slots:
-                from .strategy import strategy_meta
+                from .strategies.loader import strategy_meta
 
                 return await asyncio.to_thread(strategy_meta, strategy_ref, display_name=strategy)
         if method in ("signal_page", "model_report", "model_metrics"):
@@ -834,7 +832,7 @@ class Desktop:
             raw_options = params.get("options")
             resolved_cfg = None
             if raw_options is not None:
-                from .training import build_desktop_training_config
+                from .ml.training import build_desktop_training_config
 
                 strategy_ref = (
                     params["strategy"]

@@ -11,10 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = ROOT / "src-tauri" / "target" / "windows-bundle"
 ROOT_DOCS = (
     "README.md",
-    "IMPLEMENTATION_PLAN.md",
+    "AGENTS.md",
     "IMPLEMENTATION_SPEC.md",
     "VERIFICATION.md",
-    "btc-select-prototype.html",
 )
 
 
@@ -45,7 +44,11 @@ def build_control_cli() -> Path:
 
 
 def copy_docs_and_tools():
-    shutil.copytree(ROOT / "docs", BUNDLE / "docs", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copytree(
+        ROOT / "docs",
+        BUNDLE / "docs",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "research"),
+    )
     for name in ROOT_DOCS:
         shutil.copyfile(ROOT / name, BUNDLE / name)
     scripts = BUNDLE / "scripts"
@@ -107,13 +110,16 @@ def main():
     for packaged in packaged_files:
         if not packaged.is_file() or packaged.stat().st_size == 0:
             raise SystemExit(f"缺少打包产物: {packaged}")
+    for forbidden in (BUNDLE / "docs" / "research", BUNDLE / "engine" / "btc_select_studies"):
+        if forbidden.exists():
+            raise SystemExit(f"打包内容混入了不该分发的目录: {forbidden}")
     # Exercise the copied interpreter, rather than the original virtualenv.
     subprocess.run(
         [
             str(runtime / "python.exe"), "-B", "-c",
             (
                 "import ccxt.pro, czsc, talib, xgboost, win32job; "
-                "from btc_select import app, training, strategy; print(training.FREQTRADE_VERSION)"
+                "from btc_select import app; from btc_select.ml import training; from btc_select.strategies import loader as strategy; print(training.FREQTRADE_VERSION)"
             ),
         ],
         cwd=BUNDLE / "engine",

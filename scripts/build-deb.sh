@@ -44,19 +44,24 @@ ln -s /opt/btc-select/btc-select "$stage/usr/bin/btc-select"
 install -Dm644 src-tauri/icons/icon.png "$stage/usr/share/pixmaps/btc-select.png"
 install -Dm644 node_modules/lightweight-charts/LICENSE "$stage/usr/share/doc/btc-select/lightweight-charts.LICENSE"
 # Keep essential guides outside distributions' optional /usr/share/doc filters.
-install -m644 README.md "$app/README.md"
-cp -a docs "$app/"
-for doc in IMPLEMENTATION_PLAN.md IMPLEMENTATION_SPEC.md VERIFICATION.md btc-select-prototype.html; do
+for doc in README.md AGENTS.md IMPLEMENTATION_SPEC.md VERIFICATION.md; do
   install -m644 "$doc" "$app/"
 done
+# Never bundle local gitignored research archives or bytecode under docs/.
+mkdir -p "$app/docs"
+tar -C docs --exclude=research --exclude=__pycache__ --exclude='*.pyc' -cf - . | tar -C "$app/docs" -xf -
 ln -s /opt/btc-select/README.md "$stage/usr/share/doc/btc-select/README.md"
+ln -s /opt/btc-select/AGENTS.md "$stage/usr/share/doc/btc-select/AGENTS.md"
 ln -s /opt/btc-select/docs "$stage/usr/share/doc/btc-select/docs"
-for doc in IMPLEMENTATION_PLAN.md IMPLEMENTATION_SPEC.md VERIFICATION.md btc-select-prototype.html; do
+for doc in IMPLEMENTATION_SPEC.md VERIFICATION.md; do
   ln -s "/opt/btc-select/$doc" "$stage/usr/share/doc/btc-select/$doc"
 done
 ln -s /opt/btc-select/examples "$stage/usr/share/doc/btc-select/examples"
 test -s "$app/docs/agent-training.md"
 test -s "$app/examples/agent-experiment.json"
+# Guard against local-only research archives leaking into the package.
+test ! -e "$app/docs/research"
+test ! -e "$app/engine/btc_select_studies"
 cat > "$stage/usr/share/applications/io.btcselect.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
@@ -87,7 +92,7 @@ Description: Local OKX USDT perpetual market monitor and CPU research tools
 EOF
 (
   cd "$app/engine"
-  PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 .venv/bin/python -c 'from btc_select import app, training, strategy; print("Freqtrade", training.FREQTRADE_VERSION)'
+  PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 .venv/bin/python -c 'from btc_select import app; from btc_select.ml import training; from btc_select.strategies import loader as strategy; print("Freqtrade", training.FREQTRADE_VERSION)'
 )
 (
   cd "$app"

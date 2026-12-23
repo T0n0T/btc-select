@@ -10,8 +10,8 @@ import pandas as pd
 import pytest
 from czsc import CZSC, Freq, RawBar
 
-from btc_select.features import compute_czsc_timeframe_features
-from btc_select.strategy import analyze, param_space, validate_strategy
+from btc_select.ml.features import compute_czsc_timeframe_features
+from btc_select.strategies.loader import analyze, param_space, validate_strategy
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE_STRATEGY = (REPO_ROOT / "examples" / "ExampleStrategy.py").resolve()
@@ -539,8 +539,8 @@ class BadTrend(IStrategy):
 
 
 def test_ma144_macd_reversal_strategy_valid_and_causal() -> None:
-    from btc_select.signals import LABEL_VERSION, WAVE_LABEL_VERSION
-    from btc_select.strategy import default_params, strategy_label_mode
+    from btc_select.ml.signals import LABEL_VERSION, WAVE_LABEL_VERSION
+    from btc_select.strategies.loader import default_params, strategy_label_mode
 
     space = param_space("Ma144MacdReversal")
     assert set(space) == {

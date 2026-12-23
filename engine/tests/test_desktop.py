@@ -15,12 +15,12 @@ import pytest
 
 from btc_select import BUILTIN_STRATEGIES
 from btc_select.app import Desktop
-from btc_select.candles import PERIOD_MS, STEP_MS, aggregate, to_chart
-from btc_select.history import fetch_chart_preview
-from btc_select.jobs import now_ms
-from btc_select.replay import close_times, replay
-from btc_select.signals import LABEL_VERSION, TIERS, metric
-from btc_select.store import Store
+from btc_select.runtime.candles import PERIOD_MS, STEP_MS, aggregate, to_chart
+from btc_select.runtime.history import fetch_chart_preview
+from btc_select.runtime.jobs import now_ms
+from btc_select.runtime.replay import close_times, replay
+from btc_select.ml.signals import LABEL_VERSION, TIERS, metric
+from btc_select.runtime.store import Store
 
 
 def history(bars=120):
@@ -78,7 +78,7 @@ def test_replay_activation_thresholds_and_frozen_outcomes(tmp_path, monkeypatch)
         result.loc[result.index >= 10, "trend"] = "flat"
         return result
 
-    monkeypatch.setattr("btc_select.training.predict", score)
+    monkeypatch.setattr("btc_select.ml.training.predict", score)
 
     def advance(index):
         result = replay(
@@ -201,7 +201,7 @@ def _build_model_package(
     extra_entries: list[tuple] | None = None,
     strategy_source: bytes | None = None,
 ) -> Path:
-    from btc_select.training import MODEL_ENGINE_VERSION, _runtime_versions
+    from btc_select.ml.training import MODEL_ENGINE_VERSION, _runtime_versions
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     runtime_versions = _runtime_versions()
@@ -322,7 +322,7 @@ async def test_model_package_export_import_roundtrip_preserves_predictions(
     import numpy as np
 
     from test_training import _install_fast_mock_strategy, _make_structured_ohlcv
-    from btc_select.training import predict, train
+    from btc_select.ml.training import predict, train
 
     _install_fast_mock_strategy(monkeypatch)
     frame = _make_structured_ohlcv(days=920)
@@ -1520,8 +1520,8 @@ def test_replay_deactivated_interval_uses_baseline_preview_without_alerts(tmp_pa
         analyze_calls.append((strategy, use_czsc, len(frame)))
         return frame.assign(trend="up")
 
-    monkeypatch.setattr("btc_select.training.predict", fake_predict)
-    monkeypatch.setattr("btc_select.strategy.analyze", fake_analyze)
+    monkeypatch.setattr("btc_select.ml.training.predict", fake_predict)
+    monkeypatch.setattr("btc_select.strategies.loader.analyze", fake_analyze)
     cursor, alerts, _ = replay(
         df,
         "BTC",

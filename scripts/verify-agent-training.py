@@ -32,7 +32,7 @@ async def verify(args):
     sys.path.insert(0, engine_path)
     os.environ['PYTHONPATH'] = engine_path
     from btc_select.app import Desktop
-    from btc_select.snapshots import write_json
+    from btc_select.research.snapshots import write_json
 
     root = args.output.resolve()
     if root.exists():

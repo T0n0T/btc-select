@@ -5,8 +5,8 @@ import json
 import numpy as np
 import pandas as pd
 
-from btc_select.replay import close_times, replay
-from btc_select.signals import TIERS, first_alerts, metric
+from btc_select.runtime.replay import close_times, replay
+from btc_select.ml.signals import TIERS, first_alerts, metric
 
 
 def test_explicit_ineligible_direction_stays_suppressed():
@@ -29,7 +29,7 @@ def test_trend_following_replay_retains_deduplication_between_batches(tmp_path, 
         out["alert_eligible_S"] = out["trend"].eq("down")
         return out
 
-    monkeypatch.setattr("btc_select.training.predict", predict)
+    monkeypatch.setattr("btc_select.ml.training.predict", predict)
     metrics = {s: {str(t): metric(30, 30, t) for t in TIERS} for s in ("B", "S")}
     timeline = [{"time": times[0], "version": "test", "strategy": "SwingBreakoutRetest", "report": json.dumps({"metrics": metrics})}]
     cursor = {"time": 0, "trend": "flat", "sent": False}
@@ -42,7 +42,7 @@ def test_trend_following_replay_retains_deduplication_between_batches(tmp_path, 
 
 
 def test_rolling_aggregation_preserves_strategy_eligibility(monkeypatch):
-    from btc_select import training
+    from btc_select.ml import training
 
     data = pd.DataFrame({
         "date": pd.date_range("2024-01-01", periods=400, freq="15min", tz="UTC"),

@@ -9,8 +9,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from btc_select.portable_model import PortableClassifier, SIDE_FILES, save_portable_side
-from btc_select.training import DEFAULT_XGB_PARAMS, _MonotonicPlattCalibrator, _train_freqai_xgb
+from btc_select.ml.portable_model import PortableClassifier, SIDE_FILES, save_portable_side
+from btc_select.ml.training import DEFAULT_XGB_PARAMS, _MonotonicPlattCalibrator, _train_freqai_xgb
 
 
 def make_side(directory: Path, work: Path):
@@ -108,7 +108,7 @@ def test_cross_platform_package_exchange(tmp_path):
     import os
 
     from test_desktop import _build_model_package
-    from btc_select.model_packages import prepare_model_package_import
+    from btc_select.ml.model_packages import prepare_model_package_import
 
     source = _build_model_package(tmp_path / "native.btcmodel.zip", version="portable-exchange")
     prepared = prepare_model_package_import(source, tmp_path / "local-import")

@@ -2,11 +2,11 @@ import asyncio
 
 import pytest
 
-from btc_select.research import identifier
-from btc_select.research_budget import QuotaExceeded, reserve, resolve_budget
-from btc_select.research_jobs import ResearchJobs
-from btc_select.research_store import ResearchStore, holdout_status
-from btc_select.store import Store
+from btc_select.research.service import identifier
+from btc_select.research.budget import QuotaExceeded, reserve, resolve_budget
+from btc_select.research.jobs import ResearchJobs
+from btc_select.research.store import ResearchStore, holdout_status
+from btc_select.runtime.store import Store
 
 
 def run(status="running", **updates):

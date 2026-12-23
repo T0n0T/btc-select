@@ -21,7 +21,7 @@ from pathlib import Path
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SOURCE_ONLY_DIRS = frozenset(
-    {"engine", "src-tauri", "src", "scripts", "tests", ".github", "node_modules"}
+    {"engine", "src-tauri", "src", "scripts", "tests", "studies", ".agents", ".github", "node_modules"}
 )
 LINK_PATTERN = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 LINK_DEFINITION_PATTERN = re.compile(r"^\s*\[[^\]]+\]:\s*(\S+)", re.MULTILINE)
@@ -45,7 +45,7 @@ def verify_engine(engine: Path) -> None:
         [
             str(python),
             "-c",
-            "import ccxt.pro, czsc, talib, xgboost; from btc_select import app, training, strategy",
+            "import ccxt.pro, czsc, talib, xgboost; from btc_select import app; from btc_select.ml import training; from btc_select.strategies import loader as strategy",
         ],
         cwd=engine,
         env=environment,
@@ -180,6 +180,10 @@ def verify_packaged_files(engine: Path, doc_root: Path) -> None:
     readme = doc_root / "README.md"
     if not readme.is_file():
         fail(f"安装包缺少 README: {readme}")
+    if (doc_root / "docs" / "research").exists():
+        fail(f"安装包不应包含本地研究归档目录: {doc_root / 'docs' / 'research'}")
+    if (engine / "btc_select_studies").exists():
+        fail(f"安装包不应包含离线研究模块: {engine / 'btc_select_studies'}")
     print("包内操作说明、README 与 Agent 示例配置存在")
 
 
@@ -217,6 +221,10 @@ def verify_doc_links(doc_root: Path) -> None:
                 relative = candidate.relative_to(root)
             except ValueError:
                 fail(f"{markdown.relative_to(root)} 的链接超出文档目录: {raw_target}")
+            if len(relative.parts) >= 2 and relative.parts[0] == "docs" and relative.parts[1] == "research":
+                # Local gitignored research archives are never shipped.
+                skipped += 1
+                continue
             if relative.parts and relative.parts[0] in SOURCE_ONLY_DIRS:
                 # Design notes link back to source files that are not shipped.
                 skipped += 1

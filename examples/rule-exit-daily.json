@@ -1,6 +1,0 @@
-{
-  "volume_lookback": 5,
-  "volume_multiple": 1.5,
-  "timeout_days": 3,
-  "timeout_return_pct": 3.0
-}

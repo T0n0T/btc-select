@@ -3,8 +3,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from btc_select.strategy import analyze
-from btc_select.price_action_strategies import _confirmed_swings, _retest_signals
+from btc_select.strategies.loader import analyze
+from btc_select.strategies.price_action import _confirmed_swings, _retest_signals
 
 STRATEGIES = ("SwingBreakoutRetest", "SqueezeExpansion", "SqueezeExpansionRetest", "SqueezeTrend4h")
 

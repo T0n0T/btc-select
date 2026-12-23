@@ -3,9 +3,9 @@
 import numpy as np
 import pandas as pd
 
-from btc_select.experiment_config import resolve_config
-from btc_select.ma_cross_strategy import CROSSINGS, crossing_events
-from btc_select.strategy import analyze
+from btc_select.ml.experiment_config import resolve_config
+from btc_select.strategies.ma_cross import CROSSINGS, crossing_events
+from btc_select.strategies.loader import analyze
 
 
 def fixture(n=8000):

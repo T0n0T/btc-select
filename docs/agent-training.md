@@ -91,7 +91,7 @@ Agent 先查看 `capabilities` 的 `config.history_days`。其中 `study_limit` 
 
 内置 `SqueezeTrend4h` 在 4 小时收盘筛选收缩突破，使用最后一个完整小时和最近已收盘日线的特征。桌面与 Agent 的概率训练沿用 24 小时标签。独立的 [20 倍逐仓回放与收益回归](research/2026-12-20-isolated-trend-4h.md) 需要成交价、标记价和资金费率，参数文件只供离线脚本使用。
 
-内置 `MaCross4h` 的 `strategy_params.crossing_id` 支持 0–9。编号 0–3 分别为价格穿越 4h MA48、MA96、MA144、MA200，编号 4–9 为六组均线交叉，完整映射见[均线穿越研究](research/2026-12-20-ma-cross-4h.md#入场)。创建研究时需将该策略加入许可清单。Agent 的训练继续使用统一 24 小时方向标签，策略文件中的出场方法不会参与计算。[ma-cross-4h.json](../examples/ma-cross-4h.json) 使用独立离线研究格式，不能直接传给 `experiment submit`。
+内置 `MaCross4h` 的 `strategy_params.crossing_id` 支持 0–9。编号 0–3 分别为价格穿越 4h MA48、MA96、MA144、MA200，编号 4–9 为六组均线交叉，完整映射见[均线穿越研究](research/2026-12-20-ma-cross-4h.md#入场)。创建研究时需将该策略加入许可清单。Agent 的训练继续使用统一 24 小时方向标签，策略文件中的出场方法不会参与计算。独立离线研究配置使用独立格式，不能直接传给 `experiment submit`。
 
 ## 比较和推荐
 

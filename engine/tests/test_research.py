@@ -6,7 +6,7 @@ import pytest
 import pytest_asyncio
 
 from btc_select.app import Desktop
-from btc_select.snapshots import digest, write_json
+from btc_select.research.snapshots import digest, write_json
 
 
 @pytest_asyncio.fixture
@@ -219,7 +219,7 @@ async def test_cleanup_failure_preserves_run_state(desktop, monkeypatch):
         if not ignore_errors:
             raise PermissionError('artifact is read-only')
 
-    monkeypatch.setattr('btc_select.research.shutil.rmtree', deny_delete)
+    monkeypatch.setattr('btc_select.research.service.shutil.rmtree', deny_delete)
     with pytest.raises(PermissionError):
         await desktop.handle('research', {'action': 'study.cleanup', **params})
     current = await desktop.handle('research', {'action': 'study.get', **params})
@@ -266,8 +266,8 @@ async def test_agent_can_shorten_but_not_expand_history_or_request_impossible_wi
 async def test_reused_holdout_still_registers_model_as_exploratory_and_hides_info_from_agent(
     desktop, monkeypatch
 ):
-    from btc_select import model_packages
-    from btc_select.research import model_digest
+    from btc_select.ml import model_packages
+    from btc_select.research.service import model_digest
 
     study = await create(desktop)
     desktop.store.add_model("BTC", "Baseline", "prior_model", 1, {

@@ -52,7 +52,7 @@ pub fn ensure_agent_grant(data_dir: &Path) -> Result<std::path::PathBuf, String>
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&grant_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(grant_dir, fs::Permissions::from_mode(0o700));
     }
 
     let data_dir = runtime::canonical_data_dir(data_dir);

@@ -12,9 +12,9 @@ from freqtrade.enums import CandleType
 import pandas as pd
 import pytest
 
-from btc_select.candles import COLUMNS, STEP_MS, aggregate
-from btc_select.history import History
-from btc_select.market import Market, _build_proxy_config, _detect_proxy
+from btc_select.runtime.candles import COLUMNS, STEP_MS, aggregate
+from btc_select.runtime.history import History
+from btc_select.runtime.market import Market, _build_proxy_config, _detect_proxy
 
 
 # 2026-12-01T00:00:00Z aligned to exact 15m boundary

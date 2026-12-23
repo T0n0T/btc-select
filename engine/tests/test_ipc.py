@@ -9,9 +9,9 @@ import pytest
 
 from btc_select import BUILTIN_STRATEGIES
 from btc_select.app import Desktop
-from btc_select.candles import STEP_MS
-from btc_select.ipc import encode, serve_commands
-from btc_select.signals import TIERS, metric
+from btc_select.runtime.candles import STEP_MS
+from btc_select.runtime.ipc import encode, serve_commands
+from btc_select.ml.signals import TIERS, metric
 
 
 class Pipes:
@@ -120,7 +120,7 @@ async def test_lightweight_push_no_quote_sql_and_gated_live_signal(tmp_path, mon
         await app.handle("threshold", {"value": 70})
         assert len(app.changes()["signals"]) == 1
         from test_desktop import _build_model_package
-        from btc_select.model_packages import prepare_model_package_import
+        from btc_select.ml.model_packages import prepare_model_package_import
         import shutil
 
         package = _build_model_package(tmp_path / "fixture.zip", version="BTC", symbol="BTC")
@@ -179,7 +179,7 @@ async def test_invalid_import_never_becomes_available(tmp_path, monkeypatch):
         assert release.wait(8)
         raise ValueError("invalid")
 
-    monkeypatch.setattr("btc_select.strategy.validate_strategy", validate)
+    monkeypatch.setattr("btc_select.strategies.loader.validate_strategy", validate)
     task = asyncio.create_task(app.handle("import_strategy", dict(source="", filename="Demo.py")))
     try:
         assert await asyncio.to_thread(entered.wait, 2)
@@ -297,7 +297,7 @@ async def test_saturated_read_slots_reserve_control_capacity(tmp_path, monkeypat
 async def test_heartbeats_continue_during_rapid_controls(tmp_path, monkeypatch):
     app = Desktop(tmp_path)
     pipes = Pipes()
-    monkeypatch.setattr("btc_select.ipc.HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr("btc_select.runtime.ipc.HEARTBEAT_SECONDS", 0.05)
     server = asyncio.create_task(serve_commands(app, pipes, pipes))
 
     async def frequent_controls():

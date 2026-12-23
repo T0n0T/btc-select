@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from btc_select.resources import TrainingResources
+from btc_select.runtime.resources import TrainingResources
 
 
 @pytest.mark.asyncio

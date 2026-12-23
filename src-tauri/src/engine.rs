@@ -483,7 +483,7 @@ sys.stdin.readline()
                 r#"
 import asyncio, sys
 sys.path.insert(0, '../engine')
-from btc_select.ipc import serve_commands
+from btc_select.runtime.ipc import serve_commands
 class App:
     changed = asyncio.Event()
     state = {"watchlist":["BTC"],"quotes":{},"jobs":{}}

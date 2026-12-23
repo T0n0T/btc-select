@@ -76,7 +76,7 @@ Agent 不能通过研究接口任意写入 Python、改变验收规则、读取�
 
 策略文件可按 Freqtrade 约定同时定义指标、入场和出场方法。当前应用实际调用 `advise_indicators` 与 `advise_entry`，读取特征、`enter_long`、`enter_short` 与趋势资格，未调用 `populate_exit_trend`、`custom_exit` 或交易生命周期。
 
-因此，单文件内出现出场方法不会改变桌面训练标签。当前离线研究分别配置入场、退出和风险，再独立组合特征、训练窗口、超参与资源。`examples/ma-cross-4h.json` 等离线配置不能直接传给 Agent 的 `experiment submit`。
+因此，单文件内出现出场方法不会改变桌面训练标签。独立的离线退出/风险研究配置采用独立格式，不能直接传给 Agent 的 `experiment submit`。
 
 2026-12-20 的均线研究以完整 4h SMA48/96/144/200 为锚点，比较价格穿越与六组均线交叉。主组使用 MA48 退出，另做 24h/1% 停滞敏感性分析。20x 逐仓模拟使用 15 分钟标记价极值检查强平，计入历史资金费和双边吃单费，维持保证金率暂按 0.4%。未知资金费的结果不用于训练，未退出持仓保持未结算。
 
@@ -94,20 +94,13 @@ Agent 不能通过研究接口任意写入 Python、改变验收规则、读取�
 
 | 文件 | 职责 |
 |---|---|
-| [experiment_config.py](../engine/btc_select/experiment_config.py) | 配置展开、边界校验与能力查询 |
-| [training.py](../engine/btc_select/training.py) | 分类训练、校准、选优、纯研究和冻结拟合 |
-| [validation.py](../engine/btc_select/validation.py) | 历史范围、时间折与窗口比较 |
-| [signals.py](../engine/btc_select/signals.py) | 两套标签、趋势去重与指标 |
-| [research.py](../engine/btc_select/research.py) | 授权、实验、报告、推荐与人工验收 |
-| [research_jobs.py](../engine/btc_select/research_jobs.py) | 研究工作进程与预算执行 |
-| [resources.py](../engine/btc_select/resources.py) | 普通训练和研究共用资源调度 |
-| [ma_cross_strategy.py](../engine/btc_select/ma_cross_strategy.py) | 4h 价格与均线穿越候选 |
-| [isolated_exit.py](../engine/btc_select/isolated_exit.py) | 逐仓规则退出、资金费与强平模拟 |
-| [ma_cross_research.py](../engine/btc_select/ma_cross_research.py) | 均线研究、收益回归与随机对照 |
-| [nominal_exit.py](../engine/btc_select/nominal_exit.py) | 独立离线名义退出、固定初始 R、跳空与保本时序 |
-| [nominal_stress.py](../engine/btc_select/nominal_stress.py) | 冻结信号的资金费、逐仓与有限账户诊断，不参与分类拟合 |
-| [derivative_features.py](../engine/btc_select/derivative_features.py) | 带显式可得时点与质量状态的离线 OI、主动成交和 OHLCV 特征对齐 |
-| [research-ma-risk.py](../scripts/research-ma-risk.py) | MA144 六组退出、同池回归筛选和匹配随机研究 |
-| [research-derivative-factors.py](../scripts/research-derivative-factors.py) | 在冻结 MA144 候选上生成衍生品因子描述统计，不拟合模型 |
+| [experiment_config.py](../engine/btc_select/ml/experiment_config.py) | 配置展开、边界校验与能力查询 |
+| [training.py](../engine/btc_select/ml/training.py) | 分类训练、校准、选优、纯研究和冻结拟合 |
+| [validation.py](../engine/btc_select/ml/validation.py) | 历史范围、时间折与窗口比较 |
+| [signals.py](../engine/btc_select/ml/signals.py) | 两套标签、趋势去重与指标 |
+| [service.py](../engine/btc_select/research/service.py) | 授权、实验、报告、推荐与人工验收 |
+| [jobs.py](../engine/btc_select/research/jobs.py) | 研究工作进程与预算执行 |
+| [resources.py](../engine/btc_select/runtime/resources.py) | 普通训练和研究共用资源调度 |
+| [ma_cross.py](../engine/btc_select/strategies/ma_cross.py) | 4h 价格与均线穿越候选 |
 
 当前验证边界见[验证记录](../VERIFICATION.md)。Windows 实装与异构模型验证继续延后。

@@ -4,11 +4,11 @@ import json
 import pandas as pd
 import pytest
 
-from btc_select.experiment_config import capabilities, resolve_config
-from btc_select.research_reports import project_report
-from btc_select.snapshots import create_snapshot, load_snapshot
-from btc_select.training import _apply_data_cutoff, train
-from btc_select.validation import STEP, split_research_and_sealed, training_history
+from btc_select.ml.experiment_config import capabilities, resolve_config
+from btc_select.research.reports import project_report
+from btc_select.research.snapshots import create_snapshot, load_snapshot
+from btc_select.ml.training import _apply_data_cutoff, train
+from btc_select.ml.validation import STEP, split_research_and_sealed, training_history
 from test_training import _install_fast_mock_strategy, _make_structured_ohlcv
 
 

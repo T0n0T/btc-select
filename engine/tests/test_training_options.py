@@ -10,15 +10,15 @@ import pandas as pd
 import pytest
 
 from btc_select.app import Desktop
-from btc_select.experiment_config import (
+from btc_select.ml.experiment_config import (
     WAVE_DEFAULT_XGB_PARAMS,
     WAVE_XGB_SEARCH_RANGES,
     capabilities,
     resolve_config,
 )
-from btc_select.portable_model import PortableClassifier
-from btc_select.replay import close_times, replay
-from btc_select.signals import (
+from btc_select.ml.portable_model import PortableClassifier
+from btc_select.runtime.replay import close_times, replay
+from btc_select.ml.signals import (
     LABEL_VERSION,
     TIERS,
     WAVE_LABEL_VERSION,
@@ -27,9 +27,9 @@ from btc_select.signals import (
     resolve_label_spec,
     with_labels,
 )
-from btc_select.store import Store
-from btc_select.strategy import strategy_meta
-from btc_select.training import build_desktop_training_config, predict, train
+from btc_select.runtime.store import Store
+from btc_select.strategies.loader import strategy_meta
+from btc_select.ml.training import build_desktop_training_config, predict, train
 from test_training import _install_fast_mock_strategy, _make_structured_ohlcv
 
 
@@ -150,7 +150,7 @@ def test_custom_atr_barrier_label_and_replay_settlement(tmp_path, monkeypatch):
         out.loc[0, "prob_B"] = 0.90
         return out
 
-    monkeypatch.setattr("btc_select.training.predict", mock_predict)
+    monkeypatch.setattr("btc_select.ml.training.predict", mock_predict)
     raw_df = df[["date", "open", "high", "low", "close", "volume"]].copy()
     res1 = replay(
         raw_df,

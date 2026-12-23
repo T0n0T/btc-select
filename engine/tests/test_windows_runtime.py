@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows-only jo
 def test_job_kills_suspended_worker_when_engine_exits():
     code = """
 import os, subprocess, sys, time
-from btc_select.jobs import windows_worker_group
+from btc_select.runtime.jobs import windows_worker_group
 worker = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'],
                           creationflags=subprocess.CREATE_NO_WINDOW)
 try:

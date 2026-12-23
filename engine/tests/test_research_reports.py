@@ -8,7 +8,7 @@ import math
 
 import pytest
 
-from btc_select.research_reports import config_changes, compare_reports, project_report
+from btc_select.research.reports import config_changes, compare_reports, project_report
 
 TIERS = ("50", "55", "60", "65", "70", "75", "80")
 STANDARD_LABEL = "six-4h-from-signal-v1"

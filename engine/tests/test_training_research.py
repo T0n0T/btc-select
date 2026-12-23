@@ -8,14 +8,14 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-import btc_select.training as training_mod
-from btc_select.experiment_config import (
+import btc_select.ml.training as training_mod
+from btc_select.ml.experiment_config import (
     capabilities,
     resolve_config,
     validate_resources,
 )
-from btc_select.training import DEFAULT_XGB_PARAMS, predict, train
-from btc_select.validation import split_research_and_sealed
+from btc_select.ml.training import DEFAULT_XGB_PARAMS, predict, train
+from btc_select.ml.validation import split_research_and_sealed
 from test_training import _install_fast_mock_strategy, _make_structured_ohlcv
 
 
@@ -526,7 +526,7 @@ def test_research_resuming_failed_trial_respects_total_attempts(tmp_path, monkey
                 "search": {"strategy_trials": 1}},
         research_only=True, research_boundary=split["sealed_start"],
     )
-    from btc_select.research_jobs import trial_count
+    from btc_select.research.jobs import trial_count
     assert trial_count(output) == 1
     assert report["selection"]["optuna_trials_completed"] == 0
     assert report["selection"]["chosen_window"] == {"B": "full", "S": "full"}

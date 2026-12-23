@@ -1,7 +1,0 @@
-{
-  "ma_hours": [24, 48, 72],
-  "momentum_hours": [3, 6, 12],
-  "fixed_pct": [0.5, 1.0, 1.5, 2.0],
-  "atr_hours": 14,
-  "atr_multiples": [0.5, 1.0, 1.5, 2.0]
-}

@@ -6,9 +6,9 @@ import numpy as np
 import pandas as pd
 
 from btc_select import BUILTIN_STRATEGIES
-from btc_select.experiment_config import resolve_config
-from btc_select.signals import WAVE_LABEL_VERSION
-from btc_select.strategy import analyze, default_params, param_space, strategy_label_mode
+from btc_select.ml.experiment_config import resolve_config
+from btc_select.ml.signals import WAVE_LABEL_VERSION
+from btc_select.strategies.loader import analyze, default_params, param_space, strategy_label_mode
 
 
 def _synthetic_15m(n_bars: int = 8000, seed: int = 19) -> pd.DataFrame:

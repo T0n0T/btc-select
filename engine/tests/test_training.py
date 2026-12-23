@@ -8,10 +8,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-import btc_select.training as training_mod
-from btc_select.signals import LABEL_VERSION, TIERS, with_labels
-from btc_select.training import predict, train
-from btc_select.validation import (
+import btc_select.ml.training as training_mod
+from btc_select.ml.signals import LABEL_VERSION, TIERS, with_labels
+from btc_select.ml.training import predict, train
+from btc_select.ml.validation import (
     ONE_YEAR,
     STEP,
     THREE_MONTHS,

@@ -1,8 +1,8 @@
 import numpy as np
 import pandas as pd
 
-from btc_select.candles import aggregate, to_chart
-from btc_select.signals import (
+from btc_select.runtime.candles import aggregate, to_chart
+from btc_select.ml.signals import (
     WAVE_LABEL_VERSION,
     apply_wave_acceptance,
     evaluate,
@@ -107,7 +107,7 @@ def test_first_alerts_uses_strategy_eligibility_for_trend_following():
 
 
 def test_search_prioritizes_hit_rate_when_sufficient():
-    from btc_select.validation import score_side_metrics
+    from btc_select.ml.validation import score_side_metrics
 
     def rank(hits, total, brier=None):
         return score_side_metrics({"70": metric(hits, total, 70)}, num_folds=2, brier=brier)
@@ -197,7 +197,7 @@ def test_pnl_stats_and_wave_joint_acceptance():
 
 
 def test_wave_scoring_prefers_positive_expectancy():
-    from btc_select.validation import score_side_metrics
+    from btc_select.ml.validation import score_side_metrics
 
     pos_30 = {"50": metric(17, 32, 50, returns=np.array([0.03] * 17 + [-0.02] * 15), acceptance_mode="wave")}
     neg_30 = {"50": metric(17, 32, 50, returns=np.array([0.01] * 17 + [-0.03] * 15), acceptance_mode="wave")}

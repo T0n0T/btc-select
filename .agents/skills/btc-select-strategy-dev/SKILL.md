@@ -49,7 +49,7 @@ Before writing production strategy code:
 ### 2. Implement the Freqtrade v3 `IStrategy`
 
 Follow [examples/ExampleStrategy.py](../../../examples/ExampleStrategy.py) and existing built-ins
-such as [engine/btc_select/macd_deep_reversal_strategy.py](../../../engine/btc_select/macd_deep_reversal_strategy.py):
+such as [engine/btc_select/strategies/macd_deep_reversal.py](../../../engine/btc_select/strategies/macd_deep_reversal.py):
 - Provide `INTERFACE_VERSION = 3`, `timeframe = "15m"`, `populate_indicators`, and
   `populate_entry_trend`.
 - Output numeric, finite `%`-prefixed features (e.g. `%-...`), binary `enter_long` / `enter_short`,
@@ -60,8 +60,8 @@ such as [engine/btc_select/macd_deep_reversal_strategy.py](../../../engine/btc_s
   it does **not** execute `populate_exit_trend` or `custom_exit`.
 - If registering as a built-in strategy, update:
   - `engine/btc_select/__init__.py` (`BUILTIN_STRATEGIES`)
-  - `engine/btc_select/strategy.py` (`BUILTIN_STRATEGY_CLASSES`)
-  - `engine/btc_select/research.py` (`engine_hash()` file tuple)
+  - `engine/btc_select/strategies/loader.py` (`BUILTIN_STRATEGY_CLASSES`)
+  - `engine/btc_select/research/snapshots.py` (`engine_hash()` file tuple)
 
 ### 3. Mandatory Point-in-Time Causality & Integrity Tests
 
@@ -82,7 +82,7 @@ cd engine && .venv/bin/ruff check btc_select tests && .venv/bin/python -m pytest
 
 ### 4. Two-Stage Offline Probability Training
 
-Use `btc_select.training.train()` in an isolated output directory:
+Use `btc_select.ml.training.train()` in an isolated output directory:
 - **Stage 1 (`research_only=True`)**:
   - Physically slice input data `< sealed_start` before calling `train()`.
   - **Window set & common-fold alignment**: with ~4 years of pre-sealed data, leaving
