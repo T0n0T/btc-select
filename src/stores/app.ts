@@ -20,6 +20,7 @@ import type {
   StateEvent,
   StrategyMeta,
   TrainOptions,
+  TrendDisplayRule,
 } from '@/types/ipc';
 import { StateFrames } from './frames';
 import { findTrainingJob, getDataState, getJobState } from '@/utils/format';
@@ -33,6 +34,13 @@ export interface FeedbackState {
 }
 
 const TRAIN_PREF_KEY = 'btc-select:train-prefs:v1';
+const DEFAULT_TREND_RULE: TrendDisplayRule = {
+  mode: 'strategy',
+  period: '4h',
+  fast: 24,
+  slow: 48,
+  neutralBps: 10,
+};
 
 type TrainPrefs = { trials: number; threads: number; history_days: number | 'full' };
 function loadTrainPrefs(): TrainPrefs {
@@ -274,6 +282,7 @@ export const useAppStore = defineStore('app', () => {
   const trends = computed(() => snapshot.value?.trends ?? {});
   const signals = computed(() => snapshot.value?.signals ?? []);
   const threshold = computed(() => snapshot.value?.threshold ?? 70);
+  const trendRule = computed(() => snapshot.value?.trendRule ?? DEFAULT_TREND_RULE);
   const strategies = computed(() => snapshot.value?.strategies ?? []);
   const builtinStrategies = computed(() => snapshot.value?.builtinStrategies ?? []);
   const models = computed(() => snapshot.value?.models ?? []);
@@ -609,6 +618,14 @@ export const useAppStore = defineStore('app', () => {
     return ok;
   }
 
+  async function setTrendRule(value: TrendDisplayRule): Promise<boolean> {
+    return runAction(
+      'trend_rule',
+      () => ipcRequest('trend_rule', { value }),
+      '行情状态显示规则已更新。该规则仅定义价格状态，不预测未来趋势。',
+    );
+  }
+
   async function importStrategy(
     source: string,
     filename: string,
@@ -735,6 +752,7 @@ export const useAppStore = defineStore('app', () => {
     trends,
     signals,
     threshold,
+    trendRule,
     strategies,
     builtinStrategies,
     models,
@@ -772,6 +790,7 @@ export const useAppStore = defineStore('app', () => {
     exportModel,
     importModel,
     setThreshold,
+    setTrendRule,
     importStrategy,
     deleteStrategy,
     toggleTickerWindow,

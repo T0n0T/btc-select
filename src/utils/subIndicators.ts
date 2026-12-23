@@ -1,9 +1,9 @@
-export type SubIndicator = 'VOL' | 'MACD';
-export const ALL_SUB_INDICATORS: readonly SubIndicator[] = ['VOL', 'MACD'];
+export type SubIndicator = 'VOL' | 'MACD' | 'KDJ';
+export const ALL_SUB_INDICATORS: readonly SubIndicator[] = ['VOL', 'MACD', 'KDJ'];
 export const DEFAULT_SUB_INDICATORS: readonly SubIndicator[] = ['VOL', 'MACD'];
 
 export function parseSubIndicator(raw: unknown): SubIndicator {
-  return raw === 'MACD' ? 'MACD' : 'VOL';
+  return raw === 'MACD' || raw === 'KDJ' ? raw : 'VOL';
 }
 
 /**
@@ -15,7 +15,7 @@ export function parseSubIndicators(raw: unknown): SubIndicator[] {
   if (Array.isArray(raw)) {
     return ALL_SUB_INDICATORS.filter((indicator) => raw.includes(indicator));
   }
-  if (raw === 'VOL' || raw === 'MACD') {
+  if (raw === 'VOL' || raw === 'MACD' || raw === 'KDJ') {
     return [raw];
   }
   return [...DEFAULT_SUB_INDICATORS];

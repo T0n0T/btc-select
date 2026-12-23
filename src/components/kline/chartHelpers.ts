@@ -11,7 +11,7 @@ import {
 } from 'lightweight-charts';
 import type { Candle } from '@/types/ipc';
 import { formatPrice, getPriceDigits } from '@/utils/format';
-import type { MacdPoint, MaPoint } from '@/utils/indicators';
+import type { KdjPoint, MacdPoint, MaPoint } from '@/utils/indicators';
 import type { ChartPalette } from '@/utils/theme';
 
 export function buildPriceFormat(symbol: string, samplePrice?: number) {
@@ -133,6 +133,29 @@ export function buildMacdLineData(
 }
 
 export type MacdPriceFormat = { type: 'price'; precision: number; minMove: number };
+
+export const KDJ_PRICE_FORMAT: MacdPriceFormat = {
+  type: 'price',
+  precision: 2,
+  minMove: 0.01,
+};
+
+export function buildKdjLinePoint(
+  point: KdjPoint,
+  field: 'k' | 'd' | 'j',
+): LineData<UTCTimestamp> {
+  return {
+    time: point.time as UTCTimestamp,
+    value: point[field],
+  };
+}
+
+export function buildKdjLineData(
+  points: readonly KdjPoint[],
+  field: 'k' | 'd' | 'j',
+): LineData<UTCTimestamp>[] {
+  return points.map((pt) => buildKdjLinePoint(pt, field));
+}
 
 export function upsertMacdHistSeries(
   chart: IChartApi,

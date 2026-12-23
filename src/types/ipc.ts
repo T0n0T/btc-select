@@ -1,5 +1,14 @@
 export type Period = '15m' | '1h' | '4h' | '1d';
 export type TrendDirection = 'up' | 'down' | 'flat';
+export type TrendDisplayMode = 'strategy' | 'ma' | 'hidden';
+export type TrendDisplayPeriod = '15m' | '1h' | '4h' | '1d';
+export interface TrendDisplayRule {
+  mode: TrendDisplayMode;
+  period: TrendDisplayPeriod;
+  fast: number;
+  slow: number;
+  neutralBps: number;
+}
 export type SignalSide = 'B' | 'S';
 export type SignalResult = 'pending' | 'hit' | 'miss';
 export type TierValue = 50 | 55 | 60 | 65 | 70 | 75 | 80;
@@ -199,6 +208,7 @@ export interface SnapshotResponse {
   markets: string[];
   data: Record<string, DataStatus>;
   trends: Record<string, TrendDirection>;
+  trendRule: TrendDisplayRule;
   signals: SignalRecord[];
   signalRevision: number;
   threshold: number;
@@ -348,6 +358,10 @@ export interface IpcRequestMap {
   };
   threshold: {
     params: { value: number };
+    result: unknown;
+  };
+  trend_rule: {
+    params: { value: TrendDisplayRule };
     result: unknown;
   };
   import_strategy: {

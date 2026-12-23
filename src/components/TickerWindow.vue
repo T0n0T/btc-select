@@ -182,7 +182,8 @@ const rows = computed(() => store.watchlist.map(getRowData));
         <span v-else-if="row.trend" :class="row.trend.tone">
           {{ row.trend.arrow }} {{ row.trend.label }}
         </span>
-        <span v-else class="dim">—</span>
+        <span v-else-if="store.trendRule.mode !== 'hidden'" class="dim">—</span>
+        <span v-else />
 
         <span class="sigbox">
           <span

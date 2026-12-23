@@ -6,6 +6,7 @@ const TICKER_FIELDS: &[&str] = &[
     "watchlist",
     "quotes",
     "trends",
+    "trendRule",
     "signals",
     "threshold",
     "error",
@@ -120,5 +121,17 @@ mod tests {
         let removal = json!({"watchlist":["ETH"],"quotes":{"ETH":2}});
         cache.apply(false, removal.as_object().unwrap());
         assert_eq!(cache.snapshot(false)["data"]["quotes"], json!({"ETH":2}));
+    }
+
+    #[test]
+    fn ticker_receives_display_rule_updates() {
+        let mut cache = Cache::default();
+        let initial = json!({"trendRule":{"mode":"hidden"}});
+        let (_, event) = cache.apply(true, initial.as_object().unwrap());
+        assert_eq!(event.unwrap()["data"]["trendRule"], initial["trendRule"]);
+
+        let patch = json!({"trendRule":{"mode":"strategy"}});
+        let (_, event) = cache.apply(false, patch.as_object().unwrap());
+        assert_eq!(event.unwrap()["data"], patch);
     }
 }

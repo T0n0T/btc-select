@@ -67,6 +67,9 @@
   /* Indicators */
   --macd-dif: #f5b841;
   --macd-dea: #58a6ff;
+  --kdj-k: #f5b841;
+  --kdj-d: #58a6ff;
+  --kdj-j: #d946ef;
 
   /* Misc */
   --tag-dim-bg: rgba(142, 142, 147, 0.13);
@@ -147,6 +150,9 @@
 
   --macd-dif: #c97306;
   --macd-dea: #0969da;
+  --kdj-k: #d97706;
+  --kdj-d: #0969da;
+  --kdj-j: #a21caf;
 
   --tag-dim-bg: rgba(107, 114, 128, 0.1);
   --track-bg: #e5e7eb;

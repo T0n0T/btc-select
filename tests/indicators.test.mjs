@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { prependCandles } from '../src/utils/candles.ts';
 import {
   clampMaPeriod,
+  computeKdj,
   computeMacd,
   computeMovingAverage,
   computeSma,
@@ -88,6 +89,49 @@ test('computeMacd full recompute after prependCandles matches full history exact
   assert.deepEqual(prependedMacd, fullMacd);
   // Early bars inside `recent` that previously lacked warmup now have values
   assert.ok(prependedMacd.some((pt) => pt.time === recent[0].time));
+});
+
+test('computeKdj follows SMA recursion with 50 seed and exact J = 3K - 2D', () => {
+  assert.deepEqual(computeKdj([]), []);
+  assert.deepEqual(computeKdj(series(new Array(8).fill(100))), []);
+
+  const bars = Array.from({ length: 12 }, (_, i) => ({
+    time: 1_700_000_000 + i * 900,
+    high: i + 2,
+    low: i,
+    close: i + 1,
+  }));
+  const out = computeKdj(bars, 9, 3, 3);
+  assert.equal(out.length, 4);
+  assert.equal(out[0].time, bars[8].time);
+
+  // First valid window: close=9, high=10, low=0 => RSV=90
+  const k0 = (90 + 2 * 50) / 3;
+  const d0 = (k0 + 2 * 50) / 3;
+  assert.ok(Math.abs(out[0].k - k0) < 1e-12);
+  assert.ok(Math.abs(out[0].d - d0) < 1e-12);
+  assert.ok(Math.abs(out[0].j - (3 * k0 - 2 * d0)) < 1e-12);
+  for (const pt of out) {
+    assert.ok(Math.abs(pt.j - (3 * pt.k - 2 * pt.d)) < 1e-12);
+    assert.ok(pt.k >= 0 && pt.k <= 100);
+    assert.ok(pt.d >= 0 && pt.d <= 100);
+  }
+});
+
+test('computeKdj resolves a flat high-low range to neutral 50', () => {
+  const flat = Array.from({ length: 12 }, (_, i) => ({
+    time: 1_700_000_000 + i * 900,
+    high: 100,
+    low: 100,
+    close: 100,
+  }));
+  const out = computeKdj(flat, 9, 3, 3);
+  assert.equal(out.length, 4);
+  for (const pt of out) {
+    assert.equal(pt.k, 50);
+    assert.equal(pt.d, 50);
+    assert.equal(pt.j, 50);
+  }
 });
 
 test('precision and formatting scale across asset price tiers including micro-caps', () => {

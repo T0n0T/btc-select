@@ -17,6 +17,7 @@ import KlineToolbar from '@/components/kline/KlineToolbar.vue';
 import {
   buildCandlestickData,
   buildChartThemeOptions,
+  buildKdjLineData,
   buildMacdHistData,
   buildMacdHistPoint,
   buildMacdLineData,
@@ -26,6 +27,7 @@ import {
   buildPriceFormat,
   buildVolumeData,
   buildVolumePoint,
+  KDJ_PRICE_FORMAT,
   upsertMacdHistSeries,
   upsertMacdLineSeries,
 } from '@/components/kline/chartHelpers';
@@ -36,8 +38,14 @@ import {
 } from '@/composables/useKlineData';
 import { useKlineImportedIndicators } from '@/composables/useKlineImportedIndicators';
 import { usePrefsStore } from '@/stores/prefs';
-import type { Period } from '@/types/ipc';
-import { computeMovingAverage, getMacdPrecision, type MaPoint } from '@/utils/indicators';
+import type { Candle, Period } from '@/types/ipc';
+import {
+  computeKdj,
+  computeMovingAverage,
+  getMacdPrecision,
+  type KdjPoint,
+  type MaPoint,
+} from '@/utils/indicators';
 import { type ChartPalette, getChartPalette } from '@/utils/theme';
 
 const props = withDefaults(
@@ -77,10 +85,17 @@ let chart: IChartApi | null = null;
 let candleSeries: ISeriesApi<'Candlestick'> | null = null;
 let volumePane: IPaneApi<Time> | null = null;
 let macdPane: IPaneApi<Time> | null = null;
+let kdjPane: IPaneApi<Time> | null = null;
 let volumeSeries: ISeriesApi<'Histogram'> | null = null;
 let macdHistSeries: ISeriesApi<'Histogram'> | null = null;
 let macdDifSeries: ISeriesApi<'Line'> | null = null;
 let macdDeaSeries: ISeriesApi<'Line'> | null = null;
+let kdjKSeries: ISeriesApi<'Line'> | null = null;
+let kdjDSeries: ISeriesApi<'Line'> | null = null;
+let kdjJSeries: ISeriesApi<'Line'> | null = null;
+let kdjPoints: KdjPoint[] = [];
+const kdjByTimeMap = new Map<number, KdjPoint>();
+const kdjVersion = ref(0);
 let appliedSubPaneLayoutKey = '';
 let resizeObserver: ResizeObserver | null = null;
 const maSeriesMap = new Map<string, ISeriesApi<'Line'>>();
@@ -150,6 +165,12 @@ const {
 
 const displayBar = computed(() => hoveredBar.value ?? latestBar.value);
 const displayMacd = computed(() => (hoveredBar.value ? hoveredMacd.value : latestMacd.value));
+const displayKdj = computed(() => {
+  void kdjVersion.value;
+  const bar = displayBar.value;
+  if (bar) return kdjByTimeMap.get(bar.time) ?? null;
+  return kdjPoints.length > 0 ? kdjPoints[kdjPoints.length - 1] : null;
+});
 
 const maLegendItems = computed(() => {
   void maDataVersion.value;
@@ -271,13 +292,18 @@ function ensureSubPanes() {
     macdPane = chart.addPane(true);
     macdPane.setPreserveEmptyPane(true);
   }
+  if (!kdjPane) {
+    kdjPane = chart.addPane(true);
+    kdjPane.setPreserveEmptyPane(true);
+  }
 }
 
 function applySubPaneLayout() {
-  if (!chart || !volumePane || !macdPane) return;
+  if (!chart || !volumePane || !macdPane || !kdjPane) return;
   const enabled = prefs.subIndicators;
   volumePane.setVisible(enabled.includes('VOL'));
   macdPane.setVisible(enabled.includes('MACD'));
+  kdjPane.setVisible(enabled.includes('KDJ'));
 
   const layoutKey = enabled.join(',');
   if (layoutKey === appliedSubPaneLayoutKey) return;
@@ -285,6 +311,29 @@ function applySubPaneLayout() {
   chart.panes()[0]?.setStretchFactor(3.6);
   volumePane.setStretchFactor(1);
   macdPane.setStretchFactor(1);
+  kdjPane.setStretchFactor(1);
+}
+
+function syncKdjData(candles: readonly Candle[], palette: ChartPalette) {
+  if (!chart || !kdjPane) return;
+  const points = computeKdj(candles, 9, 3, 3);
+  kdjPoints = points;
+  kdjByTimeMap.clear();
+  for (const pt of points) kdjByTimeMap.set(pt.time, pt);
+  kdjVersion.value += 1;
+
+  const paneIndex = kdjPane.paneIndex();
+  kdjKSeries = upsertMacdLineSeries(chart, kdjKSeries, palette.kdjK, KDJ_PRICE_FORMAT, paneIndex);
+  kdjDSeries = upsertMacdLineSeries(chart, kdjDSeries, palette.kdjD, KDJ_PRICE_FORMAT, paneIndex);
+  kdjJSeries = upsertMacdLineSeries(chart, kdjJSeries, palette.kdjJ, KDJ_PRICE_FORMAT, paneIndex);
+  kdjKSeries.priceScale().applyOptions({
+    autoScale: true,
+    borderVisible: false,
+    scaleMargins: { top: 0.12, bottom: 0.12 },
+  });
+  kdjKSeries.setData(buildKdjLineData(points, 'k'));
+  kdjDSeries.setData(buildKdjLineData(points, 'd'));
+  kdjJSeries.setData(buildKdjLineData(points, 'j'));
 }
 
 function syncSubSeriesData(palette: ChartPalette) {
@@ -344,6 +393,7 @@ function syncSubSeriesData(palette: ChartPalette) {
   macdHistSeries.setData(buildMacdHistData(macdPoints, palette));
   macdDifSeries.setData(buildMacdLineData(macdPoints, 'dif'));
   macdDeaSeries.setData(buildMacdLineData(macdPoints, 'dea'));
+  syncKdjData(candles, palette);
 }
 
 function syncAllSeries() {
@@ -368,6 +418,12 @@ function clearChartData() {
   macdHistSeries?.setData([]);
   macdDifSeries?.setData([]);
   macdDeaSeries?.setData([]);
+  kdjKSeries?.setData([]);
+  kdjDSeries?.setData([]);
+  kdjJSeries?.setData([]);
+  kdjPoints = [];
+  kdjByTimeMap.clear();
+  kdjVersion.value += 1;
   imported.resetImportedRenderer();
 }
 
@@ -421,6 +477,7 @@ function applyLiveTickToSeries(update: LiveTickSeriesUpdate) {
       macdDeaSeries.update(buildMacdLinePoint(pt, 'dea'));
     }
   }
+  syncKdjData(getSortedCandles(), palette);
   renderImportedIndicator();
 }
 
@@ -567,11 +624,18 @@ onBeforeUnmount(() => {
   candleSeries = null;
   volumePane = null;
   macdPane = null;
+  kdjPane = null;
   appliedSubPaneLayoutKey = '';
   volumeSeries = null;
   macdHistSeries = null;
   macdDifSeries = null;
   macdDeaSeries = null;
+  kdjKSeries = null;
+  kdjDSeries = null;
+  kdjJSeries = null;
+  kdjPoints = [];
+  kdjByTimeMap.clear();
+  kdjVersion.value += 1;
   maSeriesMap.clear();
 });
 </script>
@@ -586,6 +650,7 @@ onBeforeUnmount(() => {
       :display-bar="displayBar"
       :ma-legend-items="maLegendItems"
       :display-macd="displayMacd"
+      :display-kdj="displayKdj"
       :latest-bar="latestBar"
       :latest-macd="latestMacd"
       :formula-import-error="formulaImportError"

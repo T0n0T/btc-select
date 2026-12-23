@@ -19,6 +19,7 @@ from .runtime.history import History, fetch_chart_preview
 from .runtime.jobs import Jobs, now_ms, protocol_stream
 from .runtime.ipc import serve_commands
 from .runtime.market import Market
+from .runtime.market_direction import DEFAULT_RULE, closed_windows, ma_direction, validate_rule
 from .ml.model_packages import export_model_package, prepare_model_package_import, validate_model_inference
 from .runtime.replay import close_times, replay
 from .ml.signals import TIERS
@@ -68,7 +69,14 @@ class Desktop:
         self.markets = self.store.get("markets", [])
         self.quotes = {s: {**q, "online": False} for s, q in self.store.get("quotes", {}).items()}
         self.data = self.store.get("data", {})
-        self.trends = {s: self.store.cursor(s)["trend"] for s in self.data if self.store.cursor(s)["time"]}
+        self.trend_rule = validate_rule(self.store.get("trend_display_rule", DEFAULT_RULE))
+        self.strategy_trends = {
+            s: self.store.cursor(s)["trend"] for s in self.data if self.store.cursor(s)["time"]
+        }
+        self.trends = {}
+        self.direction_windows = {}
+        for symbol in self.data:
+            self._refresh_display_trend(symbol, now_ms())
         self.recovering = set(self.watched)
         self.error = ""
         self.downloads = {}
@@ -85,10 +93,36 @@ class Desktop:
         self.dirty.update(fields)
         self.changed.set()
 
+    def _refresh_display_trend(self, symbol, now):
+        rule = self.trend_rule
+        if rule["mode"] == "hidden":
+            direction = None
+        elif rule["mode"] == "ma":
+            direction = ma_direction(self.direction_windows.get(symbol, {}), rule, now)
+        else:
+            direction = self.strategy_trends.get(symbol)
+        if self.data.get(symbol, {}).get("count") and direction:
+            if self.trends.get(symbol) == direction:
+                return False
+            self.trends[symbol] = direction
+        elif symbol in self.trends:
+            self.trends.pop(symbol, None)
+        else:
+            return False
+        return True
+
+    def _refresh_display_trends(self, now):
+        changed = False
+        for symbol in self.data:
+            changed |= self._refresh_display_trend(symbol, now)
+        return changed
+
     def check_boundary(self, now):
         if self.boundary != now // STEP_MS:
             self.boundary = now // STEP_MS
             self.mark("signals")
+            if self._refresh_display_trends(now):
+                self.mark("trends")
             if self.has_pending:
                 self.mark("models")
 
@@ -118,7 +152,9 @@ class Desktop:
             if symbol not in self.restoring:
                 continue
             try:
-                checked = coverage(await asyncio.to_thread(self.history.read, symbol))
+                frame = await asyncio.to_thread(self.history.read, symbol)
+                checked = coverage(frame)
+                self.direction_windows[symbol] = closed_windows(frame, now_ms())
             except Exception as exc:
                 checked = dict(status="error", error=str(exc))
             # A sync or deletion while the read was running supersedes this
@@ -127,6 +163,8 @@ class Desktop:
                 self.restoring.discard(symbol)
                 meta = self.data.setdefault(symbol, dict(status="synced", progress=100, error=""))
                 meta.update(checked)
+                if self._refresh_display_trend(symbol, now_ms()):
+                    self.mark("trends")
                 self.mark("data")
 
     def set_markets(self, markets):
@@ -202,7 +240,10 @@ class Desktop:
             async with self.slots:
                 await self.history.sync(symbol, progress, incremental=incremental)
             frame = await asyncio.to_thread(self.history.read, symbol)
+            self.direction_windows[symbol] = closed_windows(frame, now_ms())
             meta.update(coverage(frame))
+            if symbol in self.watched and self._refresh_display_trend(symbol, now_ms()):
+                self.mark("trends")
             if not meta["count"]:
                 raise ValueError("OKX 尚未返回已收盘 K 线，请重试")
             if meta["gaps"]:
@@ -227,11 +268,12 @@ class Desktop:
                     )
                     if symbol in self.watched and self.online(symbol):
                         self.store.commit_bars(symbol, *result)
-                        self.trends[symbol] = result[0]["trend"]
-                        self.mark("trends")
+                        self.strategy_trends[symbol] = result[0]["trend"]
                         if result[1] or result[2]:
                             self.signal_revision += 1
                             self.mark("signals", "signalRevision")
+                if self._refresh_display_trend(symbol, now_ms()):
+                    self.mark("trends")
                 if self.online(symbol):
                     self.recovering.discard(symbol)
             meta.update(status="synced")
@@ -472,6 +514,7 @@ class Desktop:
             "threshold": self.tier,
             "error": self.error,
             "signalRevision": self.signal_revision,
+            "trendRule": self.trend_rule,
         }
         patch = {k: v for k, v in values.items() if initial or k in fields}
         for name, entries in (("data", self.data), ("jobs", self.jobs.state)):
@@ -719,6 +762,13 @@ class Desktop:
 
     async def _handle(self, method, params):
         capacity = int(params.get("capacity", 16))
+        if method == "trend_rule":
+            rule = validate_rule(params.get("value"))
+            self.trend_rule = rule
+            self.store.put("trend_display_rule", rule)
+            self._refresh_display_trends(now_ms())
+            self.mark("trendRule", "trends")
+            return
         if method == "threshold":
             if params["value"] not in TIERS:
                 raise ValueError("请选择已验证的档位")
@@ -811,6 +861,8 @@ class Desktop:
             self.restoring.discard(symbol)
             self.data.pop(symbol, None)
             self.trends.pop(symbol, None)
+            self.strategy_trends.pop(symbol, None)
+            self.direction_windows.pop(symbol, None)
             for key in [k for k in self.preview_cache if k[0] == symbol]:
                 self.preview_cache.pop(key, None)
             for key in [k for k in self.preview_before_cache if k[0] == symbol]:

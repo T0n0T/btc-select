@@ -10,6 +10,20 @@ export interface MacdPoint {
   hist: number;
 }
 
+export interface KdjCandle {
+  time: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+export interface KdjPoint {
+  time: number;
+  k: number;
+  d: number;
+  j: number;
+}
+
 export type MaType = 'MA' | 'EMA';
 
 export interface MaLineConfig {
@@ -235,6 +249,61 @@ export function computeMacd(
     });
   }
   return points;
+}
+
+/**
+ * Standard KDJ(9, 3, 3) using the Chinese SMA recursion
+ *   SMA(X, N, 1) = (X + (N - 1) * prev) / N
+ * K and D are seeded at 50, matching common desktop charting conventions.
+ * A zero high-low range resolves to a neutral RSV of 50.
+ */
+export function computeKdj(
+  candles: readonly KdjCandle[],
+  period = 9,
+  kPeriod = 3,
+  dPeriod = 3,
+): KdjPoint[] {
+  if (
+    period <= 0 ||
+    kPeriod <= 0 ||
+    dPeriod <= 0 ||
+    candles.length < period
+  ) {
+    return [];
+  }
+  let k = 50;
+  let d = 50;
+  const points: KdjPoint[] = [];
+  for (let i = period - 1; i < candles.length; i += 1) {
+    let high = -Infinity;
+    let low = Infinity;
+    for (let j = i - period + 1; j <= i; j += 1) {
+      const bar = candles[j];
+      if (!Number.isFinite(bar.high) || !Number.isFinite(bar.low) || !Number.isFinite(bar.close)) {
+        continue;
+      }
+      if (bar.high > high) high = bar.high;
+      if (bar.low < low) low = bar.low;
+    }
+    const range = high - low;
+    const rsv =
+      Number.isFinite(range) && range > 0
+        ? ((candles[i].close - low) / range) * 100
+        : 50;
+    k = (rsv + (kPeriod - 1) * k) / kPeriod;
+    d = (k + (dPeriod - 1) * d) / dPeriod;
+    points.push({
+      time: candles[i].time,
+      k,
+      d,
+      j: 3 * k - 2 * d,
+    });
+  }
+  return points;
+}
+
+export function formatKdjValue(value: number): string {
+  return Number.isFinite(value) ? value.toFixed(2) : '—';
 }
 
 export function getMacdPrecision(samplePrice?: number | null): number {

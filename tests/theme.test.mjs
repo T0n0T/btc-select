@@ -15,6 +15,12 @@ test('parseSubIndicators migrates the legacy single indicator', () => {
   assert.deepEqual(parseSubIndicators('MACD'), ['MACD']);
 });
 
+test('parseSubIndicators accepts KDJ and preserves canonical order', () => {
+  assert.deepEqual(parseSubIndicators('KDJ'), ['KDJ']);
+  assert.deepEqual(parseSubIndicators(['KDJ', 'VOL']), ['VOL', 'KDJ']);
+  assert.deepEqual(parseSubIndicators(['KDJ', 'MACD', 'VOL']), ['VOL', 'MACD', 'KDJ']);
+});
+
 test('parseSubIndicators deduplicates, filters unknown values, and keeps explicit empty', () => {
   assert.deepEqual(parseSubIndicators(['MACD', 'UNKNOWN', 'MACD', 'VOL']), ['VOL', 'MACD']);
   assert.deepEqual(parseSubIndicators(['UNKNOWN']), []);

@@ -19,10 +19,12 @@ import type { Candle, Period } from '@/types/ipc';
 import { formatPrice, formatUtcDateTime } from '@/utils/format';
 import {
   formatIndicatorValue,
+  formatKdjValue,
   MAX_MA_LINES,
   MAX_MA_PERIOD,
   MIN_MA_PERIOD,
   pickNextMaPeriod,
+  type KdjPoint,
   type MacdPoint,
   type MaLineConfig,
   type MaType,
@@ -38,6 +40,7 @@ interface MaLegendItem {
 const SUB_OPTIONS: readonly { value: SubIndicator; label: string; icon: typeof BarChart3 }[] = [
   { value: 'VOL', label: '成交量', icon: BarChart3 },
   { value: 'MACD', label: 'MACD', icon: Activity },
+  { value: 'KDJ', label: 'KDJ', icon: Activity },
 ];
 
 const props = withDefaults(
@@ -48,6 +51,7 @@ const props = withDefaults(
     displayBar: Candle | null;
     maLegendItems: readonly MaLegendItem[];
     displayMacd: MacdPoint | null;
+    displayKdj: KdjPoint | null;
     latestBar: Candle | null;
     latestMacd: MacdPoint | null;
     formulaPopoverOpen?: boolean;
@@ -474,6 +478,21 @@ function formatVol(v: number): string {
             <span>HIST <b class="dim">—</b></span>
           </template>
           <span v-else class="dim">K 线不足，暂无法计算 MACD</span>
+        </span>
+        <span v-if="prefs.subIndicators.includes('KDJ')" class="sub-readout-group">
+          <span class="sub-name">KDJ(9,3,3)</span>
+          <template v-if="displayKdj">
+            <span>
+              K <b class="kdj-k">{{ formatKdjValue(displayKdj.k) }}</b>
+            </span>
+            <span>
+              D <b class="kdj-d">{{ formatKdjValue(displayKdj.d) }}</b>
+            </span>
+            <span>
+              J <b class="kdj-j">{{ formatKdjValue(displayKdj.j) }}</b>
+            </span>
+          </template>
+          <span v-else class="dim">K 线不足，暂无法计算 KDJ</span>
         </span>
         <span v-if="prefs.subIndicators.length === 0" class="dim">未显示副图指标</span>
       </div>
@@ -968,5 +987,17 @@ function formatVol(v: number): string {
 
 .macd-dea {
   color: var(--macd-dea) !important;
+}
+
+.kdj-k {
+  color: var(--kdj-k) !important;
+}
+
+.kdj-d {
+  color: var(--kdj-d) !important;
+}
+
+.kdj-j {
+  color: var(--kdj-j) !important;
 }
 </style>

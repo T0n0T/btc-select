@@ -129,6 +129,9 @@ export interface ChartPalette {
   fallHist: string;
   macdDif: string;
   macdDea: string;
+  kdjK: string;
+  kdjD: string;
+  kdjJ: string;
 }
 
 export function getChartPalette(theme: ResolvedTheme, scheme: ColorScheme): ChartPalette {
@@ -165,6 +168,9 @@ export function getChartPalette(theme: ResolvedTheme, scheme: ColorScheme): Char
       fallHist,
       macdDif: '#f5b841',
       macdDea: '#58a6ff',
+      kdjK: '#f5b841',
+      kdjD: '#58a6ff',
+      kdjJ: '#d946ef',
     };
   }
 
@@ -185,5 +191,8 @@ export function getChartPalette(theme: ResolvedTheme, scheme: ColorScheme): Char
     fallHist,
     macdDif: '#d97706',
     macdDea: '#0969da',
+    kdjK: '#d97706',
+    kdjD: '#0969da',
+    kdjJ: '#a21caf',
   };
 }

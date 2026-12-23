@@ -105,7 +105,7 @@ function getRowSignal(symbol: string) {
             <th>合约</th>
             <th>最新价 (USDT)</th>
             <th>24h 涨跌</th>
-            <th>趋势</th>
+            <th>行情状态</th>
             <th>有效信号</th>
             <th class="extra-col">策略版本</th>
             <th>历史数据</th>
@@ -137,7 +137,8 @@ function getRowSignal(symbol: string) {
                   离线
                 </span>
               </template>
-              <span v-else class="dim">—</span>
+              <span v-else-if="store.trendRule.mode !== 'hidden'" class="dim">—</span>
+              <span v-else aria-label="行情状态已隐藏" />
             </td>
             <td>
               <span
