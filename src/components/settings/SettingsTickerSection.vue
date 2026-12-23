@@ -29,6 +29,9 @@ function describeTrendRule() {
     return '沿用每个合约的策略状态。该状态仅用于显示及策略内部方向资格，不表示已验证的未来预测。';
   }
   const period = { '15m': '15 分钟', '1h': '1 小时', '4h': '4 小时', '1d': '日线' }[rule.period];
+  if (rule.mode === 'macd_engulf') {
+    return `使用已收盘的 ${period} K 线运行状态机：MACD 红柱放大且出现阳包阴转为上涨；上涨中该阳线被后续阴线吞没转为震荡；上涨中出现图表「卖出」标志转为下跌；下跌中出现阳包阴则转为震荡；其余为震荡。`;
+  }
   return `每个自选合约分别计算已收盘的 ${period} SMA${rule.fast}/SMA${rule.slow}。短线高于长线超过 ${rule.neutralBps} bp 显示上涨，低于长线超过该宽度显示下跌，其余显示震荡。没有滞回记忆。`;
 }
 </script>
@@ -74,9 +77,10 @@ function describeTrendRule() {
         >
           <option value="strategy">策略当前状态</option>
           <option value="ma">自定义均线</option>
+          <option value="macd_engulf">MACD + 阳包阴</option>
           <option value="hidden">不显示</option>
         </select>
-        <template v-if="store.trendRule.mode === 'ma'">
+        <template v-if="store.trendRule.mode === 'ma' || store.trendRule.mode === 'macd_engulf'">
           <select
             :value="store.trendRule.period"
             class="ui-select"
@@ -91,48 +95,52 @@ function describeTrendRule() {
             <option value="4h">4 小时</option>
             <option value="1d">日线</option>
           </select>
-          <label class="trend-number">
-            短均
-            <input
-              :value="store.trendRule.fast"
-              class="ui-input"
-              type="number"
-              min="1"
-              max="249"
-              step="1"
-              aria-label="短均线长度"
-              :disabled="store.isBusy('trend_rule')"
-              @change="updateTrendRule({ fast: Number(($event.target as HTMLInputElement).value) })"
-            />
-          </label>
-          <label class="trend-number">
-            长均
-            <input
-              :value="store.trendRule.slow"
-              class="ui-input"
-              type="number"
-              min="2"
-              max="250"
-              step="1"
-              aria-label="长均线长度"
-              :disabled="store.isBusy('trend_rule')"
-              @change="updateTrendRule({ slow: Number(($event.target as HTMLInputElement).value) })"
-            />
-          </label>
-          <label class="trend-number">
-            中性区 bp
-            <input
-              :value="store.trendRule.neutralBps"
-              class="ui-input"
-              type="number"
-              min="0"
-              max="1000"
-              step="1"
-              aria-label="均线中性区宽度"
-              :disabled="store.isBusy('trend_rule')"
-              @change="updateTrendRule({ neutralBps: Number(($event.target as HTMLInputElement).value) })"
-            />
-          </label>
+          <template v-if="store.trendRule.mode === 'ma'">
+            <label class="trend-number">
+              短均
+              <input
+                :value="store.trendRule.fast"
+                class="ui-input"
+                type="number"
+                min="1"
+                max="249"
+                step="1"
+                aria-label="短均线长度"
+                :disabled="store.isBusy('trend_rule')"
+                @change="updateTrendRule({ fast: Number(($event.target as HTMLInputElement).value) })"
+              />
+            </label>
+            <label class="trend-number">
+              长均
+              <input
+                :value="store.trendRule.slow"
+                class="ui-input"
+                type="number"
+                min="2"
+                max="250"
+                step="1"
+                aria-label="长均线长度"
+                :disabled="store.isBusy('trend_rule')"
+                @change="updateTrendRule({ slow: Number(($event.target as HTMLInputElement).value) })"
+              />
+            </label>
+            <label class="trend-number">
+              中性区 bp
+              <input
+                :value="store.trendRule.neutralBps"
+                class="ui-input"
+                type="number"
+                min="0"
+                max="1000"
+                step="1"
+                aria-label="均线中性区宽度"
+                :disabled="store.isBusy('trend_rule')"
+                @change="
+                  updateTrendRule({ neutralBps: Number(($event.target as HTMLInputElement).value) })
+                "
+              />
+            </label>
+          </template>
         </template>
       </div>
     </div>

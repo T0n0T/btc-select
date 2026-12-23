@@ -19,7 +19,14 @@ from .runtime.history import History, fetch_chart_preview
 from .runtime.jobs import Jobs, now_ms, protocol_stream
 from .runtime.ipc import serve_commands
 from .runtime.market import Market
-from .runtime.market_direction import DEFAULT_RULE, closed_windows, ma_direction, validate_rule
+from .runtime.market_direction import (
+    DEFAULT_RULE,
+    closed_bars,
+    closed_windows,
+    ma_direction,
+    validate_rule,
+)
+from .runtime.trend_pattern import pattern_direction
 from .ml.model_packages import export_model_package, prepare_model_package_import, validate_model_inference
 from .runtime.replay import close_times, replay
 from .ml.signals import TIERS
@@ -75,6 +82,7 @@ class Desktop:
         }
         self.trends = {}
         self.direction_windows = {}
+        self.direction_bars = {}
         for symbol in self.data:
             self._refresh_display_trend(symbol, now_ms())
         self.recovering = set(self.watched)
@@ -99,6 +107,8 @@ class Desktop:
             direction = None
         elif rule["mode"] == "ma":
             direction = ma_direction(self.direction_windows.get(symbol, {}), rule, now)
+        elif rule["mode"] == "macd_engulf":
+            direction = pattern_direction(self.direction_bars.get(symbol, {}), rule, now)
         else:
             direction = self.strategy_trends.get(symbol)
         if self.data.get(symbol, {}).get("count") and direction:
@@ -154,7 +164,9 @@ class Desktop:
             try:
                 frame = await asyncio.to_thread(self.history.read, symbol)
                 checked = coverage(frame)
-                self.direction_windows[symbol] = closed_windows(frame, now_ms())
+                now = now_ms()
+                self.direction_windows[symbol] = closed_windows(frame, now)
+                self.direction_bars[symbol] = closed_bars(frame, now)
             except Exception as exc:
                 checked = dict(status="error", error=str(exc))
             # A sync or deletion while the read was running supersedes this
@@ -240,7 +252,9 @@ class Desktop:
             async with self.slots:
                 await self.history.sync(symbol, progress, incremental=incremental)
             frame = await asyncio.to_thread(self.history.read, symbol)
-            self.direction_windows[symbol] = closed_windows(frame, now_ms())
+            now = now_ms()
+            self.direction_windows[symbol] = closed_windows(frame, now)
+            self.direction_bars[symbol] = closed_bars(frame, now)
             meta.update(coverage(frame))
             if symbol in self.watched and self._refresh_display_trend(symbol, now_ms()):
                 self.mark("trends")
@@ -863,6 +877,7 @@ class Desktop:
             self.trends.pop(symbol, None)
             self.strategy_trends.pop(symbol, None)
             self.direction_windows.pop(symbol, None)
+            self.direction_bars.pop(symbol, None)
             for key in [k for k in self.preview_cache if k[0] == symbol]:
                 self.preview_cache.pop(key, None)
             for key in [k for k in self.preview_before_cache if k[0] == symbol]:

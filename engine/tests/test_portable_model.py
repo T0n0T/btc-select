@@ -1,15 +1,21 @@
 """Native CPU model portability, preprocessing parity and package verification."""
 
-from functools import lru_cache
+import hashlib
 import json
+import zipfile
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.special import expit, logit
+from xgboost import Booster, DMatrix, train
 
-from btc_select.ml.portable_model import PortableClassifier, SIDE_FILES, save_portable_side
+from btc_select.ml.portable_model import (
+    ENSEMBLE_INFERENCE_VERSION, SIDE_FILES, PortableClassifier, save_portable_side,
+)
 from btc_select.ml.training import DEFAULT_XGB_PARAMS, _MonotonicPlattCalibrator, _train_freqai_xgb
 
 
@@ -101,6 +107,139 @@ def test_pickle_payload_is_never_deserialized(tmp_path):
     with pytest.raises(ValueError, match="JSON"):
         PortableClassifier(side)
     assert not marker.exists()
+
+
+@pytest.fixture
+def ensemble_files(tmp_path):
+    rng = np.random.default_rng(2026)
+    X = rng.normal(size=(80, 3))
+    lo, hi = np.array([-0.3, -0.5]), np.array([1.1, 2.2])
+    transformed = 2.0 * (X[:, [0, 2]] - lo) / (hi - lo) - 1
+    probes = transformed[:8]
+    matrix = DMatrix(probes, nthread=1)
+    checksums = []
+    predictions = []
+    prefix = "model/side_B/"
+    files = {}
+    for i in (1, 2):
+        full = DMatrix(transformed, label=(transformed[:, i - 1] > 0).astype(int), nthread=1)
+        bst: Booster = train({"objective": "binary:logistic", "nthread": 1, "max_depth": 2}, full, 5)
+        path = tmp_path / f"model_{i}.json"
+        bst.save_model(path)
+        contents = path.read_bytes()
+        files[prefix + path.name] = contents
+        checksums.append(hashlib.sha256(contents).hexdigest())
+        predictions.append(bst.predict(matrix).astype(np.float64))
+    raw = np.mean(predictions, axis=0)
+    assert np.any(predictions[0] != predictions[1])
+    phat = expit(1.3 * logit(np.clip(raw, 1e-5, 1 - 1e-5)) - 0.2)
+    metadata = {
+        "format": "btc-select-xgboost-cpu",
+        "format_version": ENSEMBLE_INFERENCE_VERSION,
+        "feature_cols": ["%-a", "%-unused", "%-b"],
+        "classes": ["0", "1"],
+        "iteration_range": [0, 0],
+        "mean_probability_boosters": checksums,
+        "preprocessing": {
+            "type": "minmax-bounds-v1", "selected_indices": [0, 2],
+            "lo": lo.tolist(), "hi": hi.tolist(), "nonfinite": "skip",
+        },
+        "calibration": {
+            "type": "monotonic-platt-v1", "slope": 1.3, "intercept": -0.2, "clip": [1e-5, 1 - 1e-5],
+        },
+        "verification": {
+            "inputs": X[:8].tolist(), "transformed": probes.tolist(),
+            "raw_probability": raw.tolist(), "probability": phat.tolist(),
+        },
+    }
+    files[prefix + "inference.json"] = json.dumps(metadata).encode("utf-8")
+    return files, X[:8], phat
+
+
+@pytest.mark.asyncio
+async def test_portable_ensemble_import_export_and_missing_input_policy(tmp_path, ensemble_files):
+    from test_desktop import _build_model_package
+
+    from btc_select.app import Desktop
+    from btc_select.research.store import install_schema
+
+    files, X, expected = ensemble_files
+    original = _build_model_package(
+        tmp_path / "ensemble.zip",
+        omit=("model/side_B/model.json",),
+        file_overrides=files,
+        package_patch={"inference_version": ENSEMBLE_INFERENCE_VERSION},
+        report_patch={"metrics": {"B": {}, "S": {}}, "sealed_test": {"status": "skipped"}},
+    )
+    app = Desktop(tmp_path / "app")
+    try:
+        install_schema(app.store)
+        imported = await app.handle("import_model", {"path": str(original)})
+        version = imported["version"]
+        assert not imported["warnings"]
+        assert app.store.db.execute("SELECT count(*) FROM holdout_usage").fetchone()[0] == 0
+        with pytest.raises(ValueError, match="没有通过验收"):
+            await app.handle("activate", {"symbol": "BTC", "version": version})
+        directory = app.root / "models" / version
+        classifier = PortableClassifier(directory / "side_B")
+        np.testing.assert_array_equal(classifier.predict_proba(X)[:, 1], expected)
+        invalid = X.copy()
+        invalid[0, 1], invalid[1, 0], invalid[2, 2] = np.nan, np.inf, -np.inf
+        p = classifier.predict_proba(invalid)
+        assert np.isnan(p[:3]).all()
+        np.testing.assert_array_equal(p[3:, 1], expected[3:])
+        assert classifier.predict_proba(X[:0]).shape == (0, 2)
+
+        exported = await app.handle("export_model", {"symbol": "BTC", "version": version})
+        with zipfile.ZipFile(exported["path"]) as zip_:
+            assert json.loads(zip_.read("package.json"))["inference_version"] == ENSEMBLE_INFERENCE_VERSION
+            manifest_files = {"package.json", "model/manifest.json", "model/report.json"}
+            assert set(zip_.namelist()) == set(files) | manifest_files
+            assert all(zip_.read(name) == buf for name, buf in files.items())
+    finally:
+        await app.close()
+
+
+@pytest.mark.parametrize("case", ["missing", "tampered", "extra", "legacy_header", "dimensions", "objective"])
+def test_ensemble_rejects_inconsistent_members_or_header(tmp_path, ensemble_files, case):
+    from test_desktop import _build_model_package
+
+    from btc_select.ml.model_packages import prepare_model_package_import
+
+    files, X, _ = ensemble_files
+    member = "model/side_B/model_2.json"
+    omit = ("model/side_B/model.json",)
+    inference_version = ENSEMBLE_INFERENCE_VERSION
+    if case == "missing":
+        omit += (member,)
+    elif case == "tampered":
+        # The outer ZIP lists the modified hash. The side still contains the original hash.
+        files[member] += b" "
+    elif case == "extra":
+        files["model/side_B/model_3.json"] = files[member]
+    elif case == "legacy_header":
+        inference_version = 1
+    elif case in {"dimensions", "objective"}:
+        features = X if case == "dimensions" else X[:, :2]
+        matrix = DMatrix(features, label=np.arange(len(X)) % 2, nthread=1)
+        obj = "binary:logistic" if case == "dimensions" else "reg:squarederror"
+        bst = train({"objective": obj, "nthread": 1}, matrix, 2)
+        path = tmp_path / "replacement.json"
+        bst.save_model(path)
+        files[member] = path.read_bytes()
+        meta_path = "model/side_B/inference.json"
+        metadata = json.loads(files[meta_path])
+        metadata["mean_probability_boosters"][1] = hashlib.sha256(files[member]).hexdigest()
+        files[meta_path] = json.dumps(metadata).encode()
+
+    source = _build_model_package(
+        tmp_path / "invalid.zip",
+        omit=omit,
+        file_overrides=files,
+        package_patch={"inference_version": inference_version},
+    )
+    with pytest.raises(ValueError, match="缺少必要文件|SHA-256|多余文件|推理版本|特征数量|二分类"):
+        prepare_model_package_import(source, tmp_path / "staged")
 
 
 def test_cross_platform_package_exchange(tmp_path):

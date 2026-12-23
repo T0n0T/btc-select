@@ -2,27 +2,35 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 import numpy as np
 import pandas as pd
-from xgboost import Booster
+from scipy.special import expit, logit
+from xgboost import Booster, DMatrix
 
 INFERENCE_FORMAT = "btc-select-xgboost-cpu"
 INFERENCE_VERSION = 1
+ENSEMBLE_INFERENCE_VERSION = 2
+SUPPORTED_INFERENCE_VERSIONS = (INFERENCE_VERSION, ENSEMBLE_INFERENCE_VERSION)
 INFERENCE_FILE = "inference.json"
 BOOSTER_FILE = "model.json"
 SIDE_FILES = (INFERENCE_FILE, BOOSTER_FILE)
+MAX_BOOSTERS = 8
 PROBABILITY_ATOL = 1e-6
 MAX_FEATURES = 8192
 MAX_PROBES = 64
 
 
 def _read_json(path: Path) -> dict[str, Any]:
+    if path.is_symlink():
+        raise ValueError("模型推理文件不能是符号链接")
     if not path.is_file():
         raise ValueError(f"缺少可移植模型文件：{path.name}")
     if path.stat().st_size > 64 * 1024 * 1024:
@@ -38,31 +46,57 @@ def _read_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def _booster_files(meta: dict[str, Any]) -> tuple[tuple[str, str | None], ...]:
+    version = meta.get("format_version")
+    if (
+        meta.get("format") != INFERENCE_FORMAT
+        or type(version) is not int
+        or version not in SUPPORTED_INFERENCE_VERSIONS
+    ):
+        raise ValueError("不支持的可移植模型推理格式版本，请使用兼容版本的 BTC Select")
+    if version == INFERENCE_VERSION:
+        return ((BOOSTER_FILE, None),)
+    checksums = meta.get("mean_probability_boosters")
+    if (
+        not isinstance(checksums, list)
+        or not 2 <= len(checksums) <= MAX_BOOSTERS
+        or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value) for value in checksums)
+    ):
+        raise ValueError("可移植模型的集成成员校验和列表无效")
+    return tuple((f"model_{i}.json", value) for i, value in enumerate(checksums, 1))
+
+
+def portable_side_layout(directory: Path) -> tuple[int, tuple[str, ...]]:
+    """Derive the closed set of allowed files without loading any native model."""
+    meta = _read_json(directory / INFERENCE_FILE)
+    models = _booster_files(meta)
+    return meta["format_version"], (INFERENCE_FILE, *(name for name, _ in models))
+
+
 def _vector(value: Any, size: int, label: str) -> np.ndarray:
     if not isinstance(value, list) or len(value) != size:
         raise ValueError(f"可移植模型 {label} 长度无效")
     if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in value):
         raise ValueError(f"可移植模型 {label} 必须是数值")
-    result = np.asarray(value, dtype=np.float64)
+    try:
+        result = np.asarray(value, dtype=np.float64)
+    except OverflowError as exc:
+        raise ValueError(f"可移植模型 {label} 包含超出范围的数值") from exc
     if not np.isfinite(result).all():
         raise ValueError(f"可移植模型 {label} 包含非有限数值")
     return result
 
 
 class PortableClassifier:
-    """Reproduce the fitted variance filter, MinMax scaler and monotonic Platt map."""
+    """Apply the saved feature transform and Platt calibration to CPU probabilities."""
 
     classes_ = np.array([0, 1], dtype=np.int64)
 
     def __init__(self, directory: Path):
         directory = Path(directory)
         self.metadata = meta = _read_json(directory / INFERENCE_FILE)
-        if (
-            meta.get("format") != INFERENCE_FORMAT
-            or type(meta.get("format_version")) is not int
-            or meta["format_version"] != INFERENCE_VERSION
-        ):
-            raise ValueError("不支持的可移植模型推理格式版本，请重新训练")
+        files = _booster_files(meta)
+        self.ensemble = meta["format_version"] == ENSEMBLE_INFERENCE_VERSION
         cols = meta.get("feature_cols")
         if (
             not isinstance(cols, list) or not 0 < len(cols) <= MAX_FEATURES
@@ -72,7 +106,8 @@ class PortableClassifier:
             raise ValueError("可移植模型特征列表无效")
         self.feature_cols = cols
         preprocess = meta.get("preprocessing")
-        if not isinstance(preprocess, dict) or preprocess.get("type") != "variance-minmax-v1":
+        expected_type = "minmax-bounds-v1" if self.ensemble else "variance-minmax-v1"
+        if not isinstance(preprocess, dict) or preprocess.get("type") != expected_type:
             raise ValueError("不支持的可移植模型特征处理方式")
         indices = preprocess.get("selected_indices")
         if (
@@ -82,10 +117,22 @@ class PortableClassifier:
         ):
             raise ValueError("可移植模型特征筛选索引无效")
         self.indices = indices
-        self.scale = _vector(preprocess.get("scale"), len(indices), "scale")
-        self.offset = _vector(preprocess.get("offset"), len(indices), "offset")
-        if (self.scale <= 0).any() or preprocess.get("nonfinite") != "zero":
-            raise ValueError("可移植模型缩放或缺失值规则无效")
+        if self.ensemble:
+            self.lo = _vector(preprocess.get("lo"), len(indices), "lo")
+            hi = _vector(preprocess.get("hi"), len(indices), "hi")
+            with np.errstate(over="ignore"):
+                self.span = hi - self.lo
+            if (
+                (self.span <= 0).any()
+                or not np.isfinite(self.span).all()
+                or preprocess.get("nonfinite") != "skip"
+            ):
+                raise ValueError("可移植模型缩放或缺失值规则无效")
+        else:
+            self.scale = _vector(preprocess.get("scale"), len(indices), "scale")
+            self.offset = _vector(preprocess.get("offset"), len(indices), "offset")
+            if (self.scale <= 0).any() or preprocess.get("nonfinite") != "zero":
+                raise ValueError("可移植模型缩放或缺失值规则无效")
         calibration = meta.get("calibration")
         if not isinstance(calibration, dict) or calibration.get("type") != "monotonic-platt-v1":
             raise ValueError("不支持的可移植模型校准方式")
@@ -103,24 +150,30 @@ class PortableClassifier:
         ):
             raise ValueError("可移植模型迭代范围无效")
         self.iterations = tuple(iterations)
-        model_path = directory / BOOSTER_FILE
+        self.boosters = tuple(self._load_booster(directory / name, sha) for name, sha in files)
+        self._verify()
+
+    def _load_booster(self, model_path: Path, checksum: str | None) -> Booster:
         _read_json(model_path)  # Require native JSON, never a Python serialized object.
+        if checksum is not None and hashlib.sha256(model_path.read_bytes()).hexdigest() != checksum:
+            raise ValueError(f"集成成员 SHA-256 不匹配：{model_path.name}")
         try:
-            self.booster = Booster(params={"device": "cpu", "nthread": 1})
-            self.booster.load_model(model_path)
-            self.booster.set_param({"device": "cpu", "nthread": 1})
-            config = json.loads(self.booster.save_config())["learner"]
+            booster = Booster(params={"device": "cpu", "nthread": 1})
+            booster.load_model(model_path)
+            booster.set_param({"device": "cpu", "nthread": 1})
+            config = json.loads(booster.save_config())["learner"]
             if config["objective"]["name"] != "binary:logistic":
                 raise ValueError("可移植模型仅支持二分类概率模型")
-            if self.booster.num_features() != len(indices):
+            if booster.num_features() != len(self.indices):
                 raise ValueError("可移植模型特征数量与 Booster 不一致")
-            if iterations[1] > self.booster.num_boosted_rounds():
+            rounds = booster.num_boosted_rounds()
+            if self.iterations[1] > rounds or (self.ensemble and not rounds):
                 raise ValueError("可移植模型迭代范围超出 Booster")
+            return booster
         except ValueError:
             raise
         except Exception as exc:
             raise ValueError(f"当前 CPU 环境无法加载 XGBoost 原生模型：{exc}") from exc
-        self._verify()
 
     def transform(self, X: Any) -> np.ndarray:
         if isinstance(X, pd.DataFrame):
@@ -129,6 +182,13 @@ class PortableClassifier:
             X = np.asarray(X, dtype=np.float64)
         if X.ndim != 2 or X.shape[1] != len(self.feature_cols):
             raise ValueError("可移植模型输入特征数量不匹配")
+        if self.ensemble:
+            valid = np.isfinite(X).all(axis=1)
+            selected = np.full((len(X), len(self.indices)), np.nan, dtype=np.float64)
+            # Preserve the operation order from the frozen fit, including near tree split boundaries.
+            with np.errstate(over="ignore", invalid="ignore"):
+                selected[valid] = 2.0 * (X[valid][:, self.indices] - self.lo) / self.span - 1.0
+            return selected
         # FreqAI filter_features replaces NaN and +/-inf with zero before scaling.
         selected = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)[:, self.indices].copy()
         selected *= self.scale
@@ -138,13 +198,28 @@ class PortableClassifier:
     def raw_probability(self, transformed: np.ndarray) -> np.ndarray:
         if not len(transformed):
             return np.empty(0, dtype=np.float64)
-        result = self.booster.inplace_predict(
+        if self.ensemble:
+            valid = np.isfinite(transformed).all(axis=1)
+            result = np.full(len(transformed), np.nan, dtype=np.float64)
+            if valid.any():
+                matrix = DMatrix(transformed[valid], nthread=1)
+                total = np.zeros(matrix.num_row(), dtype=np.float64)
+                for booster in self.boosters:
+                    p = booster.predict(matrix, iteration_range=self.iterations)
+                    if p.shape != total.shape or not ((p >= 0) & (p <= 1)).all():
+                        raise ValueError("可移植模型集成成员未返回有效的二分类概率")
+                    total += p
+                result[valid] = total / len(self.boosters)
+            return result
+        result = self.boosters[0].inplace_predict(
             transformed, iteration_range=self.iterations, validate_features=False,
         )
         return np.clip(np.nan_to_num(result.astype(np.float64), nan=0.5, posinf=1.0, neginf=0.0), 0, 1)
 
     def calibrate(self, raw: np.ndarray) -> np.ndarray:
         p = np.clip(raw, 1e-5, 1.0 - 1e-5)
+        if self.ensemble:
+            return expit(self.slope * logit(p) + self.intercept)
         linear = self.slope * np.log(p / (1.0 - p)) + self.intercept
         return np.clip(np.exp(-np.logaddexp(0.0, -linear)), 0.0, 1.0)
 

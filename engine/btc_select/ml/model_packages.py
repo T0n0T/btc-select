@@ -18,7 +18,12 @@ from typing import Any
 
 from .. import BUILTIN_STRATEGIES
 from .portable_model import (
-    INFERENCE_FILE, INFERENCE_FORMAT, INFERENCE_VERSION, SIDE_FILES, PortableClassifier,
+    INFERENCE_FILE,
+    INFERENCE_FORMAT,
+    INFERENCE_VERSION,
+    SUPPORTED_INFERENCE_VERSIONS,
+    PortableClassifier,
+    portable_side_layout,
 )
 
 PACKAGE_FORMAT = "btc-select-model-package"
@@ -220,9 +225,6 @@ def validate_model_inference(model_dir: Path) -> dict[str, Any]:
         side_dir = model_dir / f"side_{side}"
         if side_dir.is_symlink() or side_dir.resolve().parent != model_dir.resolve():
             raise ValueError("模型推理目录路径不安全")
-        for filename in SIDE_FILES:
-            if (side_dir / filename).is_symlink():
-                raise ValueError("模型推理文件不能是符号链接")
         classifier = PortableClassifier(side_dir)
         features = manifest["sides"][side].get("features")
         if features is not None and features != classifier.feature_cols:
@@ -237,7 +239,7 @@ def _collect_export_entries(
     symbol: str,
     strategy: str,
     created: int,
-) -> tuple[list[tuple[Path, str]], dict[str, Any], dict[str, Any]]:
+) -> tuple[list[tuple[Path, str]], dict[str, Any], dict[str, Any], int]:
     manifest_name, report_name, _, _, _ = _training_meta()
     manifest_path = model_dir / manifest_name
     report_path = model_dir / report_name
@@ -268,23 +270,25 @@ def _collect_export_entries(
         if strategy_size <= 0 or strategy_size > MAX_STRATEGY_BYTES:
             raise ValueError("自定义策略快照大小无效或超过 1 MB 限制")
         entries.append((strategy_path, "model/strategy.py"))
+    inference_version = INFERENCE_VERSION
     for side, _model_rel in _trained_side_specs(manifest):
         side_dir = model_dir / f"side_{side}"
-        for filename in SIDE_FILES:
+        side_version, files = portable_side_layout(side_dir)
+        inference_version = max(inference_version, side_version)
+        for filename in files:
             source = side_dir / filename
             if source.is_symlink() or not source.resolve().is_relative_to(model_dir.resolve()):
                 raise ValueError("模型目录包含不安全的推理文件路径")
             if not source.is_file():
                 raise ValueError(f"模型目录缺少 {side} 侧推理文件：{filename}")
             entries.append((source, f"model/side_{side}/{filename}"))
-        PortableClassifier(side_dir)
     seen: set[str] = set()
     for _, arc in entries:
         folded = arc.casefold()
         if folded in seen:
             raise ValueError("模型目录包含重复的推理文件")
         seen.add(folded)
-    return entries, manifest, report
+    return entries, manifest, report, inference_version
 
 
 def export_model_package(
@@ -301,7 +305,7 @@ def export_model_package(
     if not model_dir.is_dir():
         raise ValueError("模型目录不存在，无法导出")
     created_value = int(record.get("created") if created is None else created)
-    entries, manifest, report = _collect_export_entries(
+    entries, manifest, report, inference_version = _collect_export_entries(
         model_dir,
         version=version,
         symbol=symbol,
@@ -339,7 +343,7 @@ def export_model_package(
         "format": PACKAGE_FORMAT,
         "format_version": PACKAGE_FORMAT_VERSION,
         "inference_format": INFERENCE_FORMAT,
-        "inference_version": INFERENCE_VERSION,
+        "inference_version": inference_version,
         "exported_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "version": version,
         "symbol": symbol,
@@ -495,9 +499,9 @@ def prepare_model_package_import(source_path: Path, temp_root: Path) -> dict[str
             if (
                 package.get("inference_format") != INFERENCE_FORMAT
                 or type(package.get("inference_version")) is not int
-                or package["inference_version"] != INFERENCE_VERSION
+                or package["inference_version"] not in SUPPORTED_INFERENCE_VERSIONS
             ):
-                raise ValueError("不支持的可移植模型推理格式，请重新训练")
+                raise ValueError("不支持的可移植模型推理格式，请使用兼容版本的 BTC Select")
             version = _required_text(package.get("version"), "package.json version")
             symbol = _required_text(package.get("symbol"), "package.json symbol")
             strategy = _required_text(package.get("strategy"), "package.json strategy")
@@ -619,8 +623,11 @@ def prepare_model_package_import(source_path: Path, temp_root: Path) -> dict[str
     if not builtin:
         allowed_paths.add("model/strategy.py")
         required_paths.add("model/strategy.py")
+    inference_version = INFERENCE_VERSION
     for side, _ in trained_sides:
-        for filename in SIDE_FILES:
+        side_version, files = portable_side_layout(staged / f"side_{side}")
+        inference_version = max(inference_version, side_version)
+        for filename in files:
             path = f"model/side_{side}/{filename}"
             allowed_paths.add(path)
             required_paths.add(path)
@@ -630,6 +637,8 @@ def prepare_model_package_import(source_path: Path, temp_root: Path) -> dict[str
     unknown = set(expected) - allowed_paths
     if unknown:
         raise ValueError(f"模型包包含未知或多余文件：{sorted(unknown)[0]}")
+    if package["inference_version"] != inference_version:
+        raise ValueError("模型包与可移植模型推理版本不一致")
     if not builtin:
         strategy_path = staged / "strategy.py"
         if not strategy_path.is_file():

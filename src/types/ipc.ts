@@ -1,6 +1,6 @@
 export type Period = '15m' | '1h' | '4h' | '1d';
 export type TrendDirection = 'up' | 'down' | 'flat';
-export type TrendDisplayMode = 'strategy' | 'ma' | 'hidden';
+export type TrendDisplayMode = 'strategy' | 'ma' | 'macd_engulf' | 'hidden';
 export type TrendDisplayPeriod = '15m' | '1h' | '4h' | '1d';
 export interface TrendDisplayRule {
   mode: TrendDisplayMode;
@@ -128,6 +128,16 @@ interface Comparison {
   metrics?: Metrics;
   calibration_brier?: Record<SignalSide, number | null>;
 }
+export interface FrozenB55Report {
+  reference_replay?: {
+    decisions: number;
+    scored_candidates: number;
+    alerts: number;
+    max_probability_error: number;
+    recent_alerts: { decision_utc: string; probability: number; price: number }[];
+  };
+}
+
 export interface ModelReport {
   metrics: Metrics;
   details: string;
@@ -138,6 +148,7 @@ export interface ModelReport {
   use_czsc?: boolean;
   feature_columns?: string[];
   params?: Record<string, number>;
+  offline_b55?: FrozenB55Report;
   sides?: Record<SignalSide, { chosen_window: string | null; fit_samples: number; calibration_samples: number; sealed_candidates: number }>;
   rolling_validation?: {
     total_folds: number;

@@ -2,6 +2,7 @@
 import { HelpCircle, ShieldCheck, Trash2, Download } from '@lucide/vue';
 import { NPopconfirm, NPopover } from 'naive-ui';
 import { computed, ref } from 'vue';
+import TrainingFrozenB55 from './TrainingFrozenB55.vue';
 import { useAppStore } from '@/stores/app';
 import { formatLabelSummary } from '@/utils/trainingOptions';
 import {
@@ -166,9 +167,10 @@ function handleThresholdChange(e: Event): void {
         <div class="flat-sec-title-group">
           <ShieldCheck :size="15" class="gold" aria-hidden="true" />
           <h2 class="flat-sec-title mono">
-            封存测试验收 · {{ inspectedModel.symbol }} · {{ inspectedModel.version }}
+            {{ report.offline_b55 ? 'B55 离线复核' : '封存测试验收' }} · {{ inspectedModel.symbol }} · {{ inspectedModel.version }}
           </h2>
-          <span v-if="inspectedModel.active" class="status-tag ok">当前盯盘</span>
+          <span v-if="report.offline_b55" class="status-tag sky">封存未验收</span>
+          <span v-else-if="inspectedModel.active" class="status-tag ok">当前盯盘</span>
           <span v-else-if="inspectedModel.pending" class="status-tag gold mono">
             将在 {{ nextEvalText }} 接管
           </span>
@@ -180,7 +182,7 @@ function handleThresholdChange(e: Event): void {
             {{ reportLabelSummary }}
           </span>
 
-          <n-popover trigger="hover" placement="bottom-start" :style="{ maxWidth: '380px' }">
+          <n-popover v-if="!report.offline_b55" trigger="hover" placement="bottom-start" :style="{ maxWidth: '380px' }">
             <template #trigger>
               <button type="button" class="help-icon-btn" aria-label="验收标准说明">
                 <HelpCircle :size="13" aria-hidden="true" />
@@ -199,7 +201,7 @@ function handleThresholdChange(e: Event): void {
         </div>
 
         <div class="actions-row">
-          <label class="field-inline">
+          <label v-if="!report.offline_b55" class="field-inline">
             <span class="sub">提醒门槛</span>
             <select
               :value="store.threshold"
@@ -214,7 +216,7 @@ function handleThresholdChange(e: Event): void {
           </label>
 
           <n-popconfirm
-            v-if="!inspectedModel.active && !inspectedModel.pending"
+            v-if="!report.offline_b55 && !inspectedModel.active && !inspectedModel.pending"
             positive-text="确认下次收盘启用"
             negative-text="取消"
             @positive-click="emit('activate-model', inspectedModel.symbol, inspectedModel.version)"
@@ -370,7 +372,9 @@ function handleThresholdChange(e: Event): void {
         </div>
       </details>
 
-      <div v-if="hiddenEmptySide" class="single-side-strip sub">
+      <TrainingFrozenB55 v-if="report.offline_b55" :report="report.offline_b55" />
+
+      <div v-else-if="hiddenEmptySide" class="single-side-strip sub">
         <span>
           单方向模型：<b>{{ hiddenEmptySide === 'S' ? 'S 转跌' : 'B 转涨' }}</b> 在全部档位均无样本（0 / 0），已默认折叠。
         </span>
@@ -385,7 +389,7 @@ function handleThresholdChange(e: Event): void {
         </button>
       </div>
 
-      <div class="flat-table-frame">
+      <div v-if="!report.offline_b55" class="flat-table-frame">
         <div class="table-scroll">
           <table class="data-table flat-table">
             <thead>
