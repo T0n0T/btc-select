@@ -1,0 +1,51 @@
+.flat-pref-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.flat-pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border-edge);
+}
+
+.flat-pref-row:first-child {
+  padding-top: 2px;
+  border-top: 0;
+}
+
+.pref-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.pref-control {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.pref-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-light);
+}
+
+.pref-desc {
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+@media (max-width: 780px) {
+  .flat-pref-row {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+}
