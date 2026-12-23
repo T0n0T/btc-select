@@ -202,10 +202,24 @@ export async function showMainWindow(symbol?: string): Promise<void> {
   }
 }
 
+export async function getCssPixelScale(): Promise<number> {
+  if (!isDesktopRuntime()) return 1;
+  try {
+    const scaleFactor = await getCurrentWindow().scaleFactor();
+    const pixelRatio = window.devicePixelRatio;
+    return scaleFactor > 0 && Number.isFinite(pixelRatio) && pixelRatio > 0
+      ? pixelRatio / scaleFactor
+      : 1;
+  } catch {
+    return 1;
+  }
+}
+
 export async function resizeTickerWindow(rows: number): Promise<void> {
   if (!isDesktopRuntime()) return;
   try {
-    await invoke('resize_ticker', { rows });
+    const scale = await getCssPixelScale();
+    await invoke('resize_ticker', { rows, scale });
   } catch (err) {
     throw new Error(formatIpcError(err));
   }

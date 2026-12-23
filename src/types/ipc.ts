@@ -241,7 +241,7 @@ export interface Candle {
 
 export interface IpcRequestMap {
   snapshot: {
-    params: Record<string, never>;
+    params: { scale?: number };
     result: StateFrame;
   };
   signal_page: {
@@ -257,7 +257,7 @@ export interface IpcRequestMap {
     result: Record<string, Metrics>;
   };
   add: {
-    params: { symbol: string };
+    params: { symbol: string; scale?: number };
     result: unknown;
   };
   remove: {

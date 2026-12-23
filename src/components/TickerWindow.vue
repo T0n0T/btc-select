@@ -33,7 +33,10 @@ onMounted(() => {
     if (!store.snapshot || !store.capacity) return;
     const rows = Math.max(1, store.watchlist.length);
     const height = 8 + 38 * Math.min(rows, store.capacity);
-    if (window.innerWidth !== 435 || window.innerHeight !== height) {
+    if (
+      Math.abs(window.innerWidth - 435) > 1 ||
+      Math.abs(window.innerHeight - height) > 1
+    ) {
       void resizeTickerWindow(rows);
     }
   });

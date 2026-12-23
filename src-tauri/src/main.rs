@@ -26,6 +26,8 @@ use tauri::{
 };
 
 const TICKER_WIDTH: f64 = 435.0;
+const TICKER_ROW_HEIGHT: f64 = 38.0;
+const TICKER_VERTICAL_PADDING: f64 = 8.0;
 const PREFS_EVENT: &str = "btc-select:prefs";
 const OPEN_SETTINGS_EVENT: &str = "btc-select:open-settings";
 
@@ -259,8 +261,8 @@ fn show_main_window(app: &AppHandle) -> Result<(), String> {
     window.set_focus().map_err(|e| e.to_string())
 }
 
-fn set_ticker_size(window: &WebviewWindow, height: f64) -> Result<(), String> {
-    let size: Size = LogicalSize::new(TICKER_WIDTH, height).into();
+fn set_ticker_size(window: &WebviewWindow, width: f64, height: f64) -> Result<(), String> {
+    let size: Size = LogicalSize::new(width, height).into();
     let _ = window.set_min_size(None::<Size>);
     let _ = window.set_max_size(None::<Size>);
     window.set_size(size).map_err(|e| e.to_string())?;
@@ -302,14 +304,23 @@ fn set_ticker_visible_inner(app: &AppHandle, visible: bool) -> Result<(), String
     Ok(())
 }
 
-fn capacity(window: &WebviewWindow) -> usize {
+fn normalized_ticker_scale(scale: Option<f64>) -> f64 {
+    scale
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| value.clamp(0.5, 4.0))
+        .unwrap_or(1.0)
+}
+
+fn capacity(window: &WebviewWindow, scale: f64) -> usize {
+    let row_height = TICKER_ROW_HEIGHT * scale;
+    let padding = TICKER_VERTICAL_PADDING * scale;
     window
         .current_monitor()
         .ok()
         .flatten()
         .map(|monitor| {
             let height = monitor.work_area().size.height as f64 / monitor.scale_factor();
-            (((height - 8.0) / 38.0) as usize).max(1)
+            (((height - padding) / row_height) as usize).max(1)
         })
         .unwrap_or(16)
 }
@@ -449,12 +460,17 @@ async fn request(
     if method == "snapshot" {
         let mut frame = state.snapshot(window.label() == "ticker").await?;
         let bar = ticker(&app)?;
-        frame["data"]["capacity"] = json!(capacity(&bar));
+        let scale = normalized_ticker_scale(params.get("scale").and_then(Value::as_f64));
+        frame["data"]["capacity"] = json!(capacity(&bar, scale));
         frame["data"]["ticker"] = json!(bar.is_visible().unwrap_or(false));
         return Ok(frame);
     }
     if method == "add" {
-        params["capacity"] = json!(capacity(&ticker(&app)?));
+        let scale = normalized_ticker_scale(params.get("scale").and_then(Value::as_f64));
+        if let Some(map) = params.as_object_mut() {
+            map.remove("scale");
+        }
+        params["capacity"] = json!(capacity(&ticker(&app)?, scale));
     }
     let reply = state.request(method.clone(), params).await;
     if let Err(ref error) = reply {
@@ -515,17 +531,22 @@ fn indicator_request_result(
 }
 
 #[tauri::command]
-fn resize_ticker(app: AppHandle, rows: usize) -> Result<(), String> {
+fn resize_ticker(app: AppHandle, rows: usize, scale: Option<f64>) -> Result<(), String> {
     let window = ticker(&app)?;
-    let height = (8 + 38 * rows.clamp(1, capacity(&window))) as f64;
-    set_ticker_size(&window, height)?;
+    let scale = normalized_ticker_scale(scale);
+    let clamped_rows = rows.clamp(1, capacity(&window, scale));
+    let height = (TICKER_VERTICAL_PADDING + TICKER_ROW_HEIGHT * clamped_rows as f64) * scale;
+    set_ticker_size(&window, TICKER_WIDTH * scale, height)?;
     if let (Some(monitor), Ok(pos)) = (
         window.current_monitor().ok().flatten(),
         window.outer_position(),
     ) {
         let work = monitor.work_area();
         let bottom = work.position.y + work.size.height as i32;
-        let top = bottom - (height * monitor.scale_factor()).ceil() as i32;
+        let factor = window
+            .scale_factor()
+            .unwrap_or_else(|_| monitor.scale_factor());
+        let top = bottom - (height * factor).ceil() as i32;
         if pos.y > top {
             window
                 .set_position(PhysicalPosition::new(pos.x, top))
@@ -698,7 +719,7 @@ fn main() {
             let _ = window.set_always_on_top(true);
             #[cfg(target_os = "windows")]
             let _ = window.set_shadow(false);
-            let _ = set_ticker_size(&window, 84.0);
+            let _ = set_ticker_size(&window, TICKER_WIDTH, 84.0);
             restore_ticker_position(&window, initial_x, initial_y);
             if initial_visible {
                 let _ = window.show();
@@ -707,17 +728,17 @@ fn main() {
             apply_tool_window_style(&window);
 
             let bar = window.clone();
-            let last_capacity = AtomicUsize::new(capacity(&bar));
+            let last_capacity = AtomicUsize::new(capacity(&bar, 1.0));
             window.on_window_event(move |event| match event {
                 tauri::WindowEvent::Moved(_) => {
                     save_ticker_position(bar.app_handle());
-                    let rows = capacity(&bar);
+                    let rows = capacity(&bar, 1.0);
                     if rows != last_capacity.swap(rows, Ordering::Relaxed) {
                         let _ = bar.app_handle().emit("btc-select:capacity", rows);
                     }
                 }
                 tauri::WindowEvent::ScaleFactorChanged { .. } => {
-                    let rows = capacity(&bar);
+                    let rows = capacity(&bar, 1.0);
                     if rows != last_capacity.swap(rows, Ordering::Relaxed) {
                         let _ = bar.app_handle().emit("btc-select:capacity", rows);
                     }

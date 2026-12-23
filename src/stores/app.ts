@@ -2,6 +2,7 @@ import { computed, ref, shallowRef } from 'vue';
 import { defineStore } from 'pinia';
 import {
   formatIpcError,
+  getCssPixelScale,
   ipcRequest,
   isDesktopRuntime,
   listenState,
@@ -187,7 +188,7 @@ export const useAppStore = defineStore('app', () => {
     try {
       do {
         missedRevision = false;
-        const frame = await ipcRequest('snapshot', {});
+        const frame = await ipcRequest('snapshot', { scale: await getCssPixelScale() });
         if (token !== subscription) return;
         if (frame.data.capacity !== undefined) capacity.value = frame.data.capacity;
         if (frame.data.ticker !== undefined) tickerVisible.value = frame.data.ticker;
@@ -347,7 +348,7 @@ export const useAppStore = defineStore('app', () => {
     const hadData = (dataMap.value[symbol]?.count ?? 0) > 0;
     const ok = await runAction(
       `add:${symbol}`,
-      () => ipcRequest('add', { symbol }),
+      async () => ipcRequest('add', { symbol, scale: await getCssPixelScale() }),
       hadData ? `已添加 ${symbol}，并关联本地历史数据。` : `已添加 ${symbol}，可在设置中按需同步历史。`,
     );
     if (ok) {

@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       { "label": "main", "title": "BTC Select", "width": 1160, "height": 780, "minWidth": 850, "minHeight": 600, "decorations": false, "center": true, "visible": false, "dragDropEnabled": false },
-      { "label": "ticker", "title": "BTC Select · 行情", "width": 435, "height": 84, "decorations": false, "transparent": true, "resizable": false, "minHeight": 46, "alwaysOnTop": true, "skipTaskbar": true, "focus": false, "visible": false }
+      { "label": "ticker", "title": "BTC Select · 行情", "width": 435, "height": 84, "decorations": false, "transparent": true, "resizable": true, "minHeight": 46, "alwaysOnTop": true, "skipTaskbar": true, "focus": false, "visible": false }
     ],
     "security": { "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; script-src 'self'" }
   },
