@@ -38,7 +38,7 @@ BTC Select 不承诺已经验证的未来趋势预测能力。现阶段 UI 提�
 
 `macd4h-deep-core12-72hfit-168hnotp-v1` 是单合约、仅多头的稀疏 MACD 深水反转候选评分器。它在深水策略给出 B 候选后输出校准成功概率，B55 每个合格趋势段只提醒一次。训练标签为 72h ATR 障碍事件。无 B 提醒不等价于 FLAT 或 DOWN。模型不会持续生成 UP / FLAT / DOWN 状态，不是 TrendState 4H。
 
-冻结包保留 5 个 CPU XGBoost 原生 JSON 模型和推理元数据。本地离线归档 [research ZIP](../artifacts/macd4h-deep-core12-72hfit-168hnotp-v1.research.zip) 可复核封存前推理，旁边有 SHA-256 文件。归档严格标记 research-only，不能作为现有 v2 桌面模型包导入或激活。独立退出研究的 168h、2 ATR 止损、无固定止盈也不是 B 概率的一部分。历史滚动结果来自探索期，不能写成前瞻表现。人工封存验收与真实新行情观察仍是独立步骤。
+冻结包保留 5 个 CPU XGBoost 原生 JSON 模型和推理元数据。本地离线归档 `artifacts/macd4h-deep-core12-72hfit-168hnotp-v1.research.zip` 可复核封存前推理，旁边有 SHA-256 文件。归档严格标记 research-only，不能作为现有 v2 桌面模型包导入或激活。独立退出研究的 168h、2 ATR 止损、无固定止盈也不是 B 概率的一部分。历史滚动结果来自探索期，不能写成前瞻表现。人工封存验收与真实新行情观察仍是独立步骤。
 
 ## 研究边界
 
