@@ -108,7 +108,7 @@ async fn write_commands(
             calls.retain(|_, caller| !caller.is_closed());
             let bulk = matches!(
                 req.method.as_str(),
-                "candles" | "signal_page" | "model_report" | "model_metrics" | "strategy_meta"
+                "candles" | "signal_page" | "model_report" | "model_metrics"
             );
             let limit = if bulk { MAX_PENDING - 4 } else { MAX_PENDING };
             if calls.len() >= limit {

@@ -77,45 +77,6 @@ export interface LabelConfig {
   slippage_bps?: number;
 }
 
-export interface FeatureMeta {
-  name: string;
-  group: 'core' | '15m' | '1h' | '4h' | '1d' | 'czsc' | string;
-  is_czsc: boolean;
-}
-
-export interface StrategyParamMeta {
-  low: number;
-  high: number;
-  default: number;
-  optimize: boolean;
-}
-
-export interface StrategyMeta {
-  strategy: string;
-  label_version: string;
-  acceptance_mode: 'standard' | 'wave';
-  label_config: LabelConfig;
-  params: Record<string, StrategyParamMeta>;
-  features: FeatureMeta[];
-}
-
-export interface TrainOptions {
-  label?: LabelConfig;
-  features?: {
-    czsc?: 'auto' | boolean;
-    include?: string[] | null;
-    exclude?: string[];
-    ablation?: 'off' | 'auto';
-  };
-  windows?: string[];
-  search?: {
-    strategy_trials?: number;
-    xgb_trials?: { B?: number; S?: number };
-    seed?: number;
-  };
-  strategy_params?: Record<string, number>;
-}
-
 export type Metrics = Record<SignalSide, Record<string, TierMetric>>;
 interface Comparison {
   status: string;
@@ -312,37 +273,6 @@ export interface IpcRequestMap {
     };
     result: Candle[];
   };
-  strategy_meta: {
-    params: { strategy: string };
-    result: StrategyMeta;
-  };
-  train: {
-    params: {
-      symbol: string;
-      strategy: string;
-      trials: number;
-      threads: number;
-      history_days?: number | 'full';
-      options?: TrainOptions;
-    };
-    result: unknown;
-  };
-  pause_train: {
-    params: { symbol: string };
-    result: unknown;
-  };
-  resume_train: {
-    params: { symbol: string; threads?: number };
-    result: unknown;
-  };
-  discard_train: {
-    params: { symbol: string };
-    result: unknown;
-  };
-  cancel_train: {
-    params: { symbol: string; discard?: boolean };
-    result: unknown;
-  };
   activate: {
     params: { symbol: string; version: string };
     result: unknown;
@@ -373,18 +303,6 @@ export interface IpcRequestMap {
   };
   trend_rule: {
     params: { value: TrendDisplayRule };
-    result: unknown;
-  };
-  import_strategy: {
-    params: { source: string; filename: string; overwrite?: boolean };
-    result: unknown;
-  };
-  delete_strategy: {
-    params: { name: string };
-    result: unknown;
-  };
-  research: {
-    params: { action: string; [key: string]: unknown };
     result: unknown;
   };
 }

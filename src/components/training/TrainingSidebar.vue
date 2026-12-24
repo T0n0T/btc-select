@@ -70,19 +70,10 @@ const inspectedModelVersion = computed<string>(() => {
             <b class="mono version-name" :title="m.version">{{ m.version }}</b>
             <span v-if="m.active" class="status-tag ok version-badge">已启用</span>
             <span v-else-if="m.pending" class="status-tag gold version-badge">待接管</span>
-            <span v-else class="status-tag sky version-badge">待审核</span>
+            <span v-else class="status-tag sky version-badge">待启用</span>
           </div>
           <div class="version-sub dim mono">
-            <span class="version-strategy">
-              {{ m.strategy }}
-              <span
-                v-if="m.version.startsWith('eval_')"
-                class="status-tag dim"
-                style="margin-left: 3px; padding: 0 4px; font-size: 9.5px"
-              >
-                研究
-              </span>
-            </span>
+            <span class="version-strategy">{{ m.strategy }}</span>
             <span class="version-time">{{ formatBeijingTime(m.created, 'MM/DD HH:mm') }}</span>
           </div>
           <div v-if="metrics[m.version]" class="version-metric dim mono">
@@ -90,7 +81,7 @@ const inspectedModelVersion = computed<string>(() => {
           </div>
         </button>
         <div v-if="modelsForSymbol.length === 0" class="aside-empty dim">
-          {{ currentSymbol ? '暂无训练版本' : '请先选择合约' }}
+          {{ currentSymbol ? '暂无模型版本' : '请先选择合约' }}
         </div>
       </div>
     </div>

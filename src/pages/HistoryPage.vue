@@ -246,7 +246,7 @@ function resultLabel(result: SignalResult): { text: string; tone: string } {
         <p class="sub sub-para">
           {{
             !response?.symbols.length
-              ? '已启用且通过封存验证的模型会在每根 15 分钟 K 线收盘时评估候选；同一轮趋势仅提醒一次，离线恢复后按时间顺序补算。'
+              ? '已启用的模型会在每根 15 分钟 K 线收盘时评估候选；同一轮趋势仅提醒一次，离线恢复后按时间顺序补算。'
               : '当前筛选条件下没有匹配的信号记录。'
           }}
         </p>

@@ -1,6 +1,6 @@
 # BTC Select
 
-面向 OKX USDT 本位永续合约的桌面盯盘与离线模型研究工具。主窗口管理自选、行情、策略、训练与信号记录，悬浮条显示报价、可配置行情状态与已验收 B/S。**仅接入公共行情，无密钥管理、实盘或模拟盘下单功能。**
+面向 OKX USDT 本位永续合约的桌面盯盘与离线模型研究工具。主窗口管理自选、行情、模型与信号记录，悬浮条显示报价、可配置行情状态与已启用模型的 B/S 提醒。**仅接入公共行情，无密钥管理、实盘或模拟盘下单功能。**
 
 [训练方式](docs/model-training.md) · [Agent 研究](docs/agent-training.md) · [模型包](docs/model-packages.md) · [主图指标文件](docs/chart-indicator-files.md) · [架构与规范](AGENTS.md) · [验证记录](VERIFICATION.md) · [实施规格](IMPLEMENTATION_SPEC.md)
 
@@ -26,7 +26,7 @@ btc-select
 BTC_SELECT_PROXY=http://127.0.0.1:7890 ./src-tauri/target/debug/btc-select
 ~~~
 
-基本流程：添加自选（默认 BTC、ETH）→「设置 → 数据管理」手动下载 15m 历史（仅完成初始化的合约自动追赶收盘）→「训练验证」选择合约、策略与历史范围（默认近 1095 天，含 365 天封存；滚动验证至少需 820 天，最多 2 个并发任务）→ 审核滚动与封存报告后**手动启用**（下一根 15m 收盘生效）。
+基本流程：添加自选（默认 BTC、ETH）→「设置 → 数据管理」手动下载 15m 历史（仅完成初始化的合约自动追赶收盘）→ 离线使用 `btc-select-ctl model ...`（或配套 Agent Skills）完成快照隔离、策略因果校验、两阶段训练与 `.btcmodel.zip` 打包 → 在桌面「模型管理」导入 `.btcmodel.zip`、核对参考指标/回放后**手动启用**（下一根 15m 收盘生效）。
 
 ## 架构与数据
 
@@ -37,9 +37,9 @@ BTC_SELECT_PROXY=http://127.0.0.1:7890 ./src-tauri/target/debug/btc-select
 
 ## 策略与训练
 
-- 桌面使用 Freqtrade `IStrategy`、FreqAI `XGBoostClassifier`、Optuna 与 sigmoid 校准，仅调用 `advise_indicators` / `advise_entry`（不执行策略内的出场方法）。详细标签、时间切分、验收分支与授权研究流程见 [docs/model-training.md](docs/model-training.md) 和 [docs/agent-training.md](docs/agent-training.md)。
-- 可导入单文件 Freqtrade v3 策略（示例：[ExampleStrategy.py](examples/ExampleStrategy.py)）。插件以当前用户权限执行，请只导入可信代码。
-- 强化学习、实盘交易与 CUDA 不在范围内；离线研究产物不自动登记或启用模型。
+- 离线模型研究与训练统一经本地 `btc-select-ctl model ...`（直连内置 Python `btc_select.cli`，无需授权或运行桌面）完成，支持快照隔离（`snapshot`）、策略校验（`strategies` / `check-causality`）、配置校验（`validate`）、单变量研究与冻结训练（`train`）、导出打包（`export`）与验包回放（`verify`）。详细口径见 [docs/model-training.md](docs/model-training.md)、[docs/agent-training.md](docs/agent-training.md) 和 [docs/model-packages.md](docs/model-packages.md)。
+- 桌面盯盘仅调用已启用模型内嵌策略的 `advise_indicators` / `advise_entry`（不执行策略内出场方法），支持单文件 Freqtrade v3 策略（示例：[ExampleStrategy.py](examples/ExampleStrategy.py)）。插件以当前用户权限执行，请只导入可信模型包。
+- 强化学习、实盘交易与 CUDA 不在范围内；导入模型包后不会自动启用，须在桌面「模型管理」手动点击启用。
 
 ## 开发、校验与打包
 

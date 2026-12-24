@@ -1,35 +1,19 @@
 import {
   TIERS,
   type DataStatus,
-  type JobInfo,
   type Metrics,
   type ModelInfo,
   type ModelReport,
   type TierMetric,
   type TierValue,
 } from '@/types/ipc';
-import { clampProgress, findTrainingJob, getJobState } from '@/utils/format';
 import type { ModelConfigMeta, SidebarBadge, TierStatusInfo } from './types';
 
 export function getSymbolAsideBadge(
-  jobs: Record<string, JobInfo>,
   models: ModelInfo[],
   dataMap: Record<string, DataStatus>,
   sym: string,
 ): SidebarBadge {
-  const jobEntry = findTrainingJob(jobs, sym);
-  if (jobEntry) {
-    const st = getJobState(jobEntry.job.status);
-    if (st === 'running') {
-      return { text: `${Math.round(clampProgress(jobEntry.job.progress))}%`, tone: 'gold' };
-    }
-    if (st === 'paused') {
-      return { text: '暂停', tone: 'sky' };
-    }
-    if (st === 'interrupted') {
-      return { text: `断点 ${Math.round(clampProgress(jobEntry.job.progress))}%`, tone: 'gold' };
-    }
-  }
   const active = models.find((m) => m.symbol === sym && m.active);
   if (active) return { text: active.version, tone: 'ok' };
   const pending = models.find((m) => m.symbol === sym && m.pending);
@@ -67,16 +51,16 @@ export function formatVersionSummary(
 }
 
 export function getTierStatusInfo(metric: TierMetric | null, tier: TierValue): TierStatusInfo {
-  if (!metric) return { label: '无数据', tone: 'dim', reason: '该档位暂无验证指标' };
+  if (!metric) return { label: '无数据', tone: 'dim', reason: '该档位暂无参考指标' };
   if (metric.passed) {
     if (metric.acceptance_mode === 'wave') {
       return {
         label: '通过',
         tone: 'ok',
-        reason: `联合验收通过：滚动 ${metric.rolling_hits ?? 0}/${metric.rolling_total ?? 0} 正期望，封存 ${metric.hits}/${metric.total} 达标且净期望为正`,
+        reason: `联合参考达标：滚动 ${metric.rolling_hits ?? 0}/${metric.rolling_total ?? 0} 正期望，封存 ${metric.hits}/${metric.total} 达标且净期望为正`,
       };
     }
-    return { label: '通过', tone: 'ok', reason: '满足样本量、命中率与 Wilson 下限要求' };
+    return { label: '通过', tone: 'ok', reason: '满足样本量、命中率与 Wilson 下限参考要求' };
   }
   if (metric.acceptance_mode === 'wave') {
     const minSealed = metric.min_alerts ?? 8;
@@ -107,7 +91,7 @@ export function getTierStatusInfo(metric: TierMetric | null, tier: TierValue): T
     return {
       label: '未达标',
       tone: 'danger',
-      reason: reasons.join('，') || '未通过波段联合验收',
+      reason: reasons.join('，') || '未达到波段联合参考标准',
     };
   }
   const minAlerts = metric.min_alerts ?? 30;
@@ -115,7 +99,7 @@ export function getTierStatusInfo(metric: TierMetric | null, tier: TierValue): T
     return {
       label: '样本不足',
       tone: 'gold',
-      reason: `样本数 ${metric.total} < ${minAlerts} 次最低要求`,
+      reason: `样本数 ${metric.total} < ${minAlerts} 次参考要求`,
     };
   }
   const reasons: string[] = [];
@@ -124,7 +108,7 @@ export function getTierStatusInfo(metric: TierMetric | null, tier: TierValue): T
   return {
     label: '未达标',
     tone: 'danger',
-    reason: reasons.join('，') || '未通过验收标准',
+    reason: reasons.join('，') || '未达到参考标准',
   };
 }
 

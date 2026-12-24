@@ -16,19 +16,6 @@ pub const MAX_GRANT_BYTES: usize = 64 * 1024;
 pub const MAX_MESSAGE_CHARS: usize = 4096;
 
 pub const ALLOWED_METHODS: &[&str] = &[
-    "capabilities",
-    "study.get",
-    "experiment.validate",
-    "experiment.submit",
-    "experiment.list",
-    "experiment.get",
-    "experiment.report",
-    "experiment.trials",
-    "experiment.pause",
-    "experiment.resume",
-    "experiment.cancel",
-    "experiment.compare",
-    "recommendation.submit",
     "indicator.import",
     "indicator.list",
     "indicator.activate",
@@ -42,16 +29,7 @@ pub const INDICATOR_STUDY_ID: &str = "chart-indicators";
 pub const INDICATOR_REQUEST_EVENT: &str = "btc-select:indicator-request";
 pub const MAX_INDICATOR_FILE_BYTES: usize = 128 * 1024;
 
-const READ_METHODS: &[&str] = &[
-    "capabilities",
-    "study.get",
-    "experiment.validate",
-    "experiment.list",
-    "experiment.get",
-    "experiment.report",
-    "experiment.trials",
-    "experiment.compare",
-];
+const READ_METHODS: &[&str] = &["indicator.list", "indicator.export"];
 
 pub mod codes {
     pub const NOT_RUNNING: &str = "not_running";
@@ -90,10 +68,9 @@ pub fn is_indicator_method(method: &str) -> bool {
     )
 }
 
-/// Research grants may call only research methods and the dedicated indicator
-/// grant may call only indicator methods.
+/// Only the dedicated indicator grant may call desktop indicator methods.
 pub fn grant_allows_method(grant_id: &str, method: &str) -> bool {
-    (grant_id == INDICATOR_GRANT_ID) == is_indicator_method(method)
+    grant_id == INDICATOR_GRANT_ID && is_indicator_method(method)
 }
 
 pub fn is_valid_grant_id(value: &str) -> bool {
@@ -398,9 +375,7 @@ mod tests {
 
     #[test]
     fn whitelist_is_exact_and_stable() {
-        assert_eq!(ALLOWED_METHODS.len(), 19);
-        assert!(is_allowed_method("capabilities"));
-        assert!(is_allowed_method("recommendation.submit"));
+        assert_eq!(ALLOWED_METHODS.len(), 6);
         for method in [
             "indicator.import",
             "indicator.list",
@@ -412,12 +387,14 @@ mod tests {
             assert!(is_allowed_method(method), "{method}");
             assert!(is_indicator_method(method), "{method}");
             assert!(grant_allows_method(INDICATOR_GRANT_ID, method), "{method}");
+            assert!(!grant_allows_method("grant_01", method), "{method}");
         }
         assert!(!is_indicator_method("experiment.submit"));
-        assert!(grant_allows_method("grant_01", "capabilities"));
-        assert!(!grant_allows_method("grant_01", "indicator.import"));
-        assert!(!grant_allows_method(INDICATOR_GRANT_ID, "capabilities"));
         for forbidden in [
+            "capabilities",
+            "experiment.submit",
+            "study.get",
+            "recommendation.submit",
             "agent_request",
             "model_enable",
             "model_report",
@@ -428,6 +405,10 @@ mod tests {
             "",
         ] {
             assert!(!is_allowed_method(forbidden), "{forbidden}");
+            assert!(
+                !grant_allows_method(INDICATOR_GRANT_ID, forbidden),
+                "{forbidden}"
+            );
         }
     }
 
@@ -474,19 +455,19 @@ mod tests {
     fn request_parsing_enforces_schema_and_methods() {
         let valid = json!({
             "protocol_version": 1,
-            "grant_id": "grant_01",
+            "grant_id": INDICATOR_GRANT_ID,
             "token": "secret",
-            "method": "experiment.list",
+            "method": "indicator.list",
             "request_id": "req-1",
-            "params": {"study_id": "study_1", "limit": 10, "offset": 0}
+            "params": {"limit": 10, "offset": 0}
         });
         let parsed = parse_agent_request(valid.to_string().as_bytes()).unwrap();
-        assert_eq!(parsed.method, "experiment.list");
+        assert_eq!(parsed.method, "indicator.list");
         assert_eq!(parsed.params["limit"], 10);
 
         let forbidden = json!({
             "protocol_version": 1,
-            "grant_id": "grant_01",
+            "grant_id": INDICATOR_GRANT_ID,
             "token": "secret",
             "method": "model_enable",
             "request_id": "req-2",
@@ -498,9 +479,9 @@ mod tests {
 
         let bad_protocol = json!({
             "protocol_version": 2,
-            "grant_id": "grant_01",
+            "grant_id": INDICATOR_GRANT_ID,
             "token": "secret",
-            "method": "capabilities",
+            "method": "indicator.list",
             "request_id": "req-3",
             "params": {}
         });
@@ -509,9 +490,9 @@ mod tests {
 
         let bad_limit = json!({
             "protocol_version": 1,
-            "grant_id": "grant_01",
+            "grant_id": INDICATOR_GRANT_ID,
             "token": "secret",
-            "method": "experiment.list",
+            "method": "indicator.list",
             "request_id": "req-4",
             "params": {"limit": MAX_PAGE_LIMIT + 1}
         });

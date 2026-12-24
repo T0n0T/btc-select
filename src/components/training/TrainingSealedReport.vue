@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { HelpCircle, ShieldCheck, Trash2, Download } from '@lucide/vue';
+import { Download, HelpCircle, ShieldCheck, Trash2 } from '@lucide/vue';
 import { NPopconfirm, NPopover } from 'naive-ui';
 import { computed, ref } from 'vue';
-import TrainingFrozenB55 from './TrainingFrozenB55.vue';
+import RollingReport from '@/components/RollingReport.vue';
 import { useAppStore } from '@/stores/app';
-import { formatLabelSummary } from '@/utils/trainingOptions';
+import { formatLabelSummary } from '@/utils/labelSummary';
 import {
   formatCiRange,
   formatProfitFactor,
@@ -19,6 +19,7 @@ import {
   type TierMetric,
   type TierValue,
 } from '@/types/ipc';
+import TrainingFrozenB55 from './TrainingFrozenB55.vue';
 import { deleteModelDisabledReason, getTierStatusInfo, modelConfigMeta } from './trainingHelpers';
 import type { TierStatusInfo } from './types';
 
@@ -63,6 +64,16 @@ const reportLabelSummary = computed(() =>
 );
 
 const inspectedConfigMeta = computed(() => modelConfigMeta(props.report));
+
+const hasMetricRows = computed(() => {
+  const m = props.report?.metrics;
+  if (!m) return false;
+  return Object.keys(m.B ?? {}).length > 0 || Object.keys(m.S ?? {}).length > 0;
+});
+
+const hasRollingReport = computed(() =>
+  Boolean(props.report?.rolling_validation || props.report?.folds?.length),
+);
 
 const displayedTiers = computed<TierValue[]>(() => {
   const m = props.report?.metrics;
@@ -123,17 +134,10 @@ function tierOptionLabel(tier: TierValue): string {
   if (!model) return `${tier}%`;
   const bPass = Boolean(tierMetric('B', tier)?.passed);
   const sPass = Boolean(tierMetric('S', tier)?.passed);
-  if (bPass && sPass) return `${tier}%（B/S 通过）`;
-  if (bPass) return `${tier}%（B 通过）`;
-  if (sPass) return `${tier}%（S 通过）`;
+  if (bPass && sPass) return `${tier}%（B/S 达标）`;
+  if (bPass) return `${tier}%（B 达标）`;
+  if (sPass) return `${tier}%（S 达标）`;
   return `${tier}%`;
-}
-
-function anyDirectionPassedAtThreshold(tier: number): boolean {
-  const t = tier as TierValue;
-  const b = tierMetric('B', t);
-  const s = tierMetric('S', t);
-  return Boolean(b?.passed || s?.passed);
 }
 
 function handleThresholdChange(e: Event): void {
@@ -150,31 +154,30 @@ function handleThresholdChange(e: Event): void {
     </div>
 
     <div v-else-if="modelsForSymbol.length === 0" class="empty-inline">
-      <b>暂无已训练模型版本</b>
+      <b>暂无模型版本</b>
       <p class="sub sub-para">
         {{
           currentSymbol
-            ? `合约 ${currentSymbol} 尚无训练完成的模型与封存验证报告。完成历史数据同步后，选择策略并点击「启动训练」。`
+            ? `合约 ${currentSymbol} 尚无模型版本。点击右上角「导入模型包」导入 .btcmodel.zip 模型包。`
             : '请先添加或选择一个合约。'
         }}
       </p>
     </div>
 
-    <div v-else-if="inspectedModel && !report" class="sub">正在读取验证报告…</div>
+    <div v-else-if="inspectedModel && !report" class="sub">正在读取模型报告…</div>
 
     <template v-else-if="inspectedModel && report">
       <div class="flat-sec-head">
         <div class="flat-sec-title-group">
           <ShieldCheck :size="15" class="gold" aria-hidden="true" />
           <h2 class="flat-sec-title mono">
-            {{ report.offline_b55 ? 'B55 离线复核' : '封存测试验收' }} · {{ inspectedModel.symbol }} · {{ inspectedModel.version }}
+            模型详情 · {{ inspectedModel.symbol }} · {{ inspectedModel.version }}
           </h2>
-          <span v-if="report.offline_b55" class="status-tag sky">封存未验收</span>
-          <span v-else-if="inspectedModel.active" class="status-tag ok">当前盯盘</span>
+          <span v-if="inspectedModel.active" class="status-tag ok">当前盯盘</span>
           <span v-else-if="inspectedModel.pending" class="status-tag gold mono">
             将在 {{ nextEvalText }} 接管
           </span>
-          <span v-else class="status-tag sky">待审核</span>
+          <span v-else class="status-tag sky">待启用</span>
           <span v-if="report.data_range?.start && report.data_range.end" class="sub mono">
             UTC {{ report.data_range.start.slice(0, 10) }} 至 {{ report.data_range.end.slice(0, 10) }}
           </span>
@@ -182,26 +185,29 @@ function handleThresholdChange(e: Event): void {
             {{ reportLabelSummary }}
           </span>
 
-          <n-popover v-if="!report.offline_b55" trigger="hover" placement="bottom-start" :style="{ maxWidth: '380px' }">
+          <n-popover trigger="hover" placement="bottom-start" :style="{ maxWidth: '380px' }">
             <template #trigger>
-              <button type="button" class="help-icon-btn" aria-label="验收标准说明">
+              <button type="button" class="help-icon-btn" aria-label="评估参考说明">
                 <HelpCircle :size="13" aria-hidden="true" />
               </button>
             </template>
             <div class="popover-note">
-              <b>封存测试验收标准</b>
+              <b>参考评估指标</b>
               <p v-if="isWaveReport">
-                低频波段联合验收（扣双边 0.10% 手续费）：多折滚动样本外累计 ≥ 30 次且净期望为正（PF ≥ 1.02），同时最近 1 年封存集 ≥ 8 次、命中率 ≥ 对应档位且净期望为正（PF ≥ 1.05）。
+                低频波段参考标准（扣双边 0.10% 手续费）：多折滚动样本外累计 ≥ 30 次且净期望为正（PF ≥ 1.02），同时最近 1 年封存集 ≥ 8 次、命中率 ≥ 对应档位且净期望为正（PF ≥ 1.05）。
               </p>
               <p v-else>
-                标准验收：每个合约、方向与档位在最近 1 年封存集至少需要 30 次样本外提醒，实际命中率达到对应档位目标，且 95% Wilson 置信区间下限至少 50%。未达标方向仅显示行情与趋势，不触发 B/S 提醒。
+                参考标准：每个合约、方向与档位在最近 1 年封存集至少 30 次样本外提醒，实际命中率达到对应档位目标，且 95% Wilson 置信区间下限至少 50%。
+              </p>
+              <p style="margin-top: 4px">
+                以上指标基于历史数据，仅供参考，不影响模型启用。
               </p>
             </div>
           </n-popover>
         </div>
 
         <div class="actions-row">
-          <label v-if="!report.offline_b55" class="field-inline">
+          <label class="field-inline">
             <span class="sub">提醒门槛</span>
             <select
               :value="store.threshold"
@@ -216,8 +222,8 @@ function handleThresholdChange(e: Event): void {
           </label>
 
           <n-popconfirm
-            v-if="!report.offline_b55 && !inspectedModel.active && !inspectedModel.pending"
-            positive-text="确认下次收盘启用"
+            v-if="!inspectedModel.active && !inspectedModel.pending"
+            positive-text="确认启用"
             negative-text="取消"
             @positive-click="emit('activate-model', inspectedModel.symbol, inspectedModel.version)"
           >
@@ -225,22 +231,15 @@ function handleThresholdChange(e: Event): void {
               <button
                 type="button"
                 class="ui-btn strong"
-                :disabled="
-                  store.isBusy(`activate:${inspectedModel.symbol}:${inspectedModel.version}`) ||
-                  !anyDirectionPassedAtThreshold(store.threshold)
-                "
-                :title="
-                  anyDirectionPassedAtThreshold(store.threshold)
-                    ? '确认后将在下一根 15 分钟 K 线收盘接管'
-                    : `该版本在 ${store.threshold}% 档位没有通过验收的方向，无法启用`
-                "
+                :disabled="store.isBusy(`activate:${inspectedModel.symbol}:${inspectedModel.version}`)"
+                title="确认后将在下一根 15 分钟 K 线收盘接管"
               >
                 启用版本
               </button>
             </template>
             <span>
               确认启用 {{ inspectedModel.symbol }} {{ inspectedModel.version }}？将在下一根 15
-              分钟 K 线收盘（{{ nextEvalText }}）接管盯盘。
+              分钟 K 线收盘（{{ nextEvalText }}）按当前提醒门槛（{{ store.threshold }}%）接管盯盘。
             </span>
           </n-popconfirm>
 
@@ -374,134 +373,150 @@ function handleThresholdChange(e: Event): void {
 
       <TrainingFrozenB55 v-if="report.offline_b55" :report="report.offline_b55" />
 
-      <div v-else-if="hiddenEmptySide" class="single-side-strip sub">
-        <span>
-          单方向模型：<b>{{ hiddenEmptySide === 'S' ? 'S 转跌' : 'B 转涨' }}</b> 在全部档位均无样本（0 / 0），已默认折叠。
-        </span>
-        <button type="button" class="ui-link" @click="showEmptySide = true">
-          显示无信号方向
-        </button>
-      </div>
-      <div v-else-if="showEmptySide && (!sideHasAnySample('B') || !sideHasAnySample('S'))" class="single-side-strip sub">
-        <span>当前正在显示无信号方向。</span>
-        <button type="button" class="ui-link" @click="showEmptySide = false">
-          重新折叠
-        </button>
-      </div>
+      <template v-else-if="hasMetricRows">
+        <div class="metrics-caption-row sub">
+          参考评估指标（仅基于历史数据，仅供参考，不影响模型启用）
+        </div>
 
-      <div v-if="!report.offline_b55" class="flat-table-frame">
-        <div class="table-scroll">
-          <table class="data-table flat-table">
-            <thead>
-              <tr>
-                <th>档位</th>
-                <th>方向</th>
-                <th>命中 / 提醒</th>
-                <th>实际命中率</th>
-                <th>均收 / 累计(1x)</th>
-                <th>盈亏比 / PF</th>
-                <th>最大回撤</th>
-                <th>95% Wilson</th>
-                <th>验收状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              <template v-for="row in tierRows" :key="row.tier">
-                <tr
-                  v-for="(cell, idx) in row.sides"
-                  :key="`${row.tier}-${cell.side}`"
-                  :class="{ chosen: row.tier === store.threshold }"
-                >
-                  <td v-if="idx === 0" :rowspan="row.sides.length" style="vertical-align: middle">
-                    <b>{{ row.tier }}%</b>
-                    <span
-                      v-if="row.tier === store.threshold"
-                      class="status-tag gold"
-                      style="margin-left: 6px"
-                    >
-                      当前
-                    </span>
-                  </td>
-                  <td :class="cell.side === 'B' ? 'gain' : 'loss'" style="text-align: right">
-                    <b>{{ cell.side === 'B' ? 'B 转涨' : 'S 转跌' }}</b>
-                  </td>
-                  <template v-if="cell.metric">
-                    <td
-                      :title="
-                        cell.metric.rolling_total != null
-                          ? `滚动 OOS: ${cell.metric.rolling_hits}/${cell.metric.rolling_total} (${formatRatePercent(cell.metric.rolling_rate)}), 均收 ${formatSignedPercent(cell.metric.rolling_avg_return)}`
-                          : undefined
-                      "
-                    >
-                      {{ cell.metric.hits }} / {{ cell.metric.total }}
-                    </td>
-                    <td>
-                      {{
-                        cell.metric.total ? formatRatePercent(cell.metric.rate) : '—'
-                      }}
-                    </td>
-                    <td
-                      v-if="!cell.metric.total || cell.metric.avg_return == null"
-                      class="dim"
-                    >
-                      —
-                    </td>
-                    <td
-                      v-else
-                      :class="(cell.metric.avg_return ?? 0) >= 0 ? 'gain' : 'loss'"
-                    >
-                      {{ formatSignedPercent(cell.metric.avg_return) }} /
-                      {{ formatSignedPercent(cell.metric.total_return, 1) }}
-                    </td>
-                    <td
-                      v-if="!cell.metric.total || cell.metric.avg_return == null"
-                      class="dim"
-                    >
-                      —
-                    </td>
-                    <td v-else>
-                      {{ formatRatio(cell.metric.rr) }} /
-                      {{
-                        formatProfitFactor(
-                          cell.metric.profit_factor,
-                          cell.metric.hits,
-                          cell.metric.total,
-                        )
-                      }}
-                    </td>
-                    <td
-                      v-if="!cell.metric.total || cell.metric.max_drawdown == null"
-                      class="dim"
-                    >
-                      —
-                    </td>
-                    <td v-else class="loss">
-                      {{ formatSignedPercent(cell.metric.max_drawdown, 1) }}
-                    </td>
-                    <td v-if="!cell.metric.total">—</td>
-                    <td v-else>
-                      {{ formatCiRange(cell.metric.low, cell.metric.high) }}
-                    </td>
-                    <td :title="cell.status.reason">
-                      <span class="status-tag" :class="cell.status.tone">
-                        {{ cell.status.label }}
+        <div v-if="hiddenEmptySide" class="single-side-strip sub">
+          <span>
+            单方向模型：<b>{{ hiddenEmptySide === 'S' ? 'S 转跌' : 'B 转涨' }}</b> 在全部档位均无样本（0 / 0），已默认折叠。
+          </span>
+          <button type="button" class="ui-link" @click="showEmptySide = true">
+            显示无信号方向
+          </button>
+        </div>
+        <div v-else-if="showEmptySide && (!sideHasAnySample('B') || !sideHasAnySample('S'))" class="single-side-strip sub">
+          <span>当前正在显示无信号方向。</span>
+          <button type="button" class="ui-link" @click="showEmptySide = false">
+            重新折叠
+          </button>
+        </div>
+
+        <div class="flat-table-frame">
+          <div class="table-scroll">
+            <table class="data-table flat-table">
+              <thead>
+                <tr>
+                  <th>档位</th>
+                  <th>方向</th>
+                  <th>命中 / 提醒</th>
+                  <th>实际命中率</th>
+                  <th>均收 / 累计(1x)</th>
+                  <th>盈亏比 / PF</th>
+                  <th>最大回撤</th>
+                  <th>95% Wilson</th>
+                  <th>参考状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                <template v-for="row in tierRows" :key="row.tier">
+                  <tr
+                    v-for="(cell, idx) in row.sides"
+                    :key="`${row.tier}-${cell.side}`"
+                    :class="{ chosen: row.tier === store.threshold }"
+                  >
+                    <td v-if="idx === 0" :rowspan="row.sides.length" style="vertical-align: middle">
+                      <b>{{ row.tier }}%</b>
+                      <span
+                        v-if="row.tier === store.threshold"
+                        class="status-tag gold"
+                        style="margin-left: 6px"
+                      >
+                        当前
                       </span>
                     </td>
-                  </template>
-                  <template v-else>
-                    <td class="dim">—</td>
-                    <td class="dim">—</td>
-                    <td class="dim">—</td>
-                    <td class="dim">—</td>
-                    <td class="dim">—</td>
-                    <td class="dim">—</td>
-                    <td><span class="status-tag dim">无数据</span></td>
-                  </template>
-                </tr>
-              </template>
-            </tbody>
-          </table>
+                    <td :class="cell.side === 'B' ? 'gain' : 'loss'" style="text-align: right">
+                      <b>{{ cell.side === 'B' ? 'B 转涨' : 'S 转跌' }}</b>
+                    </td>
+                    <template v-if="cell.metric">
+                      <td
+                        :title="
+                          cell.metric.rolling_total != null
+                            ? `滚动 OOS: ${cell.metric.rolling_hits}/${cell.metric.rolling_total} (${formatRatePercent(cell.metric.rolling_rate)}), 均收 ${formatSignedPercent(cell.metric.rolling_avg_return)}`
+                            : undefined
+                        "
+                      >
+                        {{ cell.metric.hits }} / {{ cell.metric.total }}
+                      </td>
+                      <td>
+                        {{
+                          cell.metric.total ? formatRatePercent(cell.metric.rate) : '—'
+                        }}
+                      </td>
+                      <td
+                        v-if="!cell.metric.total || cell.metric.avg_return == null"
+                        class="dim"
+                      >
+                        —
+                      </td>
+                      <td
+                        v-else
+                        :class="(cell.metric.avg_return ?? 0) >= 0 ? 'gain' : 'loss'"
+                      >
+                        {{ formatSignedPercent(cell.metric.avg_return) }} /
+                        {{ formatSignedPercent(cell.metric.total_return, 1) }}
+                      </td>
+                      <td
+                        v-if="!cell.metric.total || cell.metric.avg_return == null"
+                        class="dim"
+                      >
+                        —
+                      </td>
+                      <td v-else>
+                        {{ formatRatio(cell.metric.rr) }} /
+                        {{
+                          formatProfitFactor(
+                            cell.metric.profit_factor,
+                            cell.metric.hits,
+                            cell.metric.total,
+                          )
+                        }}
+                      </td>
+                      <td
+                        v-if="!cell.metric.total || cell.metric.max_drawdown == null"
+                        class="dim"
+                      >
+                        —
+                      </td>
+                      <td v-else class="loss">
+                        {{ formatSignedPercent(cell.metric.max_drawdown, 1) }}
+                      </td>
+                      <td v-if="!cell.metric.total">—</td>
+                      <td v-else>
+                        {{ formatCiRange(cell.metric.low, cell.metric.high) }}
+                      </td>
+                      <td :title="cell.status.reason">
+                        <span class="status-tag" :class="cell.status.tone">
+                          {{ cell.status.label }}
+                        </span>
+                      </td>
+                    </template>
+                    <template v-else>
+                      <td class="dim">—</td>
+                      <td class="dim">—</td>
+                      <td class="dim">—</td>
+                      <td class="dim">—</td>
+                      <td class="dim">—</td>
+                      <td class="dim">—</td>
+                      <td><span class="status-tag dim">无数据</span></td>
+                    </template>
+                  </tr>
+                </template>
+              </tbody>
+            </table>
+          </div>
         </div>
+      </template>
+
+      <div v-if="hasRollingReport" class="model-rolling-block">
+        <div class="flat-sec-subhead">
+          <h3 class="flat-sec-subtitle">滚动验证与窗口对比</h3>
+          <span class="sub mono">
+            策略：{{ inspectedModel.strategy }} · 版本：{{ inspectedModel.version }}
+          </span>
+        </div>
+        <RollingReport :report="report" :tier="store.threshold" />
       </div>
     </template>
   </section>
@@ -531,6 +546,11 @@ function handleThresholdChange(e: Event): void {
   word-break: break-word;
 }
 
+.metrics-caption-row {
+  margin-bottom: 6px;
+  font-size: 11.5px;
+}
+
 .single-side-strip {
   display: flex;
   align-items: center;
@@ -539,6 +559,28 @@ function handleThresholdChange(e: Event): void {
   flex-wrap: wrap;
   margin-bottom: 6px;
   font-size: 11.5px;
+}
+
+.model-rolling-block {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-edge);
+}
+
+.flat-sec-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.flat-sec-subtitle {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-light);
 }
 
 .disabled-tip {

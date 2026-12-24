@@ -1,32 +1,27 @@
-# 当前模型训练方式
+# 离线模型训练与标签口径
 
-本文对应 2026-12-21 的项目实现。应用只提供行情监控和 B/S 提醒，模型启用由用户手动决定。离线研究产物保留在[研究目录](research/README.md)，不自动进入桌面盯盘。
+本文对应简化后的 BTC Select 架构：桌面端只提供行情盯盘、图表指标与模型管理，**不再包含训练 GUI、研究工作台或「设置 → 训练与策略」**；模型的离线校验、两阶段训练、打包与验证由本地 `btc-select-ctl model ...` CLI 完成。模型启用始终由用户在桌面「模型管理」中手动决定。历史研究报告仅本地归档于被 `.gitignore` 屏蔽的 `docs/research/`，不随仓库分发。
 
-## 三种入口
+## 入口与产物
 
-| 入口 | 训练目标与过程 | 产物与权限 |
+| 入口 | 目标与过程 | 产物与权限 |
 |---|---|---|
-| 普通训练 | 在训练页选择合约、策略、历史范围、试验次数与线程，完成参数搜索、滚动验证、拟合校准和封存评估 | 生成模型版本与报告，用户审核后手动启用 |
-| 授权 Agent 研究 | 用户创建固定快照和许可策略，在预算内提出并对照配置实验，共用现有分类训练器 | 研究报告不含封存结果，Agent 可以推荐候选。最终冻结验收和启用由桌面用户执行 |
-| 独立离线研究 | 用脚本组合入场、退出和风险，回放实际退出收益，可训练 XGBoost 收益回归模型 | 保存报告、逐笔明细与复现信息，尚未接入桌面收益标签或自动启用 |
+| 离线两阶段训练（`btc-select-ctl model train`） | 先在物理裁剪的 `< sealed_start` 快照上以 `--research-only` 做配置/特征/窗口选择，再用 `--frozen-from` 在完整历史上拟合模型并单次评估封存年 | 输出 `report.json`（Stage 1 为 `mode: "research"`，Stage 2 为 `mode: "frozen"` 与 `manifest.json`），可选 `--package` 导出 `.btcmodel.zip` |
+| 模型包管理（`model export` / `model verify` / 桌面「模型管理」） | 打包单模型 v1 或集成 v2 模型目录；校验 ZIP/Booster/探针并可回放；桌面导入、查看参考指标/回放、手动启用/停用/导出/删除 | 用户手动「启用版本」后才参与盯盘；导入不会自动启用 |
+| 独立离线退出/风险研究 | 组合入场、规则退出与逐仓/强平/资金费评估的独立脚本与报告 | 不接入桌面分类训练、模型包或自动启用 |
 
-入口之间的差别涉及训练目标、数据访问和模型登记。运行完一组研究不表示模型已通过验收，已登记版本也不表示已启用。
+入口之间的差别涉及训练目标、数据访问与模型登记。运行完一组研究不表示模型已通过验收，已登记版本也不表示已启用。
 
 ## 数据范围与时间划分
 
-- 从本地完整 15 分钟 OHLCV 开始。先按训练范围裁剪，再计算特征，4h 和日线按 UTC 聚合，只使用已收盘数据。原始下载历史继续保留。
-- 桌面新任务默认最近 1095 天，可选至少 820 天的整数范围或全部历史。这个范围包含最近 365 天封存区间。旧接口与旧断点保留兼容行为。
+- 从本地完整 15 分钟 OHLCV 开始。先按训练范围裁剪，再计算特征；4h 和日线按 UTC 聚合，只使用已收盘数据。
+- 离线训练默认 `history_days = 1095`（至少 820 天的整数或 `"full"`），该范围包含最近 365 天封存区间；可用 `--history-days` 或配置字段覆盖。
+- `model snapshot` 默认 `--sealed-days 365` 把本地历史物理裁剪为 `research_only_before_sealed_start.feather`（`< sealed_start`），并写 `snapshot.json`（SHA-256、UTC 范围、`sealed_start_utc`、行数）。Stage 1 只读取该裁剪快照，不接触封存区间；Stage 2 必须读取包含封存年的完整数据，并保持与 Stage 1 相同的配置与边界。
 - 总历史 `history_days` 与每折拟合窗口 `windows` 独立。窗口可选 `1y`、`2y`、`3y`、`full` 的子集，历史不足的窗口会跳过，不能越过当前所选范围。
-- 在封存区间之前按 90 天划分滚动验证期，首个验证期之前至少有 365 天。默认近三年通常有 730 天研究期，最多 4 个完整验证期。
+- 在封存区间之前按 90 天划分滚动验证期，首个验证期之前至少有 365 天。用 840 天合成行情即可得到 1 个研究折（475 天研究期 = 365 天拟合 + 90 天验证 + 余量）。
 - 拟合窗口末端留出约 90–120 天用于校准。低频候选不足时，尝试带时间间隔剔除的分块 OOF 校准。报告记录实际校准模式，仍可能因样本不足而无法拟合。
-- 标签在拟合、校准、验证和封存边界分别计算，按 24 或 72 小时预测期剔除跨界样本。窗口比较使用共同验证折，不混合不同日期的成绩。
-- 断点保存原始截止线与配置。后续下载不移动正在恢复的任务边界。授权研究还固定数据内容摘要与策略副本。
-
-本轮 [4h 均线研究](research/2026-12-20-ma-cross-4h.md)单独采用 2022-01-01 至 2026-12-20 的数据，2022 年初始拟合，2023 年起逐季验证。它没有改变桌面默认近三年的偏好。
-
-后续 [MA144 固定风险研究](research/2026-12-21-ma-risk-4h.md)先在无杠杆名义仓位上对照六套退出，再固定硬止损＋MA48检验连续收益回归，最后独立追加历史资金费和20x压力。规则与模型都只用MA144候选，不能将其与旧十类候选汇总模型直接比较为改善。主研究收益扣手续费及模拟滑点，未扣资金费。前瞻纸面配置仅冻结规则，当前没有已完成前瞻样本。这些模块仍未接入下述桌面分类目标、验收或模型启用流程。
-
-随后[受限衍生品因子诊断](research/2026-12-21-derivative-factor-diagnostic.md)在同一冻结候选池上检查合约级 OI、主动成交量与 OHLCV 因子，没有改变退出或训练任何新模型。目标合约 OI 日线从 2024 年起有历史，4h OI 与主动量从 2026-04-25 起有记录。分组结果仅用于前瞻假设，OKX 没有历史发布时间，使用的闭合后一小时可得性是敏感性假设。它没有修改桌面 XGBoost 分类标签、概率校准、验收门槛或启用流程。
+- 标签在拟合、校准、验证和封存边界分别计算，按 24 或 72 小时预测期剔除跨界样本。窗口比较使用共同验证折（报告中的 `rolling_validation.common_fold_indices`），不混合不同日期的成绩。
+- 断点与报告保存在输出目录；Stage 1 `selection` 冻结后供 Stage 2 使用，Stage 2 不再搜索或比较。
 
 ## 分类模型与标签
 
@@ -48,29 +43,32 @@
 
 ## 参数选择与配置解耦
 
-普通训练把试验次数转换为兼容配置。策略搜索后比较可用训练窗口与 CZSC，再分别精调 B/S 超参并生成最终滚动报告。授权研究使用显式配置，默认不搜索，只有相应次数与可搜索范围均存在时才增加搜索。固定字段保持固定。
+离线训练由显式 JSON 配置驱动。`btc-select-ctl model validate --config <file>` 展开并校验配置，返回 `resolved_config`；示例见 [agent-experiment.json](../examples/agent-experiment.json)（注意配置中不接受 `hypothesis` 字段）。
 
 | 配置 | 当前作用 |
 |---|---|
-| `strategy`、`strategy_params` | 选择许可策略，固定或搜索其声明的整数参数 |
-| `features.czsc`、`include`、`exclude` | 开关或比较 CZSC，选择实际数值特征并保留推理顺序 |
+| `strategy`、`strategy_params` | 选择内置或自定义单文件 `.py` 策略，固定或搜索其声明的整数参数 |
+| `features.czsc`、`include`、`exclude`、`ablation` | 开关或比较 CZSC，选择实际数值特征并保留推理顺序，`ablation: "auto"` 在滚动折上消融 |
+| `label` | 标签和退出/成本参数（TP/SL/期限/手续费/滑点等） |
 | `history_days`、`windows` | 独立控制总历史与每折拟合长度 |
 | `xgb.B`、`xgb.S` | 分方向设置树数、树深、学习率、最小子节点权重、行列采样与 L2 正则 |
 | `search` | 分开控制策略与 B/S 搜索次数，并固定随机种子 |
-| `resources` | 申请线程、单实验运行时限和磁盘额度 |
+| `resources` | 线程数（命令行 `--threads` 覆盖）与资源/兼容字段 |
+
+`model train` 另支持 `--threads`、`--trials`、`--history-days`、`--version`、`--research-only`、`--frozen-from`、`--package` 与 `--force`。固定参数不会被搜索覆盖；未知字段、非法范围与不兼容标签会拒绝。
 
 参数搜索使用 Optuna。排序依据由标签与验收模式决定，记录样本数、命中率、Wilson 区间等信息。命中率选优不能直接证明策略费后稳定优于随机，相关证据要通过另外的收益和匹配基准研究评估。
 
-## Agent 研究与冻结验收
+## 离线研究与冻结评估流程
 
-1. 用户创建研究，固定快照、标签、主要档位、策略许可清单与预算。
-2. 用户授权后，Agent 经安装版 `btc-select-ctl` 访问本机控制通道。桌面必须运行，不另起独立引擎。
-3. Agent 校验并提交配置，后台实验只接收研究数据。纯研究路径不拟合最终可启用模型、不读取封存数据，也不生成可用于启用的顶层验收指标。
-4. Agent 查看分页逐折报告、配置差异和共同日期的分方向比较，可暂停、续训、取消并提交推荐。
-5. 用户在桌面选择候选发起验收。冻结后的参数、窗口、特征和超参不再搜索，最终拟合完成并记录模型摘要后才允许读取封存数据。
-6. 重复使用重叠封存区间会被记录，界面提前提示历史评估次数并将结果标记为探索性回测，但仍会正常登记到模型列表；完成验收后仍需用户单独决定是否启用。
+1. 准备隔离的 15m 历史副本；用 `btc-select-ctl model snapshot --symbol <SYM> --data-dir <dir> --out <snap> --sealed-days 365 --json` 只读导出 `< sealed_start` 快照。不要把快照、训练输出或模型包写进用户真实桌面数据目录。
+2. 用 `model strategies --json` 检查内置策略，用 `model strategies --strategy <path.py>` 校验自定义插件，用 `model check-causality` 检查截断与未来扰动的逐值因果性。
+3. 用 `model validate --config <config.json>` 校验配置。Stage 1 用 `model train ... --input <snap> --research-only` 迭代单变量假设；报告为 `mode: "research"`、`sealed_test.status: "not_evaluated"`，不含封存结果、不生成可导入模型。
+4. 选定配置后运行 Stage 2：`model train ... --input <完整历史目录/Feather> --frozen-from <stage1>/report.json --package <out.btcmodel.zip>`。冻结特征顺序、窗口、策略参数和超参，不再搜索或比较；拟合完成后才评估封存区间，报告为 `mode: "frozen"`、`selection.frozen: true`、`sealed_test.status: "evaluated"`。
+5. 用 `model verify --package <zip> --input <完整历史> --replay-out <csv> --tier 55 --json` 校验完整性、Booster、探针与可选回放；或用 `model export --model-dir <dir> --out <zip>` 重新打包既有模型目录。
+6. 将 `.btcmodel.zip` 交给用户，在桌面「模型管理 → 导入模型包」导入，核对参考指标/回放后手动「启用版本」。导入不会自动启用，也不会伪造封存验收通过状态。
 
-Agent 不能通过研究接口任意写入 Python、改变验收规则、读取封存结果或启用模型。插件由用户预先信任并导入，执行权限与当前用户相同，本机授权通道不提供操作系统级沙箱。协议与操作见 [Agent 使用说明](agent-training.md)。
+协议、配置字段细节与桌面操作见 [Agent 使用说明](agent-training.md)；模型包格式见 [模型包说明](model-packages.md)。
 
 ## 入场、退出和风险的职责
 
@@ -78,31 +76,33 @@ Agent 不能通过研究接口任意写入 Python、改变验收规则、读取�
 
 策略 `trend` 用于策略方向资格和提醒去重。桌面端的用户自定义行情状态只用于自选与悬浮条展示，无法改写训练或 B/S 计算。当前尚无经过前瞻验证的连续状态预测模型，展示的规则状态不应解释为未来预测。详见 [TrendState 4H](trend-state-4h.md)。
 
-因此，单文件内出现出场方法不会改变桌面训练标签。独立的离线退出/风险研究配置采用独立格式，不能直接传给 Agent 的 `experiment submit`。
+因此，单文件内出现出场方法不会改变训练标签。独立的离线退出/风险研究配置采用独立格式，不能直接传给 `btc-select-ctl model train` 或桌面导入流程。
 
 2026-12-20 的均线研究以完整 4h SMA48/96/144/200 为锚点，比较价格穿越与六组均线交叉。主组使用 MA48 退出，另做 24h/1% 停滞敏感性分析。20x 逐仓模拟使用 15 分钟标记价极值检查强平，计入历史资金费和双边吃单费，维持保证金率暂按 0.4%。未知资金费的结果不用于训练，未退出持仓保持未结算。
 
 上述研究收益按单笔入场名义本金计算。历史维持保证金档位、滑点、点差与真实强平撮合尚未完整验证，不能将逐笔收益相加或直接解释为账户复利。多轮历史已被查看，本轮尚未建立稳定正收益及随机超额的独立验证。
 
-## 调度、断点与模型启用
+## 模型登记、验收指标与手动启用
 
-- 普通训练与研究共用最多两个训练槽，同一合约串行。按可用 CPU 分配线程，行情监控优先，资源压力下暂停训练。
-- 普通训练保存检查点、阶段结果和 Optuna SQLite。研究与验收按独立 ID 保存配置、日志、预算及恢复状态，实验配置变化必须新建实验。
-- 标准模式按方向验收，每档至少 30 次提醒、命中率达到档位且 95% Wilson 下限至少 50%。既有波段模式有两条通过路径，一条使用至少 8 次封存提醒、至少 30 次滚动提醒以及命中率、正收益和盈亏因子联合条件，另一条使用至少 30 次封存提醒、命中率、Wilson 下限和收益条件。实际分支与数值见 `apply_wave_acceptance` 和报告。
-- 每段符合资格的连续趋势每方向最多提醒一次。模型登记、方向通过和模型启用分别记录，替换从下一次 15 分钟收盘生效。
-- 可启用模型保留特征顺序、配置、策略副本、标签与规则版本和推理文件，兼容已有 v2 模型包。
+- 离线训练由 CLI 进程直接执行，`--threads` 控制线程数；单合约任务应串行运行，避免同时启动多个重型训练进程。进度输出到 stderr，stdout 为单行 JSON，输出目录包含 `report.json`、`manifest.json`（Stage 2）、断点与模型文件。
+- Stage 1 报告包含共同折滚动指标、窗口比较、CZSC 比较与特征消融；Stage 2 冻结后保存模型并在封存区间评估一次。标准模式按方向验收，每档至少 30 次提醒、命中率达到档位且 95% Wilson 下限至少 50%。既有波段模式有两条通过路径，一条使用至少 8 次封存提醒、至少 30 次滚动提醒以及命中率、正收益和盈亏因子联合条件，另一条使用至少 30 次封存提醒、命中率、Wilson 下限和收益条件。实际分支与数值见 `apply_wave_acceptance` 和报告。
+- 每段符合资格的连续趋势每方向最多提醒一次。模型登记、方向通过与模型启用分别记录，替换从下一次 15 分钟收盘生效；导入模型包后不会自动启用，用户需手动确认。
+- 可启用模型保留特征顺序、配置、策略副本、标签与规则版本和推理文件，兼容已有 v2 模型包（含集成推理 v2）。历史评估重叠会在导入报告与界面中保留提示，但不会替代前瞻观察。
+- Stage 1 预期约定：单方向策略的未训练侧会如实报告 `status: "insufficient"` 与 0 候选；`inference.json` 中 XGBoost `iteration_range=[0, 0]` 表示使用全部树；`Could not find step di in pipeline` 日志为无害噪声。
 
 ## 主要代码入口
 
 | 文件 | 职责 |
 |---|---|
+| [cli.py](../engine/btc_select/cli.py) | 离线 `model` 子命令：快照、策略校验、因果检查、配置校验、两阶段训练、导出与验证 |
 | [experiment_config.py](../engine/btc_select/ml/experiment_config.py) | 配置展开、边界校验与能力查询 |
-| [training.py](../engine/btc_select/ml/training.py) | 分类训练、校准、选优、纯研究和冻结拟合 |
+| [training.py](../engine/btc_select/ml/training.py) | 分类训练、校准、选优、纯研究与冻结拟合 |
+| [training_reports.py](../engine/btc_select/ml/training_reports.py) | 研究/冻结/普通报告与 manifest 组装、冻结选择归一化 |
 | [validation.py](../engine/btc_select/ml/validation.py) | 历史范围、时间折与窗口比较 |
 | [signals.py](../engine/btc_select/ml/signals.py) | 两套标签、趋势去重与指标 |
-| [service.py](../engine/btc_select/research/service.py) | 授权、实验、报告、推荐与人工验收 |
-| [jobs.py](../engine/btc_select/research/jobs.py) | 研究工作进程与预算执行 |
-| [resources.py](../engine/btc_select/runtime/resources.py) | 普通训练和研究共用资源调度 |
+| [model_packages.py](../engine/btc_select/ml/model_packages.py) | 模型包导出、校验与导入准备 |
+| [portable_model.py](../engine/btc_select/ml/portable_model.py) | 原生 CPU XGBoost 推理与集成模型加载 |
+| [history.py](../engine/btc_select/runtime/history.py) | 15m Feather 行情缓存路径与读取 |
 | [ma_cross.py](../engine/btc_select/strategies/ma_cross.py) | 4h 价格与均线穿越候选 |
 
 当前验证边界见[验证记录](../VERIFICATION.md)。Windows 实装与异构模型验证继续延后。

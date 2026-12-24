@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "hypothesis": "用近 900 天历史、关闭 CZSC 并固定 B 深度，验证配置生效与研究调用流程",
+  "strategy": "Baseline",
   "history_days": 900,
   "features": { "czsc": false },
   "windows": ["1y"],

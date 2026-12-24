@@ -1,8 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, shallowRef, watch } from 'vue';
+import { computed, nextTick, ref, shallowRef, watch } from 'vue';
 import { formatIpcError, ipcRequest, pickModelPackage } from '@/api/ipc';
-import ResearchPanel from '@/components/ResearchPanel.vue';
-import RollingReport from '@/components/RollingReport.vue';
 import TrainingCommandBar from '@/components/training/TrainingCommandBar.vue';
 import TrainingSealedReport from '@/components/training/TrainingSealedReport.vue';
 import TrainingSidebar from '@/components/training/TrainingSidebar.vue';
@@ -10,23 +8,16 @@ import {
   formatVersionSummary,
   getSymbolAsideBadge,
 } from '@/components/training/trainingHelpers';
-import type { OtherActiveJob, SidebarBadge } from '@/components/training/types';
+import type { SidebarBadge } from '@/components/training/types';
 import { useAppStore } from '@/stores/app';
-import {
-  createDefaultTrainingOptionsForm,
-  summarizeTrainingOptions,
-  syncDefaultsFromStrategyMeta,
-  validateAndBuildTrainOptions,
-} from '@/utils/trainingOptions';
 import type {
   Metrics,
   ModelExportResult,
   ModelInfo,
   ModelReport,
   ModelTransferInfo,
-  StrategyMeta,
 } from '@/types/ipc';
-import { findTrainingJob, formatBeijingTime, getJobState, nextQuarterHourMs } from '@/utils/format';
+import { formatBeijingTime, nextQuarterHourMs } from '@/utils/format';
 
 const store = useAppStore();
 
@@ -39,46 +30,6 @@ const selectedImportPath = ref('');
 const allowModelOverwrite = ref(false);
 const importWarnings = ref<string[]>([]);
 const lastExport = ref<ModelExportResult | null>(null);
-const researchOpen = ref(false);
-const optionsOpen = ref(false);
-const strategyMeta = shallowRef<StrategyMeta | null>(null);
-const strategyMetaLoading = ref(false);
-const strategyMetaError = ref('');
-const optionsForm = reactive(createDefaultTrainingOptionsForm());
-
-watch(
-  [() => store.selectedStrategy, () => store.strategies.join(','), () => store.generation],
-  async ([strategy], [prevStrategy], onCleanup) => {
-    let stale = false;
-    onCleanup(() => {
-      stale = true;
-    });
-    strategyMetaError.value = '';
-    if (strategy !== prevStrategy) {
-      optionsForm.whitelist = [];
-    }
-    if (!strategy || !store.strategies.includes(strategy)) {
-      strategyMeta.value = null;
-      return;
-    }
-    strategyMetaLoading.value = true;
-    try {
-      const meta = await store.fetchStrategyMeta(strategy);
-      if (stale) return;
-      strategyMeta.value = meta;
-      syncDefaultsFromStrategyMeta(optionsForm, meta);
-    } catch (err) {
-      if (!stale) strategyMetaError.value = formatIpcError(err);
-    } finally {
-      if (!stale) strategyMetaLoading.value = false;
-    }
-  },
-  { immediate: true },
-);
-
-const optionsSummaryText = computed(() =>
-  summarizeTrainingOptions(optionsForm, strategyMeta.value),
-);
 
 const symbolOptions = computed(() => {
   return Array.from(
@@ -192,37 +143,8 @@ watch(
   { immediate: true },
 );
 
-const trainingJobEntry = computed(() =>
-  currentSymbol.value ? findTrainingJob(store.jobs, currentSymbol.value) : null,
-);
-
-const trainingJobState = computed(() =>
-  trainingJobEntry.value ? getJobState(trainingJobEntry.value.job.status) : 'idle',
-);
-
-const isResumableJob = computed(() => {
-  const entry = trainingJobEntry.value;
-  if (!entry) return false;
-  return (
-    trainingJobState.value === 'interrupted' ||
-    (trainingJobState.value === 'error' && Boolean(entry.job.resumable))
-  );
-});
-
-const otherActiveJobs = computed<OtherActiveJob[]>(() => {
-  const currentKey = trainingJobEntry.value?.key;
-  return Object.entries(store.jobs)
-    .filter(([key, job]) => {
-      if (key === currentKey) return false;
-      if (key.toLowerCase().startsWith('sync')) return false;
-      const st = getJobState(job.status);
-      return st === 'running' || st === 'paused';
-    })
-    .map(([key, job]) => ({ key, job, state: getJobState(job.status) }));
-});
-
 function symbolBadge(sym: string): SidebarBadge {
-  return getSymbolAsideBadge(store.jobs, store.models, store.dataMap, sym);
+  return getSymbolAsideBadge(store.models, store.dataMap, sym);
 }
 
 function versionSummary(model: ModelInfo): string {
@@ -233,23 +155,6 @@ const nextEvalText = computed(() => {
   const base = Math.max(store.latestQuoteAt, store.nowTickMs);
   return formatBeijingTime(nextQuarterHourMs(base), 'HH:mm');
 });
-
-async function handleStartTrain() {
-  if (!currentSymbol.value || !store.selectedStrategy) return;
-  const built = validateAndBuildTrainOptions(optionsForm, strategyMeta.value);
-  if (!built.ok) {
-    store.setFeedback(built.error, 'warning');
-    optionsOpen.value = true;
-    return;
-  }
-  await store.startTrain(
-    currentSymbol.value,
-    store.selectedStrategy,
-    optionsForm.searchMode === 'fixed' ? Math.max(1, store.trainTrials || 1) : store.trainTrials,
-    store.trainThreads,
-    built.options,
-  );
-}
 
 async function handleThresholdChange(value: number): Promise<void> {
   await store.setThreshold(value);
@@ -363,8 +268,6 @@ async function handleImportModel(): Promise<void> {
 
     <div class="split-main">
       <TrainingCommandBar
-        v-model:options-open="optionsOpen"
-        v-model:research-open="researchOpen"
         v-model:import-panel-open="importPanelOpen"
         v-model:picked-model-path="pickedModelPath"
         v-model:selected-import-path="selectedImportPath"
@@ -374,19 +277,8 @@ async function handleImportModel(): Promise<void> {
         :current-symbol="currentSymbol"
         :symbol-data="symbolData"
         :has-local-data="hasLocalData"
-        :active-model="activeModel"
-        :training-job-entry="trainingJobEntry"
-        :training-job-state="trainingJobState"
-        :is-resumable-job="isResumableJob"
-        :other-active-jobs="otherActiveJobs"
-        :options-summary-text="optionsSummaryText"
-        :options-form="optionsForm"
-        :strategy-meta="strategyMeta"
-        :strategy-meta-loading="strategyMetaLoading"
-        :strategy-meta-error="strategyMetaError"
         :model-transfer-info="modelTransferInfo"
         :picking-model="pickingModel"
-        @start-train="handleStartTrain"
         @pick-model-package="handlePickModelPackage"
         @clear-picked-model-path="clearPickedModelPath"
         @refresh-transfer-info="refreshModelTransferInfo"
@@ -409,17 +301,6 @@ async function handleImportModel(): Promise<void> {
         @delete-model="handleDeleteModel"
         @threshold-change="handleThresholdChange"
       />
-
-      <section v-if="inspectedModel && report && report.details" class="flat-section">
-        <div class="flat-sec-head">
-          <h2 class="flat-sec-title">滚动验证与窗口对比</h2>
-          <span class="sub mono">
-            策略：{{ inspectedModel.strategy }} · 版本：{{ inspectedModel.version }}
-          </span>
-        </div>
-        <RollingReport :report="report" :tier="store.threshold" />
-      </section>
     </div>
-    <ResearchPanel v-model:open="researchOpen" />
   </div>
 </template>

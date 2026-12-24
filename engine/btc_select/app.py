@@ -4,7 +4,6 @@ import asyncio
 from collections import OrderedDict
 import logging
 import os
-import re
 import shutil
 import sys
 import traceback
@@ -16,7 +15,7 @@ from uuid import uuid4
 from . import BUILTIN_STRATEGIES
 from .runtime.candles import PERIOD_MS, STEP_MS, to_chart
 from .runtime.history import History, fetch_chart_preview
-from .runtime.jobs import Jobs, now_ms, protocol_stream
+from .runtime.jobs import now_ms, protocol_stream
 from .runtime.ipc import serve_commands
 from .runtime.market import Market
 from .runtime.market_direction import (
@@ -31,7 +30,6 @@ from .ml.model_packages import export_model_package, prepare_model_package_impor
 from .runtime.replay import close_times, replay
 from .ml.signals import TIERS
 from .runtime.store import Store
-from .ml.validation import DEFAULT_HISTORY_DAYS, training_history, validate_history_days
 
 log = logging.getLogger("btc_select.app")
 
@@ -52,8 +50,7 @@ def coverage(frame):
 class Desktop:
     def __init__(self, root, market=None, history=None):
         self.root = Path(root).resolve()
-        self.plugins = self.root / "strategies"
-        self.plugins.mkdir(parents=True, exist_ok=True)
+        self.root.mkdir(parents=True, exist_ok=True)
         self.store = Store(self.root)
         self.market = market or Market(proxy=os.getenv("BTC_SELECT_PROXY"))
         self.history = history or History(self.root / "data", self.market)
@@ -68,10 +65,8 @@ class Desktop:
         self.preview_locks = {}
         self.preview_before_cache = OrderedDict()
         self.preview_before_locks = {}
-        self.import_lock = asyncio.Lock()
         self.model_lock = asyncio.Lock()
         self.sync_locks = {}
-        self.jobs = Jobs(self.root, self.store, self.mark)
         self.watched = self.store.get("watchlist", ["BTC", "ETH"])
         self.markets = self.store.get("markets", [])
         self.quotes = {s: {**q, "online": False} for s, q in self.store.get("quotes", {}).items()}
@@ -212,7 +207,6 @@ class Desktop:
             now = now_ms()
             self.check_boundary(now)
             boundary = (now - 2000) // STEP_MS * STEP_MS
-            self.jobs.throttle()
             if now - last_saved >= 15000:
                 self.store.put("quotes", self.quotes)
                 last_saved = now
@@ -310,60 +304,6 @@ class Desktop:
             self.store.put("data", self.data)
             self.mark("data")
 
-    def strategies(self):
-        builtin = set(BUILTIN_STRATEGIES)
-        plugins = sorted(p.stem for p in self.plugins.glob("*.py") if p.stem not in builtin)
-        return [*BUILTIN_STRATEGIES, *plugins]
-
-    async def import_strategy(self, filename, source, overwrite=False):
-        if (
-            not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}\.py", filename)
-            or Path(filename).stem in BUILTIN_STRATEGIES
-            or len(source.encode()) > 1_000_000
-        ):
-            raise ValueError("请选择不超过 1 MB 的 Python 策略，使用英文字母、数字和下划线命名")
-        path = self.plugins / filename
-
-        def validate(candidate):
-            # Freqtrade and CZSC imports can themselves be slow on the first import.
-            from .strategies.loader import validate_strategy
-
-            candidate.write_text(source, encoding="utf-8")
-            validate_strategy(str(candidate))
-
-        async with self.import_lock:
-            if path.exists() and not overwrite:
-                raise ValueError("同名策略已经存在，请改名后导入")
-            with TemporaryDirectory(dir=self.plugins) as tmp:
-                candidate = Path(tmp) / filename
-                await asyncio.to_thread(validate, candidate)
-                # Publish atomically only after validation, without overwriting another import.
-                if overwrite:
-                    os.replace(candidate, path)
-                else:
-                    os.link(candidate, path)
-            self.mark("strategies")
-            return path.stem
-
-    async def delete_strategy(self, name):
-        if not isinstance(name, str):
-            raise ValueError("无效的策略名称")
-        if name in BUILTIN_STRATEGIES:
-            raise ValueError("内置策略不可删除")
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}", name):
-            raise ValueError("无效的策略名称")
-        path = self.plugins / f"{name}.py"
-        if path.parent.resolve() != self.plugins.resolve():
-            raise ValueError("策略路径超出允许范围")
-        if not path.is_file():
-            raise ValueError("找不到该自定义策略")
-        for symbol in self.jobs.tasks:
-            job = self.jobs.state.get("train:" + symbol, {})
-            if job.get("strategy") == name:
-                raise ValueError(f"策略 {name} 正在用于 {symbol} 的训练任务，请先停止训练")
-        path.unlink()
-        self.mark("strategies")
-
     def _model_dir(self, version):
         if (
             not isinstance(version, str)
@@ -383,10 +323,6 @@ class Desktop:
     async def delete_model(self, symbol, version):
         async with self.model_lock:
             target = self._model_dir(version)
-            for task_symbol in self.jobs.tasks:
-                job = self.jobs.state.get("train:" + task_symbol, {})
-                if job.get("version") == version:
-                    raise ValueError("该版本正在训练中，无法删除")
             self.store.delete_model(symbol, version, now_ms())
             if target.is_dir():
                 shutil.rmtree(target, ignore_errors=True)
@@ -430,10 +366,6 @@ class Desktop:
                 symbol = info["symbol"]
                 strategy = info["strategy"]
                 target = self._model_dir(version)
-                for task_symbol in self.jobs.tasks:
-                    job = self.jobs.state.get("train:" + task_symbol, {})
-                    if job.get("version") == version:
-                        raise ValueError("该版本正在训练中，无法覆盖")
                 existing_record = self.store.get_model_by_version(version)
                 if existing_record is not None or target.exists():
                     if not overwrite:
@@ -531,7 +463,7 @@ class Desktop:
             "trendRule": self.trend_rule,
         }
         patch = {k: v for k, v in values.items() if initial or k in fields}
-        for name, entries in (("data", self.data), ("jobs", self.jobs.state)):
+        for name, entries in (("data", self.data), ("jobs", {})):
             if initial or name in fields:
                 # Progress callbacks mutate these flat dictionaries in place.
                 old = self.sent_maps.get(name, {})
@@ -559,8 +491,8 @@ class Desktop:
         if initial or "models" in fields:
             patch["models"] = self.store.models(now)
             self.has_pending = self.store.has_future_activation(now)
-        if initial or "strategies" in fields:
-            patch["strategies"] = self.strategies()
+        if initial:
+            patch["strategies"] = list(BUILTIN_STRATEGIES)
             patch["builtinStrategies"] = list(BUILTIN_STRATEGIES)
         if "signals" in fields:
             patch["signals"] = self.store.live_signals(now, self.tier, self.watched)
@@ -729,20 +661,7 @@ class Desktop:
             merged[bar["time"]] = bar
         return [merged[ts] for ts in sorted(merged)][-page_limit:]
 
-    def research_service(self):
-        if not hasattr(self, "research"):
-            from .research.service import Research
-            self.research = Research(self)
-        return self.research
-
     async def handle(self, method, params):
-        if method == "agent_request":
-            return await self.research_service().agent_request(params)
-        if method == "research":
-            action = params.get("action")
-            if not isinstance(action, str):
-                raise ValueError("缺少研究动作")
-            return await self.research_service().handle(action, {k: v for k, v in params.items() if k != "action"})
         # SQLite writes and other short mutations never yield. Only sync controls
         # on the same symbol need serialization with one another.
         if method in ("sync", "pause_sync", "resume_sync", "delete_data"):
@@ -751,19 +670,6 @@ class Desktop:
                 for symbol in sorted(symbols):
                     await locks.enter_async_context(self.sync_locks.setdefault(symbol, asyncio.Lock()))
                 return await self._handle(method, params)
-        if method == "strategy_meta":
-            strategy = str(params.get("strategy") or "").strip()
-            if strategy not in self.strategies():
-                raise ValueError("策略不存在")
-            strategy_ref = (
-                strategy
-                if strategy in BUILTIN_STRATEGIES
-                else str(self.plugins / (strategy + ".py"))
-            )
-            async with self.query_slots:
-                from .strategies.loader import strategy_meta
-
-                return await asyncio.to_thread(strategy_meta, strategy_ref, display_name=strategy)
         if method in ("signal_page", "model_report", "model_metrics"):
             readers = {
                 "signal_page": self.store.signal_page,
@@ -785,19 +691,10 @@ class Desktop:
             return
         if method == "threshold":
             if params["value"] not in TIERS:
-                raise ValueError("请选择已验证的档位")
+                raise ValueError("请选择有效的提醒门槛档位")
             self.store.schedule_threshold(now_ms(), int(params["value"]))
             self.tier = int(params["value"])
             self.mark("threshold", "signals")
-            return
-        if method == "import_strategy":
-            return await self.import_strategy(
-                params["filename"],
-                params["source"],
-                bool(params.get("overwrite", False)),
-            )
-        if method == "delete_strategy":
-            await self.delete_strategy(params["name"])
             return
         if method == "delete_model":
             await self.delete_model(params["symbol"], params["version"])
@@ -826,6 +723,8 @@ class Desktop:
             for symbol in symbols:
                 self.schedule(symbol)
             return
+        if method not in ("add", "candles", "remove", "pause_sync", "resume_sync", "delete_data", "activate"):
+            raise ValueError("未知指令")
         symbol = params["symbol"]
         if method == "add":
             if symbol not in self.markets or symbol in self.watched:
@@ -868,10 +767,9 @@ class Desktop:
         elif method == "resume_sync":
             self.schedule(symbol)
         elif method == "delete_data":
-            if symbol in self.downloads or symbol in self.jobs.tasks:
-                raise ValueError("请先暂停同步并等待训练完成")
+            if symbol in self.downloads:
+                raise ValueError("请先暂停同步后再删除本地数据")
             self.history.delete(symbol)
-            self.jobs.discard(symbol, quiet=True)
             self.restoring.discard(symbol)
             self.data.pop(symbol, None)
             self.trends.pop(symbol, None)
@@ -886,61 +784,6 @@ class Desktop:
                 self.preview_before_locks.pop(key, None)
             self.mark("trends", "data")
             self.store.put("data", self.data)
-        elif method == "train":
-            days = validate_history_days(params.get("history_days", DEFAULT_HISTORY_DAYS))
-            if not self.data.get(symbol, {}).get("count"):
-                raise ValueError("请先同步连续的 15 分钟历史数据")
-            if self.data[symbol]["gaps"]:
-                selected = training_history(await asyncio.to_thread(self.history.read, symbol), days)
-                if selected.empty or coverage(selected)["gaps"]:
-                    raise ValueError("所选训练区间存在行情缺口，请先补齐 15 分钟数据")
-            if params["strategy"] not in self.strategies():
-                raise ValueError("策略不存在")
-            raw_options = params.get("options")
-            resolved_cfg = None
-            if raw_options is not None:
-                from .ml.training import build_desktop_training_config
-
-                strategy_ref = (
-                    params["strategy"]
-                    if params["strategy"] in BUILTIN_STRATEGIES
-                    else str(self.plugins / (params["strategy"] + ".py"))
-                )
-                resolved_cfg = await asyncio.to_thread(
-                    build_desktop_training_config,
-                    strategy_ref,
-                    int(params["trials"]),
-                    int(params["threads"]),
-                    history_days=days,
-                    options=raw_options,
-                )
-                resolved_cfg["strategy"] = params["strategy"]
-            self.jobs.start(
-                symbol,
-                params["strategy"],
-                int(params["trials"]),
-                int(params["threads"]),
-                history_days=days,
-                config=resolved_cfg,
-            )
-        elif method == "pause_train":
-            self.jobs.pause(symbol, True)
-        elif method == "resume_train":
-            if symbol in self.jobs.tasks:
-                self.jobs.pause(symbol, False)
-            elif symbol in self.jobs.interrupted:
-                if not self.data.get(symbol, {}).get("count"):
-                    raise ValueError("请先同步连续的 15 分钟历史数据")
-                raw_threads = params.get("threads")
-                self.jobs.resume_interrupted(
-                    symbol, threads=int(raw_threads) if raw_threads is not None else None
-                )
-            else:
-                raise ValueError("找不到训练任务")
-        elif method == "discard_train":
-            self.jobs.discard(symbol)
-        elif method == "cancel_train":
-            await self.jobs.cancel(symbol, discard=bool(params.get("discard", False)))
         elif method == "activate":
             async with self.model_lock:
                 version = str(params["version"])
@@ -952,6 +795,13 @@ class Desktop:
                 manifest = await asyncio.to_thread(validate_model_inference, target)
                 if manifest.get("symbol") != symbol or manifest.get("model_version") != version:
                     raise ValueError("模型目录与数据库中的版本或合约不一致")
+                sides = manifest.get("sides") or {}
+                has_trained = any(
+                    isinstance(meta, dict) and meta.get("status") == "trained"
+                    for meta in sides.values()
+                )
+                if not has_trained:
+                    raise ValueError("该版本没有已训练的可推理方向，无法启用")
                 self.store.activate(symbol, version, now_ms())
             self.mark("models", "signals")
         else:
@@ -959,9 +809,7 @@ class Desktop:
 
     async def close(self):
         self._started = False
-        if hasattr(self, "research"):
-            await self.research.jobs.close()
-        tasks = [*self.background, *self.downloads.values(), *self.jobs.tasks.values()]
+        tasks = [*self.background, *self.downloads.values()]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

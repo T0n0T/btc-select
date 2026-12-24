@@ -62,6 +62,7 @@ test -s "$app/examples/agent-experiment.json"
 # Guard against local-only research archives leaking into the package.
 test ! -e "$app/docs/research"
 test ! -e "$app/engine/btc_select_studies"
+test ! -e "$app/engine/btc_select/research"
 cat > "$stage/usr/share/applications/io.btcselect.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
@@ -92,7 +93,7 @@ Description: Local OKX USDT perpetual market monitor and CPU research tools
 EOF
 (
   cd "$app/engine"
-  PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 .venv/bin/python -c 'from btc_select import app; from btc_select.ml import training; from btc_select.strategies import loader as strategy; print("Freqtrade", training.FREQTRADE_VERSION)'
+  PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 .venv/bin/python -c 'from btc_select import app, cli; from btc_select.ml import training; from btc_select.strategies import loader as strategy; print("Freqtrade", training.FREQTRADE_VERSION)'
 )
 (
   cd "$app"

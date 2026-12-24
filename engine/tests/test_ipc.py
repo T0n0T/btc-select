@@ -46,8 +46,6 @@ async def test_blocked_chart_allows_quotes_controls_and_errors(tmp_path, monkeyp
         return read(symbol)
 
     monkeypatch.setattr(app.history, "read", blocked)
-    app.jobs.tasks["BTC"] = asyncio.create_task(asyncio.sleep(10))
-    app.jobs.state["train:BTC"] = dict(status="running", progress=0)
     server = asyncio.create_task(serve_commands(app, pipes, pipes))
     try:
         assert (await pipes.receive())["event"] == "initial"
@@ -59,10 +57,10 @@ async def test_blocked_chart_allows_quotes_controls_and_errors(tmp_path, monkeyp
         assert event["event"] == "patch"
         assert list(event["data"]) == ["quotes"]
         assert event["data"]["quotes"]["BTC"]["price"] == 199
-        pipes.send(2, "pause_train", symbol="BTC")
-        assert (await pipes.receive())["data"]["jobs"]["train:BTC"]["status"] == "paused"
+        pipes.send(2, "threshold", value=60)
+        assert (await pipes.receive())["data"]["threshold"] == 60
         assert await pipes.receive() == {"id": 2, "result": None}
-        pipes.send(3, "pause_train", symbol="ETH")
+        pipes.send(3, "unknown_action", symbol="ETH")
         error = await pipes.receive()
         assert error["id"] == 3 and error["error"]
         release.set()
@@ -95,7 +93,8 @@ async def test_lightweight_push_no_quote_sql_and_gated_live_signal(tmp_path, mon
             app.store.add_model(symbol, "Baseline", symbol, bar - 1, report)
             app.store.activate(symbol, symbol, bar - 1)
             side = "B" if symbol == "BTC" else "S"
-            alerts = [(symbol, bar - i * STEP_MS, side, 0.9, 1, 123, symbol, 10) for i in range(400)]
+            prob = 0.72 if symbol == "BTC" else 0.60
+            alerts = [(symbol, bar - i * STEP_MS, side, prob, 1, 123, symbol, 10) for i in range(400)]
             app.store.commit_bars(symbol, dict(time=bar, trend="down", sent=True), alerts, [])
         initial = app.changes(initial=True)
         assert len(initial["models"]) == 2
@@ -173,23 +172,25 @@ async def test_history_paged_filters_counts_and_ties(tmp_path):
 async def test_invalid_import_never_becomes_available(tmp_path, monkeypatch):
     app = Desktop(tmp_path)
     entered, release = threading.Event(), threading.Event()
+    bad_zip = tmp_path / "broken.btcmodel.zip"
+    bad_zip.write_bytes(b"not a zip")
 
-    def validate(path):
+    def reject_import(source_path, temp_dir):
         entered.set()
         assert release.wait(8)
-        raise ValueError("invalid")
+        raise ValueError("invalid package")
 
-    monkeypatch.setattr("btc_select.strategies.loader.validate_strategy", validate)
-    task = asyncio.create_task(app.handle("import_strategy", dict(source="", filename="Demo.py")))
+    monkeypatch.setattr("btc_select.app.prepare_model_package_import", reject_import)
+    task = asyncio.create_task(app.handle("import_model", dict(path=str(bad_zip))))
     try:
         assert await asyncio.to_thread(entered.wait, 2)
-        assert app.strategies() == list(BUILTIN_STRATEGIES)
+        assert app.store.models(0) == []
         await asyncio.wait_for(app.handle("threshold", dict(value=60)), 2)
         assert app.changes()["threshold"] == 60
         release.set()
-        with pytest.raises(ValueError, match="invalid"):
+        with pytest.raises(ValueError, match="invalid package"):
             await task
-        assert app.strategies() == list(BUILTIN_STRATEGIES)
+        assert app.store.models(0) == []
     finally:
         release.set()
         await app.close()

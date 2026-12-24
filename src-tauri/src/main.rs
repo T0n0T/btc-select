@@ -477,15 +477,7 @@ async fn request(
         logger::warn("ipc", format!("{method} failed: {error}"));
     } else if matches!(
         method.as_str(),
-        "train"
-            | "cancel_train"
-            | "import_model"
-            | "export_model"
-            | "delete_model"
-            | "activate"
-            | "deactivate"
-            | "import_strategy"
-            | "delete_strategy"
+        "import_model" | "export_model" | "delete_model" | "activate" | "deactivate"
     ) {
         logger::info("ipc", format!("{method} succeeded"));
     }
@@ -649,7 +641,6 @@ fn main() {
                 ControlConfig::default(),
                 &data,
                 Arc::new(IndicatorDispatcher {
-                    engine: engine.clone(),
                     bridge: indicator_bridge.clone(),
                 }),
                 move || status_engine.status(),

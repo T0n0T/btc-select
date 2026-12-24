@@ -8,7 +8,7 @@ import pandas as pd
 
 from .. import BUILTIN_STRATEGIES
 from .candles import STEP_MS
-from ..ml.signals import LABEL_VERSION, alert_eligibility, alert_thresholds, first_alerts, with_labels
+from ..ml.signals import LABEL_VERSION, alert_eligibility, first_alerts, with_labels
 
 
 def close_times(frame):
@@ -56,11 +56,10 @@ def replay(frame, symbol, root: Path, timeline, thresholds, cursor, pending, now
             tier_times.reindex(dates.to_numpy(), method="ffill").to_numpy(),
             index=chunk.index,
         )
-        metrics = json.loads(model["report"])["metrics"]
         sent = False
         for side, trend in strategy_alert_trends(strategy).items():
             used = cursor["trend"] == trend and cursor["sent"]
-            limits = alert_thresholds(metrics, tiers, side)
+            limits = tiers / 100.0
             winners = first_alerts(chunk, side, limits, used)
             for i in chunk.index[winners]:
                 t = int(times.at[i])
@@ -99,6 +98,23 @@ def replay(frame, symbol, root: Path, timeline, thresholds, cursor, pending, now
                 cfg_val = parsed.get("label_config")
                 if not isinstance(cfg_val, dict):
                     cfg_val = None
+                offline_label = (parsed.get("offline_b55") or {}).get("label")
+                if (
+                    cfg_val is None
+                    and isinstance(offline_label, dict)
+                    and {"tp_atr", "sl_atr", "horizon_hours"} <= offline_label.keys()
+                ):
+                    total_bps = float(offline_label.get("round_trip_cost", 0.0014)) * 10_000.0
+                    fee_bps = min(10.0, total_bps)
+                    slippage_bps = max(0.0, (total_bps - fee_bps) / 2.0)
+                    cfg_val = {
+                        "kind": "atr_barrier",
+                        "tp_atr": float(offline_label["tp_atr"]),
+                        "sl_atr": float(offline_label["sl_atr"]),
+                        "horizon_hours": int(offline_label["horizon_hours"]),
+                        "fee_bps": fee_bps,
+                        "slippage_bps": slippage_bps,
+                    }
                 label_by_version[model["version"]] = (mode_val, cfg_val)
             except (ValueError, TypeError):
                 label_by_version[model["version"]] = (LABEL_VERSION, None)

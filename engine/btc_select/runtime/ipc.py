@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 log = logging.getLogger("btc_select.runtime.ipc")
 
 
-READS = {"candles", "model_metrics", "model_report", "signal_page", "strategy_meta"}
+READS = {"candles", "model_metrics", "model_report", "signal_page"}
 MAX_REQUESTS = 32
 COALESCE_SECONDS = 0.15
 HEARTBEAT_SECONDS = 10
@@ -66,8 +66,7 @@ async def serve_commands(app, source, stream):
                 await publish()
                 raw = encode(reply)
         except Exception as exc:
-            if msg.get("method") != "agent_request":
-                log.warning("command %s failed: %s", msg.get("method"), exc)
+            log.warning("command %s failed: %s", msg.get("method"), exc)
             raw = encode({"id": key, "error": str(exc) or type(exc).__name__})
         await outgoing.put(raw)
 

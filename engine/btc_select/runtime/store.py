@@ -65,15 +65,8 @@ class Store:
                 (next_close(now), tier),
             )
 
-    def record_holdout_use(self, symbol, version, report):
-        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='holdout_usage'").fetchone():
-            from ..research.store import record_previous
-            record_previous(self.db, symbol, version, report)
-
-    def add_model(self, symbol, strategy, version, created, report, *, record_holdout=True):
+    def add_model(self, symbol, strategy, version, created, report):
         with self.db:
-            if record_holdout:
-                self.record_holdout_use(symbol, version, report)
             self.db.execute(
                 "INSERT INTO models VALUES (?,?,?,?,?)",
                 (
@@ -199,7 +192,6 @@ class Store:
         now,
     ):
         with self.db:
-            self.record_holdout_use(symbol, version, report)
             existing = self.db.execute(
                 "SELECT symbol FROM models WHERE version=?", (version,)
             ).fetchone()
@@ -249,14 +241,10 @@ class Store:
 
     def activate(self, symbol, version, now):
         model = self.db.execute(
-            "SELECT report FROM models WHERE symbol=? AND version=?", (symbol, version)
+            "SELECT 1 FROM models WHERE symbol=? AND version=?", (symbol, version)
         ).fetchone()
         if not model:
             raise ValueError("找不到该合约的模型版本")
-        metrics = json.loads(model[0])["metrics"]
-        tier = str(self.threshold())
-        if not any(side.get(tier, {}).get("passed") for side in metrics.values()):
-            raise ValueError(f"该版本在 {tier}% 档没有通过验收的方向")
         with self.db:
             self.db.execute(
                 "INSERT OR REPLACE INTO activations VALUES (?,?,?)",
@@ -331,11 +319,10 @@ class Store:
             )
 
     def live_signals(self, now, tier, watched):
-        # Limit report lookups to current-bar alerts. Even a cached alert must pass
-        # the selected tier and match the model active at display time.
+        # Limit report lookups to current-bar alerts matching the active model and threshold.
         rows = self.db.execute(
             """
-            SELECT s.* FROM signals s JOIN models m USING(symbol,version)
+            SELECT s.* FROM signals s
             WHERE s.time>? AND s.time<=? AND s.result='pending'
               AND s.probability * 100 + 1e-6 >= ?
               AND s.version <> ''
@@ -343,10 +330,9 @@ class Store:
                   SELECT version FROM activations WHERE symbol=s.symbol AND time<=?
                   ORDER BY time DESC LIMIT 1
               )
-              AND json_extract(m.report, '$.metrics.' || s.side || '.' || ? || '.passed') = 1
             ORDER BY s.symbol
             """,
-            (now - STEP_MS, now, tier, now, tier),
+            (now - STEP_MS, now, tier, now),
         )
         return [{**r, "offline": bool(r["offline"])} for r in rows if r["symbol"] in watched]
 

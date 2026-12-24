@@ -1,11 +1,9 @@
-//! Restricted local control endpoint for external agents.
+//! Restricted local control endpoint for desktop chart indicator commands.
 //!
-//! The listener only exists while at least one valid research grant under
-//! `<data>/research/grants/*.json` or the separate indicator grant at
+//! The listener only exists while the dedicated indicator grant at
 //! `<data>/indicator-agent/grant.json` is present. Requests are validated
 //! structurally and by method allow-list, scope, size/rate limits and grant
-//! token equality. Research methods are forwarded to the Python engine as
-//! `agent_request`; the indicator grant is limited to indicator methods.
+//! token equality before forwarding to the window indicator bridge.
 use crate::protocol::{self, codes, AgentRequest};
 use crate::runtime::{self, EndpointPaths};
 use serde_json::{json, Value};
@@ -40,17 +38,6 @@ where
 {
     fn dispatch(&self, method: String, params: Value) -> Result<Value, String> {
         self(method, params)
-    }
-}
-
-/// Bridges the control endpoint to the existing supervised Python `Engine`.
-pub struct EngineDispatcher {
-    pub engine: crate::engine::Engine,
-}
-
-impl Dispatcher for EngineDispatcher {
-    fn dispatch(&self, method: String, params: Value) -> Result<Value, String> {
-        tauri::async_runtime::block_on(self.engine.request(method, params))
     }
 }
 
@@ -125,7 +112,6 @@ impl ReadRateLimiter {
 
 struct ServerCore {
     data_dir: PathBuf,
-    grants_dir: PathBuf,
     indicator_grant_file: PathBuf,
     instance_id: String,
     config: ControlConfig,
@@ -166,7 +152,6 @@ impl ControlServer {
         runtime::ensure_runtime_dir(&paths, config.runtime_root.as_deref())?;
         let stop = Arc::new(AtomicBool::new(false));
         let core = Arc::new(ServerCore {
-            grants_dir: canonical.join("research").join("grants"),
             indicator_grant_file: runtime::indicator_grant_path(&canonical),
             data_dir: canonical,
             instance_id,
@@ -227,25 +212,10 @@ fn now_unix() -> u64 {
 fn grant_file_present(path: &Path) -> bool {
     fs::metadata(path)
         .is_ok_and(|meta| meta.is_file() && meta.len() <= protocol::MAX_GRANT_BYTES as u64)
-        && fs::read(path).is_ok_and(|bytes| protocol::parse_grant(&bytes).is_ok())
-}
-
-fn grants_present(grants_dir: &Path, indicator_grant_file: &Path) -> bool {
-    let Ok(entries) = fs::read_dir(grants_dir) else {
-        return grant_file_present(indicator_grant_file);
-    };
-    let research_present = entries.flatten().any(|entry| {
-        let path = entry.path();
-        path.extension().and_then(|value| value.to_str()) == Some("json")
-            && entry
-                .metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.len() <= protocol::MAX_GRANT_BYTES as u64)
-            && fs::read(&path).is_ok_and(|bytes| {
-                protocol::parse_grant(&bytes)
-                    .is_ok_and(|grant| grant.grant_id != protocol::INDICATOR_GRANT_ID)
-            })
-    });
-    research_present || grant_file_present(indicator_grant_file)
+        && fs::read(path).is_ok_and(|bytes| {
+            protocol::parse_grant(&bytes)
+                .is_ok_and(|grant| grant.grant_id == protocol::INDICATOR_GRANT_ID)
+        })
 }
 
 fn write_endpoint(paths: &EndpointPaths, core: &ServerCore, listening: bool) {
@@ -344,7 +314,7 @@ fn supervise(core: Arc<ServerCore>, paths: EndpointPaths, stop: Arc<AtomicBool>)
     let mut last_listening = false;
     let mut last_bind_error: Option<String> = None;
     while !stop.load(Ordering::SeqCst) {
-        let grants = grants_present(&core.grants_dir, &core.indicator_grant_file);
+        let grants = grant_file_present(&core.indicator_grant_file);
         if grants && listener.is_none() {
             match ActiveListener::bind(&paths, &core) {
                 Ok(active) => {
@@ -394,12 +364,11 @@ fn verify_grant(
             "本机授权不存在、已撤销或凭据不匹配".to_owned(),
         )
     };
-    let path = if grant_id == protocol::INDICATOR_GRANT_ID {
-        core.indicator_grant_file.clone()
-    } else {
-        core.grants_dir.join(format!("{grant_id}.json"))
-    };
-    let meta = fs::symlink_metadata(&path).map_err(|_| unauthorized())?;
+    if grant_id != protocol::INDICATOR_GRANT_ID {
+        return Err(unauthorized());
+    }
+    let path = &core.indicator_grant_file;
+    let meta = fs::symlink_metadata(path).map_err(|_| unauthorized())?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(unauthorized());
     }
@@ -413,7 +382,7 @@ fn verify_grant(
             return Err(unauthorized());
         }
     }
-    let bytes = fs::read(&path).map_err(|_| unauthorized())?;
+    let bytes = fs::read(path).map_err(|_| unauthorized())?;
     let grant = protocol::parse_grant(&bytes).map_err(|_| unauthorized())?;
     if grant.grant_id != grant_id || !protocol::constant_time_eq(&grant.token, token) {
         return Err(unauthorized());
@@ -1148,23 +1117,15 @@ mod tests {
             }
         }
 
-        fn grants_dir(&self) -> PathBuf {
-            self.data.join("research").join("grants")
-        }
-
-        fn write_grant(&self, grant_id: &str, token: &str, study_id: &str, data_dir: &str) {
+        fn write_indicator_grant(&self, token: &str, data_dir: &str) {
             let payload = json!({
-                "grant_id": grant_id,
+                "grant_id": protocol::INDICATOR_GRANT_ID,
                 "expires_at": u64::MAX,
                 "token": token,
-                "study_id": study_id,
+                "study_id": protocol::INDICATOR_STUDY_ID,
                 "data_dir": data_dir,
             });
-            let path = if grant_id == protocol::INDICATOR_GRANT_ID {
-                runtime::indicator_grant_path(&self.data)
-            } else {
-                self.grants_dir().join(format!("{grant_id}.json"))
-            };
+            let path = runtime::indicator_grant_path(&self.data);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, payload.to_string()).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1257,12 +1218,12 @@ mod tests {
     }
 
     #[test]
-    fn listener_closes_when_last_grant_expires() {
+    fn listener_closes_when_indicator_grant_expires() {
         let harness = Harness::new("expiry", |_| {}, ok_responder());
         let data = harness.data.to_string_lossy().into_owned();
-        harness.write_grant("grant_01", "secret", "study_1", &data);
+        harness.write_indicator_grant("secret", &data);
         harness.wait_listening(true);
-        let path = harness.grants_dir().join("grant_01.json");
+        let path = runtime::indicator_grant_path(&harness.data);
         let mut grant: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         grant["expires_at"] = json!(1);
         fs::write(&path, grant.to_string()).unwrap();
@@ -1273,12 +1234,7 @@ mod tests {
     fn indicator_grant_is_scoped_to_indicator_methods() {
         let harness = Harness::new("indicator-scope", |_| {}, ok_responder());
         let data = harness.data.to_string_lossy().into_owned();
-        harness.write_grant(
-            protocol::INDICATOR_GRANT_ID,
-            "indicator-secret",
-            protocol::INDICATOR_STUDY_ID,
-            &data,
-        );
+        harness.write_indicator_grant("indicator-secret", &data);
         harness.wait_listening(true);
 
         let ok = harness.request(
@@ -1290,19 +1246,18 @@ mod tests {
         assert_eq!(ok["ok"], true);
         assert_eq!(ok["result"]["forwarded_method"], "indicator.import");
 
-        let wrong_scope = harness.request(
+        let wrong_method = harness.request(
             protocol::INDICATOR_GRANT_ID,
             "indicator-secret",
             "capabilities",
             json!({}),
         );
-        assert_eq!(wrong_scope["ok"], false);
-        assert_eq!(wrong_scope["error"]["code"], codes::FORBIDDEN);
+        assert_eq!(wrong_method["ok"], false);
+        assert_eq!(wrong_method["error"]["code"], codes::FORBIDDEN);
 
-        harness.write_grant("grant_01", "secret", "study_1", &data);
-        let wrong_scope = harness.request("grant_01", "secret", "indicator.import", json!({}));
-        assert_eq!(wrong_scope["ok"], false);
-        assert_eq!(wrong_scope["error"]["code"], codes::FORBIDDEN);
+        let wrong_grant = harness.request("grant_01", "secret", "indicator.import", json!({}));
+        assert_eq!(wrong_grant["ok"], false);
+        assert_eq!(wrong_grant["error"]["code"], codes::UNAUTHORIZED);
 
         let calls = harness.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -1311,7 +1266,7 @@ mod tests {
     }
 
     #[test]
-    fn listener_tracks_grant_files_and_relays_agent_request() {
+    fn listener_tracks_grant_file_and_relays_indicator_request() {
         let harness = Harness::new("lifecycle", |_| {}, ok_responder());
         let endpoint_path = harness.paths.endpoint_file.clone();
         let endpoint_meta = fs::symlink_metadata(&endpoint_path).unwrap();
@@ -1320,7 +1275,7 @@ mod tests {
         assert!(!Path::new(&harness.paths.address).exists());
 
         let data = harness.data.to_string_lossy().into_owned();
-        harness.write_grant("grant_01", "secret", "study_1", &data);
+        harness.write_indicator_grant("secret", &data);
         harness.wait_listening(true);
 
         let discovery = harness.discovery().unwrap();
@@ -1339,33 +1294,38 @@ mod tests {
         assert_eq!(socket_meta.mode() & 0o077, 0);
         assert_eq!(socket_meta.uid(), runtime::current_uid());
 
-        let response = harness.request("grant_01", "secret", "capabilities", json!({}));
+        let response = harness.request(
+            protocol::INDICATOR_GRANT_ID,
+            "secret",
+            "indicator.list",
+            json!({}),
+        );
         assert_eq!(response["ok"], true);
         assert_eq!(response["protocol_version"], 1);
-        assert_eq!(response["result"]["forwarded_method"], "capabilities");
-        assert_eq!(response["result"]["grant_id"], "grant_01");
+        assert_eq!(response["result"]["forwarded_method"], "indicator.list");
+        assert_eq!(response["result"]["grant_id"], protocol::INDICATOR_GRANT_ID);
 
         let calls = harness.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "agent_request");
         let envelope = &calls[0].1;
         assert_eq!(envelope["protocol_version"], 1);
-        assert_eq!(envelope["grant_id"], "grant_01");
+        assert_eq!(envelope["grant_id"], protocol::INDICATOR_GRANT_ID);
         assert_eq!(envelope["token"], "secret");
-        assert_eq!(envelope["method"], "capabilities");
+        assert_eq!(envelope["method"], "indicator.list");
         assert_eq!(envelope["request_id"], response["request_id"]);
         assert_eq!(envelope["params"], json!({}));
         drop(calls);
 
-        fs::remove_file(harness.grants_dir().join("grant_01.json")).unwrap();
+        fs::remove_file(runtime::indicator_grant_path(&harness.data)).unwrap();
         harness.wait_listening(false);
         let line = format!(
             "{}\n",
             json!({
                 "protocol_version": 1,
-                "grant_id": "grant_01",
+                "grant_id": protocol::INDICATOR_GRANT_ID,
                 "token": "secret",
-                "method": "capabilities",
+                "method": "indicator.list",
                 "request_id": "req-after",
                 "params": {},
             })
@@ -1377,20 +1337,20 @@ mod tests {
     fn rejects_unlisted_methods_without_dispatch() {
         let harness = Harness::new("whitelist", |_| {}, ok_responder());
         let data = harness.data.to_string_lossy().into_owned();
-        harness.write_grant("grant_01", "secret", "study_1", &data);
+        harness.write_indicator_grant("secret", &data);
         harness.wait_listening(true);
 
-        let response = harness.request("grant_01", "secret", "model_enable", json!({}));
-        assert_eq!(response["ok"], false);
-        assert_eq!(response["error"]["code"], codes::FORBIDDEN);
         for forbidden in [
+            "capabilities",
+            "experiment.submit",
             "agent_request",
             "model_report",
             "delete_data",
             "model.activate",
             "study.create",
         ] {
-            let response = harness.request("grant_01", "secret", forbidden, json!({}));
+            let response =
+                harness.request(protocol::INDICATOR_GRANT_ID, "secret", forbidden, json!({}));
             assert_eq!(response["error"]["code"], codes::FORBIDDEN, "{forbidden}");
         }
         assert!(harness.calls.lock().unwrap().is_empty());
@@ -1400,12 +1360,17 @@ mod tests {
     fn rejects_bad_grants_tokens_scope_and_structure() {
         let harness = Harness::new("auth", |_| {}, ok_responder());
         let data = harness.data.to_string_lossy().into_owned();
-        harness.write_grant("grant_01", "secret", "study_1", &data);
+        harness.write_indicator_grant("secret", &data);
         harness.wait_listening(true);
 
-        let wrong_token = harness.request("grant_01", "other", "capabilities", json!({}));
+        let wrong_token = harness.request(
+            protocol::INDICATOR_GRANT_ID,
+            "other",
+            "indicator.list",
+            json!({}),
+        );
         assert_eq!(wrong_token["error"]["code"], codes::UNAUTHORIZED);
-        let missing_grant = harness.request("grant_missing", "secret", "capabilities", json!({}));
+        let missing_grant = harness.request("grant_missing", "secret", "indicator.list", json!({}));
         assert_eq!(missing_grant["error"]["code"], codes::UNAUTHORIZED);
         let malformed = harness.raw_request(b"not json\n").unwrap();
         assert_eq!(malformed["error"]["code"], codes::INVALID_REQUEST);
@@ -1414,9 +1379,9 @@ mod tests {
             .raw_request(
                 json!({
                     "protocol_version": 2,
-                    "grant_id": "grant_01",
+                    "grant_id": protocol::INDICATOR_GRANT_ID,
                     "token": "secret",
-                    "method": "capabilities",
+                    "method": "indicator.list",
                     "request_id": "v2",
                     "params": {},
                 })
@@ -1426,15 +1391,15 @@ mod tests {
             .unwrap();
         assert_eq!(bad_version["error"]["code"], codes::INVALID_REQUEST);
         assert_eq!(bad_version["request_id"], "v2");
-        let traversal = harness.request("../grant_01", "secret", "capabilities", json!({}));
+        let traversal = harness.request("../grant_01", "secret", "indicator.list", json!({}));
         assert_eq!(traversal["error"]["code"], codes::INVALID_REQUEST);
         let bad_params = harness
             .raw_request(
                 json!({
                     "protocol_version": 1,
-                    "grant_id": "grant_01",
+                    "grant_id": protocol::INDICATOR_GRANT_ID,
                     "token": "secret",
-                    "method": "experiment.list",
+                    "method": "indicator.list",
                     "request_id": "p1",
                     "params": {"limit": 0},
                 })
@@ -1447,9 +1412,9 @@ mod tests {
             .raw_request(
                 json!({
                     "protocol_version": 1,
-                    "grant_id": "grant_01",
+                    "grant_id": protocol::INDICATOR_GRANT_ID,
                     "token": "secret",
-                    "method": "experiment.list",
+                    "method": "indicator.list",
                     "request_id": "p2",
                     "params": {"limit": protocol::MAX_PAGE_LIMIT + 1},
                 })
@@ -1461,13 +1426,13 @@ mod tests {
 
         let other_data = harness.dir.0.join("other-data");
         fs::create_dir_all(&other_data).unwrap();
-        harness.write_grant(
-            "grant_02",
+        harness.write_indicator_grant("secret2", other_data.to_string_lossy().as_ref());
+        let wrong_scope = harness.request(
+            protocol::INDICATOR_GRANT_ID,
             "secret2",
-            "study_2",
-            other_data.to_string_lossy().as_ref(),
+            "indicator.list",
+            json!({}),
         );
-        let wrong_scope = harness.request("grant_02", "secret2", "capabilities", json!({}));
         assert_eq!(wrong_scope["error"]["code"], codes::UNAUTHORIZED);
         assert!(harness.calls.lock().unwrap().is_empty());
     }
@@ -1484,16 +1449,21 @@ mod tests {
             ok_responder(),
         );
         let data = harness.data.to_string_lossy().into_owned();
-        harness.write_grant("grant_01", "secret", "study_1", &data);
+        harness.write_indicator_grant("secret", &data);
         harness.wait_listening(true);
 
-        let first = harness.request("grant_01", "secret", "capabilities", json!({}));
+        let first = harness.request(
+            protocol::INDICATOR_GRANT_ID,
+            "secret",
+            "indicator.list",
+            json!({}),
+        );
         assert_eq!(first["ok"], true);
         let second = harness.request(
-            "grant_01",
+            protocol::INDICATOR_GRANT_ID,
             "secret",
-            "study.get",
-            json!({"study_id": "study_1"}),
+            "indicator.list",
+            json!({}),
         );
         assert_eq!(second["error"]["code"], codes::RATE_LIMITED);
 
@@ -1501,9 +1471,9 @@ mod tests {
             "{}\n",
             json!({
                 "protocol_version": 1,
-                "grant_id": "grant_01",
+                "grant_id": protocol::INDICATOR_GRANT_ID,
                 "token": "secret",
-                "method": "experiment.submit",
+                "method": "indicator.import",
                 "request_id": "big",
                 "params": {"blob": "x".repeat(1000)},
             })
@@ -1525,7 +1495,7 @@ mod tests {
                     "protocol_version": 1,
                     "request_id": envelope["request_id"],
                     "ok": false,
-                    "error": {"code": "quota_exceeded", "message": "研究额度已用尽"}
+                    "error": {"code": "not_found", "message": "未找到指标"}
                 })),
                 1 => Err("请求过多，请稍后重试".into()),
                 2 => Err("请求超时，请检查当前状态".into()),
@@ -1539,33 +1509,53 @@ mod tests {
             },
         );
         let data = harness.data.to_string_lossy().into_owned();
-        harness.write_grant("grant_01", "secret", "study_1", &data);
+        harness.write_indicator_grant("secret", &data);
         harness.wait_listening(true);
 
         let business = harness.request(
-            "grant_01",
+            protocol::INDICATOR_GRANT_ID,
             "secret",
-            "experiment.report",
-            json!({"run_id": "run_1"}),
+            "indicator.activate",
+            json!({"selector": "demo"}),
         );
         assert_eq!(business["ok"], false);
-        assert_eq!(business["error"]["code"], "quota_exceeded");
-        assert_eq!(business["error"]["message"], "研究额度已用尽");
+        assert_eq!(business["error"]["code"], "not_found");
+        assert_eq!(business["error"]["message"], "未找到指标");
 
         mode.store(1, Ordering::SeqCst);
-        let queue = harness.request("grant_01", "secret", "experiment.submit", json!({}));
+        let queue = harness.request(
+            protocol::INDICATOR_GRANT_ID,
+            "secret",
+            "indicator.list",
+            json!({}),
+        );
         assert_eq!(queue["error"]["code"], codes::QUEUE_FULL);
 
         mode.store(2, Ordering::SeqCst);
-        let timeout = harness.request("grant_01", "secret", "experiment.submit", json!({}));
+        let timeout = harness.request(
+            protocol::INDICATOR_GRANT_ID,
+            "secret",
+            "indicator.list",
+            json!({}),
+        );
         assert_eq!(timeout["error"]["code"], codes::TIMEOUT);
 
         mode.store(3, Ordering::SeqCst);
-        let unavailable = harness.request("grant_01", "secret", "experiment.submit", json!({}));
+        let unavailable = harness.request(
+            protocol::INDICATOR_GRANT_ID,
+            "secret",
+            "indicator.list",
+            json!({}),
+        );
         assert_eq!(unavailable["error"]["code"], codes::ENGINE_UNAVAILABLE);
 
         mode.store(4, Ordering::SeqCst);
-        let invalid = harness.request("grant_01", "secret", "experiment.submit", json!({}));
+        let invalid = harness.request(
+            protocol::INDICATOR_GRANT_ID,
+            "secret",
+            "indicator.list",
+            json!({}),
+        );
         assert_eq!(invalid["error"]["code"], codes::ENGINE_UNAVAILABLE);
     }
 
@@ -1587,13 +1577,14 @@ mod tests {
 
         let dispatcher: Arc<dyn Dispatcher> = Arc::new(ok_responder());
         let mut server = ControlServer::start(config, &data, dispatcher, || "running").unwrap();
-        fs::create_dir_all(data.join("research").join("grants")).unwrap();
+        let grant_path = runtime::indicator_grant_path(&data);
+        fs::create_dir_all(grant_path.parent().unwrap()).unwrap();
         fs::write(
-            data.join("research/grants/grant_01.json"),
+            &grant_path,
             json!({
-                "grant_id": "grant_01",
+                "grant_id": protocol::INDICATOR_GRANT_ID,
                 "token": "secret",
-                "study_id": "study_1",
+                "study_id": protocol::INDICATOR_STUDY_ID,
                 "data_dir": data.to_string_lossy(),
                 "expires_at": u64::MAX,
             })

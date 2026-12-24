@@ -45,7 +45,7 @@ def verify_engine(engine: Path) -> None:
         [
             str(python),
             "-c",
-            "import ccxt.pro, czsc, talib, xgboost; from btc_select import app; from btc_select.ml import training; from btc_select.strategies import loader as strategy",
+            "import ccxt.pro, czsc, talib, xgboost; from btc_select import app, cli; from btc_select.ml import training; from btc_select.strategies import loader as strategy",
         ],
         cwd=engine,
         env=environment,
@@ -142,7 +142,7 @@ def error_code(document: object) -> str:
     fail(f"CLI 错误缺少可读错误码: {document!r}")
 
 
-def verify_cli(ctl: Path) -> None:
+def verify_cli(ctl: Path, engine: Path) -> None:
     if not ctl.is_file():
         fail(f"未找到 CLI 可执行程序: {ctl}")
     with tempfile.TemporaryDirectory(prefix="btc-ctl-smoke-") as temporary:
@@ -152,13 +152,42 @@ def verify_cli(ctl: Path) -> None:
         help_text = help_result.stdout + help_result.stderr
         if help_result.returncode != 0:
             fail(f"CLI --help 失败，退出码 {help_result.returncode}: {help_result.stderr.strip()}")
-        if not help_text.strip() or "btc-select-ctl" not in help_text.lower():
+        lowered_help = help_text.lower()
+        if not help_text.strip() or "btc-select-ctl" not in lowered_help:
             fail(f"CLI --help 输出不完整: {help_text[:200]!r}")
+        if "model" not in lowered_help or "indicator" not in lowered_help:
+            fail(f"CLI --help 未列出 model/indicator 命令: {help_text[:200]!r}")
+
+        model_environment = isolated_environment(root / "model")
+        model_environment["BTC_SELECT_ENGINE"] = str(engine)
+        listed = run_cli(
+            ctl,
+            ["model", "strategies", "--json"],
+            model_environment,
+            timeout=120,
+        )
+        if listed.returncode != 0:
+            fail(f"CLI model strategies --json 失败，退出码 {listed.returncode}: {listed.stderr.strip()}")
+        listed_output = listed.stdout.strip()
+        if not listed_output:
+            fail(f"model strategies 未在标准输出给出 JSON，标准错误: {listed.stderr.strip()}")
+        try:
+            listed_document = json.loads(listed_output)
+        except json.JSONDecodeError as error:
+            fail(f"model strategies 输出不是可解析 JSON: {error}; stdout={listed_output[:200]!r}")
+        if not isinstance(listed_document, dict) or listed_document.get("ok") is not True:
+            fail(f"model strategies 未返回成功信封: {listed_document!r}")
+        result = listed_document.get("result")
+        if not isinstance(result, dict):
+            fail(f"model strategies 缺少结果对象: {listed_document!r}")
+        builtin = result.get("builtin_strategies")
+        if not isinstance(builtin, list) or not builtin or "Baseline" not in builtin:
+            fail(f"model strategies 未返回内置策略列表: {result!r}")
 
         denied_environment = isolated_environment(root / "unauthorized")
-        denied = run_cli(ctl, ["capabilities", "--json"], denied_environment)
+        denied = run_cli(ctl, ["indicator", "list", "--json"], denied_environment)
         if denied.returncode == 0:
-            fail("未授权环境下 capabilities --json 不应成功")
+            fail("未授权环境下 indicator list --json 不应成功")
         output = denied.stdout.strip()
         if not output:
             fail(f"无权限错误未在标准输出给出 JSON，标准错误: {denied.stderr.strip()}")
@@ -167,7 +196,7 @@ def verify_cli(ctl: Path) -> None:
         except json.JSONDecodeError as error:
             fail(f"无权限错误不是可解析 JSON: {error}; stdout={output[:200]!r}")
         code = error_code(document)
-    print(f"包内 CLI --help 与未授权机器可读错误通过（{code}）")
+    print(f"包内 CLI --help、model strategies 与未授权 indicator 错误通过（{code}）")
 
 
 def verify_packaged_files(engine: Path, doc_root: Path) -> None:
@@ -184,6 +213,8 @@ def verify_packaged_files(engine: Path, doc_root: Path) -> None:
         fail(f"安装包不应包含本地研究归档目录: {doc_root / 'docs' / 'research'}")
     if (engine / "btc_select_studies").exists():
         fail(f"安装包不应包含离线研究模块: {engine / 'btc_select_studies'}")
+    if (engine / "btc_select" / "research").exists():
+        fail(f"安装包不应包含已移除的桌面研究模块: {engine / 'btc_select' / 'research'}")
     print("包内操作说明、README 与 Agent 示例配置存在")
 
 
@@ -191,7 +222,16 @@ def markdown_files(doc_root: Path) -> list[Path]:
     files = [doc_root / "README.md"]
     docs = doc_root / "docs"
     if docs.is_dir():
-        files.extend(sorted(docs.rglob("*.md")))
+        for path in sorted(docs.rglob("*.md")):
+            relative = path.relative_to(doc_root)
+            if (
+                len(relative.parts) >= 3
+                and relative.parts[0] == "docs"
+                and relative.parts[1] == "research"
+            ):
+                # Local gitignored research archives are never shipped.
+                continue
+            files.append(path)
     return [path for path in files if path.is_file()]
 
 
@@ -286,7 +326,7 @@ def main() -> None:
         fail("未找到 btc-select-ctl，请通过 --ctl 指定")
     verify_packaged_files(engine, doc_root)
     verify_engine(engine)
-    verify_cli(ctl)
+    verify_cli(ctl, engine)
     verify_doc_links(doc_root)
 
 

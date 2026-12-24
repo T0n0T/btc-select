@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from btc_select.app import Desktop
+from btc_select.cli import run_cli
 from btc_select.ml.experiment_config import (
     WAVE_DEFAULT_XGB_PARAMS,
     WAVE_XGB_SEARCH_RANGES,
@@ -376,8 +375,7 @@ def test_optuna_automated_early_stop_on_space_exhaustion(tmp_path, monkeypatch):
     assert report["selection"]["optuna_trials_completed"] <= 2
 
 
-@pytest.mark.asyncio
-async def test_desktop_strategy_meta_and_train_with_options(tmp_path):
+def test_cli_strategy_meta_and_train_with_options(tmp_path):
     meta = strategy_meta("Macd4hDeepReversal")
     assert meta["strategy"] == "Macd4hDeepReversal"
     assert meta["acceptance_mode"] == "wave"
@@ -385,56 +383,61 @@ async def test_desktop_strategy_meta_and_train_with_options(tmp_path):
     assert any(item["is_czsc"] for item in meta["features"])
     assert any(not item["is_czsc"] for item in meta["features"])
 
-    app = Desktop(tmp_path)
-    try:
-        ipc_meta = await app.handle("strategy_meta", {"strategy": "Macd4hDeepReversal"})
-        assert ipc_meta["label_version"] == WAVE_LABEL_VERSION
-        assert len(ipc_meta["features"]) == len(meta["features"])
+    code, cli_payload = run_cli(["strategies", "--strategy", "Macd4hDeepReversal", "--json"])
+    assert code == 0
+    cli_meta = cli_payload["result"]
+    assert cli_meta["label_version"] == WAVE_LABEL_VERSION
+    assert len(cli_meta["features"]) == len(meta["features"])
 
-        df = pd.DataFrame(
-            {
-                "date": pd.date_range("2026-01-01", periods=120, tz="UTC", freq="15min"),
-                "open": 100.0,
-                "close": 100.0,
-                "high": 105.0,
-                "low": 99.0,
-                "volume": 1.0,
-            }
-        )
-        path = app.history._feather_path("BTC")
-        path.parent.mkdir(parents=True)
-        df.to_feather(path)
-        app.data["BTC"] = {"count": 120, "status": "synced", "progress": 100, "gaps": 0}
-
-        await app.handle(
-            "train",
-            {
-                "symbol": "BTC",
-                "strategy": "Baseline",
-                "trials": 1,
-                "threads": 1,
-                "history_days": "full",
-                "options": {
-                    "label": {
-                        "kind": "atr_barrier",
-                        "tp_atr": 3.0,
-                        "sl_atr": 1.5,
-                        "horizon_hours": 48,
-                        "fee_bps": 10.0,
-                        "slippage_bps": 2.0,
-                    },
-                    "features": {"czsc": "auto", "ablation": "auto"},
-                },
+    df = pd.DataFrame(
+        {
+            "date": pd.date_range("2026-01-01", periods=120, tz="UTC", freq="15min"),
+            "open": 100.0,
+            "close": 100.0,
+            "high": 105.0,
+            "low": 99.0,
+            "volume": 1.0,
+        }
+    )
+    input_path = tmp_path / "BTC_USDT_USDT-15m-futures.feather"
+    df.to_feather(input_path)
+    cfg = build_desktop_training_config(
+        "Baseline",
+        trials=1,
+        threads=1,
+        history_days="full",
+        options={
+            "label": {
+                "kind": "atr_barrier",
+                "tp_atr": 3.0,
+                "sl_atr": 1.5,
+                "horizon_hours": 48,
+                "fee_bps": 10.0,
+                "slippage_bps": 2.0,
             },
-        )
-        async with asyncio.timeout(20):
-            while app.jobs.state.get("train:BTC", {}).get("status") not in ("done", "error"):
-                await asyncio.sleep(0.05)
-        job = app.jobs.state["train:BTC"]
-        assert job["status"] == "done"
-        report = json.loads((tmp_path / "models" / job["version"] / "report.json").read_text())
-        assert report["label_config"]["tp_atr"] == 3.0
-        assert report["label_config"]["slippage_bps"] == 2.0
-        assert report["config"]["features"]["ablation"] == "auto"
-    finally:
-        await app.close()
+            "features": {"czsc": "auto", "ablation": "auto"},
+        },
+    )
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    out_dir = tmp_path / "model_out"
+
+    code, _ = run_cli(
+        [
+            "train",
+            "--symbol",
+            "BTC",
+            "--input",
+            str(input_path),
+            "--config",
+            str(cfg_path),
+            "--output",
+            str(out_dir),
+            "--json",
+        ]
+    )
+    assert code == 0
+    report = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert report["label_config"]["tp_atr"] == 3.0
+    assert report["label_config"]["slippage_bps"] == 2.0
+    assert report["config"]["features"]["ablation"] == "auto"

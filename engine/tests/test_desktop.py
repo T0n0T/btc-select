@@ -10,7 +10,6 @@ import zipfile
 from pathlib import Path
 
 import pandas as pd
-import psutil
 import pytest
 
 from btc_select import BUILTIN_STRATEGIES
@@ -58,8 +57,6 @@ def test_replay_activation_thresholds_and_frozen_outcomes(tmp_path, monkeypatch)
     assert next(m for m in store.models(ts[0]) if m["version"] == "v1")["active"]
     store.activate("BTC", "v2", ts[1])
     store.schedule_threshold(ts[4], 80)
-    with pytest.raises(ValueError):
-        store.activate("BTC", "v1", ts[5])
     store.schedule_threshold(ts[6], 70)
     calls = []
 
@@ -70,10 +67,11 @@ def test_replay_activation_thresholds_and_frozen_outcomes(tmp_path, monkeypatch)
             enter_long=1,
             enter_short=1,
             prob_B=0.99,
-            prob_S=0.98,
+            prob_S=float("nan"),
             atr_4h=4.0 if path.name == "v1" else 10.0,
         )
         result.loc[0, "prob_B"] = 0.65
+        result.loc[result.index.isin([5, 6]), "prob_B"] = 0.75
         result.loc[result.index.isin([4, 9]), "trend"] = "up"
         result.loc[result.index >= 10, "trend"] = "flat"
         return result
@@ -113,6 +111,54 @@ def test_replay_activation_thresholds_and_frozen_outcomes(tmp_path, monkeypatch)
     store.db.close()
 
 
+def test_replay_and_live_signals_fire_without_acceptance_gate(tmp_path, monkeypatch):
+    """Any trained side with finite probability >= tier fires, regardless of sealed acceptance metrics."""
+    store = Store(tmp_path)
+    df = history()
+    ts = close_times(df).tolist()
+    unverified_report = {
+        "metrics": {side: {str(t): metric(0, 0, t) for t in TIERS} for side in ["B", "S"]},
+        "sides": {
+            "B": {"status": "trained"},
+            "S": {"status": "trained"},
+        },
+    }
+    store.add_model("BTC", "Baseline", "v-unverified", ts[0] - 1, unverified_report)
+    store.activate("BTC", "v-unverified", ts[0] - 1)
+
+    def score(frame, symbol, strategy, path):
+        out = frame.assign(
+            trend="up",
+            enter_long=0,
+            enter_short=1,
+            prob_B=float("nan"),
+            prob_S=0.82,
+            atr_4h=4.0,
+        )
+        return out
+
+    monkeypatch.setattr("btc_select.ml.training.predict", score)
+    result = replay(
+        df,
+        "BTC",
+        tmp_path,
+        store.timeline("BTC"),
+        store.thresholds(),
+        store.cursor("BTC"),
+        store.pending("BTC"),
+        ts[2],
+        False,
+    )
+    store.commit_bars("BTC", *result)
+    items = store.signal_page()["items"]
+    assert len(items) == 1
+    assert items[0]["side"] == "S"
+    assert items[0]["version"] == "v-unverified"
+    live = store.live_signals(ts[0], 70, ["BTC"])
+    assert len(live) == 1 and live[0]["symbol"] == "BTC" and live[0]["side"] == "S"
+    store.db.close()
+
+
 @pytest.mark.asyncio
 async def test_watchlist_retains_cache_and_offline_quote(tmp_path):
     app = Desktop(tmp_path)
@@ -136,41 +182,8 @@ async def test_watchlist_retains_cache_and_offline_quote(tmp_path):
     await other.handle("delete_data", dict(symbol="SOL"))
     assert not path.exists()
     with pytest.raises(ValueError):
-        await other.handle("import_strategy", dict(filename="../x.py", source=""))
+        await other.handle("unknown_method", dict(symbol="SOL"))
     await other.close()
-
-
-@pytest.mark.asyncio
-async def test_cli_training_job_pauses_then_generates_blocked_report(tmp_path):
-    app = Desktop(tmp_path)
-    path = app.history._feather_path("BTC")
-    path.parent.mkdir(parents=True)
-    history().to_feather(path)
-    app.data["BTC"] = {"count": 120, "status": "synced", "progress": 100, "gaps": 0}
-    example = Path(__file__).resolve().parents[2] / "examples/ExampleStrategy.py"
-    name = await app.handle("import_strategy", dict(filename=example.name, source=example.read_text()))
-    await app.handle("train", dict(symbol="BTC", strategy=name, trials=1, threads=1))
-    try:
-        async with asyncio.timeout(10):
-            while "BTC" not in app.jobs.processes:
-                await asyncio.sleep(0.01)
-        await app.handle("pause_train", {"symbol": "BTC"})
-        # Repeated suspension on Windows would require an extra resume.
-        await app.handle("pause_train", {"symbol": "BTC"})
-        assert app.changes(initial=True)["jobs"]["train:BTC"]["status"] == "paused"
-        assert not app.store.models(0)
-        await app.handle("resume_train", {"symbol": "BTC"})
-        await asyncio.wait_for(app.jobs.tasks["BTC"], timeout=45)
-        snapshot = app.changes(initial=True)
-        assert snapshot["jobs"]["train:BTC"]["status"] == "done", snapshot["jobs"]
-        model = snapshot["models"][0]
-        json.dumps(snapshot, allow_nan=False)
-        assert not model["active"]
-        assert (tmp_path / "models" / model["version"] / "strategy.py").read_text() == example.read_text()
-        with pytest.raises(ValueError):
-            await app.handle("activate", {"symbol": "BTC", "version": model["version"]})
-    finally:
-        await app.close()
 
 
 def _portable_test_files():
@@ -1264,89 +1277,6 @@ async def test_fetch_chart_preview_before_ms_exact_and_between_bars(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_interrupted_training_checkpoint_discovers_resumes_and_discards(tmp_path):
-    """Restarting Desktop exposes interrupted checkpoints, resumes them, or discards them."""
-    btc_ver = "BTC-1700000000000-aa11bb"
-    eth_ver = "ETH-1700000000001-cc22dd"
-    btc_dir = tmp_path / "models" / btc_ver
-    eth_dir = tmp_path / "models" / eth_ver
-    btc_dir.mkdir(parents=True)
-    eth_dir.mkdir(parents=True)
-
-    (btc_dir / "checkpoint.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "version": btc_ver,
-                "symbol": "BTC",
-                "strategy": "Baseline",
-                "trials": 1,
-                "threads": 1,
-                "created": 1700000000000,
-                "updated": 1700000005000,
-                "stage": "optuna_strategy",
-                "progress": 25.0,
-                "message": "Optuna trial 1/4",
-            }
-        ),
-        encoding="utf-8",
-    )
-    (eth_dir / "checkpoint.json").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "version": eth_ver,
-                "symbol": "ETH",
-                "strategy": "Baseline",
-                "trials": 2,
-                "threads": 1,
-                "created": 1700000000001,
-                "updated": 1700000006000,
-                "stage": "compare_windows",
-                "progress": 50.0,
-                "message": "Comparing windows",
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    app = Desktop(tmp_path)
-    try:
-        path = app.history._feather_path("BTC")
-        path.parent.mkdir(parents=True)
-        history().to_feather(path)
-        app.data["BTC"] = {"count": 120, "status": "synced", "progress": 100, "gaps": 0}
-        app.data["ETH"] = {"count": 120, "status": "synced", "progress": 100, "gaps": 0}
-
-        snap = app.changes(initial=True)
-        assert snap["strategies"] == list(BUILTIN_STRATEGIES)
-        with pytest.raises(ValueError):
-            await app.handle("import_strategy", dict(filename="Ma144MacdReversal.py", source=""))
-        assert snap["jobs"]["train:BTC"]["status"] == "interrupted"
-        assert snap["jobs"]["train:BTC"]["resumable"] is True
-        assert snap["jobs"]["train:BTC"]["progress"] == 25.0
-        assert snap["jobs"]["train:ETH"]["status"] == "interrupted"
-
-        # Discard ETH interrupted checkpoint -> directory deleted and job cleared via delta None.
-        await app.handle("discard_train", {"symbol": "ETH"})
-        assert not eth_dir.exists()
-        delta = app.changes(initial=False)
-        assert delta["jobs"]["train:ETH"] is None
-
-        # Resume BTC interrupted checkpoint -> reuses existing btc_ver directory and completes.
-        await app.handle("resume_train", {"symbol": "BTC", "threads": 1})
-        await asyncio.wait_for(app.jobs.tasks["BTC"], timeout=45)
-        final_snap = app.changes(initial=True)
-        assert final_snap["jobs"]["train:BTC"]["status"] == "done"
-        assert final_snap["jobs"]["train:BTC"]["resumable"] is False
-        assert final_snap["models"][0]["version"] == btc_ver
-        assert not (btc_dir / "checkpoint.json").exists()
-        assert (btc_dir / "report.json").is_file()
-    finally:
-        await app.close()
-
-
-@pytest.mark.asyncio
 async def test_delete_model_guards_references_and_cleans_safe_directory(tmp_path, monkeypatch):
     base = 100 * STEP_MS
     clock = {"now": base - 10}
@@ -1355,7 +1285,7 @@ async def test_delete_model_guards_references_and_cleans_safe_directory(tmp_path
     try:
         store = app.store
         sample = report()
-        for version in ("v-free", "v-active", "v-history", "v-signal", "v-running"):
+        for version in ("v-free", "v-active", "v-history", "v-signal"):
             store.add_model("BTC", "Baseline", version, base - 20, sample)
 
         free_dir = tmp_path / "models" / "v-free"
@@ -1394,19 +1324,6 @@ async def test_delete_model_guards_references_and_cleans_safe_directory(tmp_path
             await app.handle("delete_model", dict(symbol="BTC", version="v-history"))
         with pytest.raises(ValueError, match="历史"):
             await app.handle("delete_model", dict(symbol="BTC", version="v-signal"))
-
-        # A running job using the version also blocks deletion and directory cleanup.
-        app.jobs.tasks["ETH"] = asyncio.create_task(asyncio.sleep(60))
-        app.jobs.state["train:ETH"] = dict(status="running", version="v-running", strategy="Baseline")
-        try:
-            with pytest.raises(ValueError, match="训练中"):
-                await app.handle("delete_model", dict(symbol="BTC", version="v-running"))
-            assert (tmp_path / "models" / "v-free").is_dir()
-        finally:
-            task = app.jobs.tasks.pop("ETH")
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            app.jobs.state.pop("train:ETH", None)
 
         app.changes(initial=True)
         await app.handle("delete_model", dict(symbol="BTC", version="v-free"))
@@ -1538,117 +1455,3 @@ def test_replay_deactivated_interval_uses_baseline_preview_without_alerts(tmp_pa
     assert analyze_calls == [("Baseline", False, 6)]
     assert cursor == dict(time=ts[5], trend="up", sent=False)
     store.db.close()
-
-
-@pytest.mark.asyncio
-async def test_strategy_overwrite_validation_delete_and_builtin_protection(tmp_path):
-    app = Desktop(tmp_path)
-    try:
-        example = Path(__file__).resolve().parents[2] / "examples/ExampleStrategy.py"
-        source = example.read_text(encoding="utf-8")
-        name = await app.handle(
-            "import_strategy",
-            dict(filename="CustomPlugin.py", source=source),
-        )
-        assert name == "CustomPlugin"
-        path = tmp_path / "strategies" / "CustomPlugin.py"
-        assert path.read_text(encoding="utf-8") == source
-        with pytest.raises(ValueError, match="同名"):
-            await app.handle(
-                "import_strategy",
-                dict(filename="CustomPlugin.py", source=source),
-            )
-        with pytest.raises(ValueError, match="Python 策略"):
-            await app.handle(
-                "import_strategy",
-                dict(filename="Baseline.py", source=source, overwrite=True),
-            )
-        # Validation failure during overwrite must leave the existing plugin intact.
-        with pytest.raises(ValueError):
-            await app.handle(
-                "import_strategy",
-                dict(filename="CustomPlugin.py", source="def broken(:\n", overwrite=True),
-            )
-        assert path.read_text(encoding="utf-8") == source
-
-        updated = source + "\n# overwritten safely\n"
-        await app.handle(
-            "import_strategy",
-            dict(filename="CustomPlugin.py", source=updated, overwrite=True),
-        )
-        assert path.read_text(encoding="utf-8") == updated
-        assert sorted(p.name for p in (tmp_path / "strategies").iterdir()) == ["CustomPlugin.py"]
-
-        with pytest.raises(ValueError, match="内置"):
-            await app.handle("delete_strategy", dict(name="Baseline"))
-        with pytest.raises(ValueError, match="名称"):
-            await app.handle("delete_strategy", dict(name="../CustomPlugin"))
-
-        app.jobs.tasks["BTC"] = asyncio.create_task(asyncio.sleep(60))
-        app.jobs.state["train:BTC"] = dict(status="paused", strategy="CustomPlugin")
-        try:
-            with pytest.raises(ValueError, match="训练"):
-                await app.handle("delete_strategy", dict(name="CustomPlugin"))
-            assert path.is_file()
-        finally:
-            task = app.jobs.tasks.pop("BTC")
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            app.jobs.state.pop("train:BTC", None)
-
-        app.changes(initial=True)
-        await app.handle("delete_strategy", dict(name="CustomPlugin"))
-        assert not path.exists()
-        assert app.strategies() == list(BUILTIN_STRATEGIES)
-        patch = app.changes()
-        assert patch["strategies"] == list(BUILTIN_STRATEGIES)
-        assert patch["builtinStrategies"] == list(BUILTIN_STRATEGIES)
-    finally:
-        await app.close()
-
-
-@pytest.mark.asyncio
-async def test_cancel_train_kills_suspended_worker_and_handles_checkpoint(tmp_path):
-    app = Desktop(tmp_path)
-    path = app.history._feather_path("BTC")
-    path.parent.mkdir(parents=True)
-    history().to_feather(path)
-    app.data["BTC"] = {"count": 120, "status": "synced", "progress": 100, "gaps": 0}
-    try:
-        await app.handle(
-            "train",
-            dict(symbol="BTC", strategy="Baseline", trials=100, threads=1),
-        )
-        async with asyncio.timeout(15):
-            while "BTC" not in app.jobs.processes:
-                await asyncio.sleep(0.01)
-        proc = app.jobs.processes["BTC"]
-        await app.handle("pause_train", dict(symbol="BTC"))
-        assert "BTC" in app.jobs.suspended
-        await app.handle("cancel_train", dict(symbol="BTC"))
-        assert "BTC" not in app.jobs.tasks
-        assert "BTC" not in app.jobs.processes
-        assert "BTC" not in app.jobs.manual
-        assert "BTC" not in app.jobs.suspended
-        assert proc.returncode is not None
-        with pytest.raises(psutil.NoSuchProcess):
-            psutil.Process(proc.pid).status()
-        job = app.changes(initial=True)["jobs"]["train:BTC"]
-        assert job["status"] == "interrupted" and job["resumable"] is True
-        version = job["version"]
-        version_dir = tmp_path / "models" / version
-        assert (version_dir / "checkpoint.json").is_file()
-
-        await app.handle("resume_train", dict(symbol="BTC", threads=1))
-        async with asyncio.timeout(15):
-            while "BTC" not in app.jobs.processes:
-                await asyncio.sleep(0.01)
-        proc2 = app.jobs.processes["BTC"]
-        await app.handle("cancel_train", dict(symbol="BTC", discard=True))
-        assert "BTC" not in app.jobs.tasks
-        assert "BTC" not in app.jobs.processes
-        assert proc2.returncode is not None
-        assert not version_dir.exists()
-        assert "train:BTC" not in app.changes(initial=True)["jobs"]
-    finally:
-        await app.close()

@@ -1,7 +1,9 @@
-//! Stable JSON CLI for the BTC Select restricted local control endpoint.
+//! CLI for BTC Select offline model training/packaging and desktop indicator management.
 //!
-//! Only transport, grant-file loading and structural argument mapping live
-//! here. Python rechecks expiry, authorization scope, budgets and allowed methods.
+//! - `btc-select-ctl model ...` executes locally via the bundled Python runtime (`btc_select.cli`),
+//!   without requiring a running desktop instance or research grant.
+//! - `btc-select-ctl indicator ...` communicates with the running desktop control endpoint using
+//!   the dedicated `<data>/indicator-agent/grant.json`.
 #[path = "../protocol.rs"]
 #[allow(dead_code)]
 mod protocol;
@@ -10,11 +12,12 @@ mod protocol;
 mod runtime;
 
 use protocol::codes;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::{
     env, fs,
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -26,15 +29,18 @@ static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 const USAGE: &str = "\
 用法: btc-select-ctl <命令> [选项]
 
-命令:
-  capabilities
-  study get [研究ID]
-  experiment validate --file <config.json>
-  experiment submit --file <config.json> [--request-id <id>]
-  experiment list [--study <研究ID>] [--limit N] [--offset N]
-  experiment get|report|trials|pause|resume|cancel <run_id> [--limit N] [--offset N]
-  experiment compare --baseline <run_id> --candidate <run_id>
-  recommendation submit --file <recommendation.json>
+模型研究、训练与打包命令（本地离线执行，无需桌面研究授权）:
+  model snapshot --symbol <SYM> --out <dir> [--data-dir <dir>] [--sealed-days 365] [--force]
+  model strategies [--strategy <name_or_path.py>]
+  model check-causality --strategy <name_or_path.py> [--input <path>] [--symbol BTC] [--czsc|--no-czsc] [--params <json>]
+  model validate --config <config.json> [--strategy <name_or_path.py>]
+  model train --symbol <SYM> --input <path> --output <dir> [--config <config.json>] [--strategy <name_or_path.py>]
+              [--version <name>] [--research-only | --frozen-from <report.json>] [--package <out.btcmodel.zip>]
+              [--threads N] [--trials N] [--history-days <N|full>] [--force]
+  model export --model-dir <dir> --out <out.btcmodel.zip> [--symbol <SYM>] [--version <name>] [--force]
+  model verify --package <file.btcmodel.zip> [--input <path>] [--replay-out <csv>] [--tier 55]
+
+图表指标命令（操作运行中的桌面端）:
   indicator import --file <indicator.json> [--no-activate]
   indicator list
   indicator activate <指标ID或标题>
@@ -43,16 +49,17 @@ const USAGE: &str = "\
   indicator export <指标ID或标题> --out <file.json> [--force]
 
 通用选项:
-  --grant <授权文件>       也可通过环境变量 BTC_SELECT_GRANT 指定
-  --request-id <id>        幂等请求编号
-  --out <文件>             indicator export 的输出路径
-  --force                  indicator export 覆盖已存在文件
+  --grant <授权文件>       indicator 命令可选指定授权文件路径
+  --request-id <id>        indicator 命令幂等请求编号
+  --out <文件>             导出路径
+  --force                  允许覆盖已存在文件或目录
   --json                   始终输出稳定 JSON（兼容保留）
   --help, --version
 ";
 
 struct CliEnv {
     grant_env: Option<String>,
+    engine_env: Option<PathBuf>,
     runtime_root: Option<PathBuf>,
     timeout: Duration,
 }
@@ -63,6 +70,9 @@ impl CliEnv {
             grant_env: env::var("BTC_SELECT_GRANT")
                 .ok()
                 .filter(|value| !value.is_empty()),
+            engine_env: env::var_os("BTC_SELECT_ENGINE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
             runtime_root: None,
             timeout: DEFAULT_TIMEOUT,
         }
@@ -84,28 +94,138 @@ impl CliError {
     }
 }
 
+fn locate_engine_root(override_dir: Option<&Path>) -> Result<PathBuf, CliError> {
+    if let Some(dir) = override_dir {
+        if dir.join("btc_select").is_dir() {
+            return Ok(dir.to_path_buf());
+        }
+        return Err(CliError::new(
+            codes::ENGINE_UNAVAILABLE,
+            format!("BTC_SELECT_ENGINE 目录无效：{}", dir.display()),
+        ));
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let beside = parent.join("engine");
+            if beside.join("btc_select").is_dir() {
+                return Ok(beside);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let installed = PathBuf::from("/opt/btc-select/engine");
+        if installed.join("btc_select").is_dir() {
+            return Ok(installed);
+        }
+    }
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../engine");
+    if dev.join("btc_select").is_dir() {
+        return Ok(dev);
+    }
+    Err(CliError::new(
+        codes::ENGINE_UNAVAILABLE,
+        "找不到 Python 引擎目录（可通过 BTC_SELECT_ENGINE 指定）",
+    ))
+}
+
+fn locate_python(engine_root: &Path) -> Result<PathBuf, CliError> {
+    #[cfg(windows)]
+    let candidates = [
+        engine_root.join(".venv/python.exe"),
+        engine_root.join(".venv/Scripts/python.exe"),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [engine_root.join(".venv/bin/python")];
+
+    for path in candidates {
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    Err(CliError::new(
+        codes::ENGINE_UNAVAILABLE,
+        format!("找不到包内 Python 运行时：{}", engine_root.display()),
+    ))
+}
+
+fn run_model_command(
+    sub_args: &[String],
+    env: &CliEnv,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    if sub_args.is_empty() {
+        let error = CliError::new(
+            codes::INVALID_REQUEST,
+            "缺少 model 子命令（可用: snapshot, strategies, check-causality, validate, train, export, verify）",
+        );
+        return emit_failure(None, &error, out, err);
+    }
+    let engine_root = match locate_engine_root(env.engine_env.as_deref()) {
+        Ok(dir) => dir,
+        Err(error) => return emit_failure(None, &error, out, err),
+    };
+    let python = match locate_python(&engine_root) {
+        Ok(path) => path,
+        Err(error) => return emit_failure(None, &error, out, err),
+    };
+    let mut py_paths = vec![engine_root.clone()];
+    if let Some(existing) = env::var_os("PYTHONPATH") {
+        py_paths.extend(env::split_paths(&existing));
+    }
+    let pythonpath =
+        env::join_paths(py_paths).unwrap_or_else(|_| engine_root.as_os_str().to_os_string());
+    let mut cmd = Command::new(&python);
+    cmd.args(["-u", "-m", "btc_select.cli"])
+        .args(sub_args)
+        .env("PYTHONPATH", pythonpath)
+        .env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("OPENBLAS_NUM_THREADS", "1")
+        .env("OMP_NUM_THREADS", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = match cmd.output() {
+        Ok(output) => output,
+        Err(error) => {
+            let cli_err = CliError::new(
+                codes::ENGINE_UNAVAILABLE,
+                format!("无法启动 Python CLI {}: {error}", python.display()),
+            );
+            return emit_failure(None, &cli_err, out, err);
+        }
+    };
+    let _ = out.write_all(&output.stdout);
+    let _ = out.flush();
+    let _ = err.write_all(&output.stderr);
+    let _ = err.flush();
+    if let Some(code) = output.status.code() {
+        if code != 0 {
+            if let Ok(value) = serde_json::from_slice::<Value>(&output.stdout) {
+                if let Some(err_code) = value["error"]["code"].as_str() {
+                    return protocol::exit_code_for(err_code);
+                }
+            }
+        }
+        code
+    } else {
+        1
+    }
+}
+
 #[derive(Default)]
 struct ParsedArgs {
     json: bool,
     grant: Option<String>,
     request_id: Option<String>,
     file: Option<String>,
-    study: Option<String>,
-    limit: Option<u64>,
-    offset: Option<u64>,
-    run_id: Option<String>,
-    baseline: Option<String>,
-    candidate: Option<String>,
     activate: Option<bool>,
     out: Option<String>,
     force: bool,
     positional: Vec<String>,
-}
-
-fn parse_u64_flag(name: &str, value: &str) -> Result<u64, CliError> {
-    value
-        .parse::<u64>()
-        .map_err(|_| CliError::new(codes::INVALID_REQUEST, format!("{name} 必须是非负整数")))
 }
 
 fn parse_args(args: &[String]) -> Result<ParsedArgs, CliError> {
@@ -147,18 +267,6 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, CliError> {
                 "--grant" => parsed.grant = Some(take_value("--grant")?),
                 "--request-id" => parsed.request_id = Some(take_value("--request-id")?),
                 "--file" => parsed.file = Some(take_value("--file")?),
-                "--study" | "--study-id" => parsed.study = Some(take_value("--study")?),
-                "--limit" => {
-                    let value = take_value("--limit")?;
-                    parsed.limit = Some(parse_u64_flag("--limit", &value)?);
-                }
-                "--offset" => {
-                    let value = take_value("--offset")?;
-                    parsed.offset = Some(parse_u64_flag("--offset", &value)?);
-                }
-                "--run-id" | "--id" => parsed.run_id = Some(take_value("--run-id")?),
-                "--baseline" => parsed.baseline = Some(take_value("--baseline")?),
-                "--candidate" => parsed.candidate = Some(take_value("--candidate")?),
                 "--activate" => parsed.activate = Some(true),
                 "--no-activate" => parsed.activate = Some(false),
                 "--out" => parsed.out = Some(take_value("--out")?),
@@ -180,12 +288,6 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, CliError> {
 fn check_flags(parsed: &ParsedArgs, allowed: &[&str]) -> Result<(), CliError> {
     let presence = [
         ("file", parsed.file.is_some()),
-        ("study", parsed.study.is_some()),
-        ("limit", parsed.limit.is_some()),
-        ("offset", parsed.offset.is_some()),
-        ("run-id", parsed.run_id.is_some()),
-        ("baseline", parsed.baseline.is_some()),
-        ("candidate", parsed.candidate.is_some()),
         ("activate", parsed.activate.is_some()),
         ("out", parsed.out.is_some()),
         ("force", parsed.force),
@@ -211,62 +313,20 @@ fn unique_positional(mut rest: Vec<String>, label: &str) -> Result<Option<String
     Ok(rest.pop())
 }
 
-fn read_json_file(path: &str, label: &str) -> Result<Map<String, Value>, CliError> {
-    let metadata = fs::metadata(path)
-        .map_err(|_| CliError::new(codes::INVALID_CONFIG, format!("无法读取{label}：{path}")))?;
-    if !metadata.is_file() {
-        return Err(CliError::new(
-            codes::INVALID_CONFIG,
-            format!("{label}必须是普通文件"),
-        ));
-    }
-    if metadata.len() > protocol::MAX_GRANT_BYTES as u64 {
-        return Err(CliError::new(
-            codes::INVALID_CONFIG,
-            format!("{label}超过大小上限"),
-        ));
-    }
-    let bytes = fs::read(path)
-        .map_err(|_| CliError::new(codes::INVALID_CONFIG, format!("无法读取{label}：{path}")))?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| CliError::new(codes::INVALID_CONFIG, format!("{label}不是有效的 JSON")))?;
-    match value {
-        Value::Object(map) => Ok(map),
-        _ => Err(CliError::new(
-            codes::INVALID_CONFIG,
-            format!("{label}必须是 JSON 对象"),
-        )),
-    }
-}
-
-fn fill_study_id(params: &mut Map<String, Value>, study_id: &str) {
-    let missing = params
-        .get("study_id")
-        .map(|value| value.is_null())
-        .unwrap_or(true);
-    if missing {
-        params.insert("study_id".into(), Value::String(study_id.into()));
-    }
-}
-
 #[derive(Debug)]
 struct IndicatorExportTarget {
     path: PathBuf,
     force: bool,
 }
 
-fn resolve_command(
+fn resolve_indicator_command(
     parsed: ParsedArgs,
-    grant: &protocol::Grant,
 ) -> Result<(String, Value, Option<IndicatorExportTarget>), CliError> {
     let mut positionals = parsed.positional.clone();
     if positionals.is_empty() {
         return Err(CliError::new(codes::INVALID_REQUEST, "缺少命令"));
     }
-    let (method, rest) = if positionals[0] == "capabilities" {
-        positionals.remove(0);
-        ("capabilities".to_owned(), positionals)
-    } else if positionals[0].contains('.') {
+    let (method, rest) = if positionals[0].contains('.') {
         let candidate = positionals.remove(0);
         if !protocol::is_allowed_method(&candidate) {
             return Err(CliError::new(codes::FORBIDDEN, "请求的方法不在允许列表内"));
@@ -279,18 +339,6 @@ fn resolve_command(
         let group = positionals.remove(0);
         let action = positionals.remove(0);
         let method = match (group.as_str(), action.as_str()) {
-            ("study", "get") => "study.get",
-            ("experiment", "validate") => "experiment.validate",
-            ("experiment", "submit") => "experiment.submit",
-            ("experiment", "list") => "experiment.list",
-            ("experiment", "get") => "experiment.get",
-            ("experiment", "report") => "experiment.report",
-            ("experiment", "trials") => "experiment.trials",
-            ("experiment", "pause") => "experiment.pause",
-            ("experiment", "resume") => "experiment.resume",
-            ("experiment", "cancel") => "experiment.cancel",
-            ("experiment", "compare") => "experiment.compare",
-            ("recommendation", "submit") => "recommendation.submit",
             ("indicator", "import") => "indicator.import",
             ("indicator", "list") => "indicator.list",
             ("indicator", "activate") => "indicator.activate",
@@ -304,140 +352,6 @@ fn resolve_command(
     };
 
     let params = match method.as_str() {
-        "capabilities" => {
-            check_flags(&parsed, &[])?;
-            if let Some(extra) = unique_positional(rest, "capabilities")? {
-                return Err(CliError::new(
-                    codes::INVALID_REQUEST,
-                    format!("capabilities 不接受参数 {extra}"),
-                ));
-            }
-            json!({})
-        }
-        "study.get" => {
-            check_flags(&parsed, &["study"])?;
-            let positional = unique_positional(rest, "study.get")?;
-            let study_id = positional
-                .or(parsed.study.clone())
-                .unwrap_or_else(|| grant.study_id.clone());
-            if !protocol::is_valid_text_field(&study_id, 256) {
-                return Err(CliError::new(codes::INVALID_REQUEST, "研究 ID 格式无效"));
-            }
-            json!({"study_id": study_id})
-        }
-        "experiment.validate" | "experiment.submit" | "recommendation.submit" => {
-            check_flags(&parsed, &["file"])?;
-            if let Some(extra) = unique_positional(rest, &method)? {
-                return Err(CliError::new(
-                    codes::INVALID_REQUEST,
-                    format!("{method} 不接受位置参数 {extra}"),
-                ));
-            }
-            let file = parsed
-                .file
-                .as_deref()
-                .ok_or_else(|| CliError::new(codes::INVALID_REQUEST, "缺少 --file 参数"))?;
-            let mut params = read_json_file(file, "配置文件")?;
-            fill_study_id(&mut params, &grant.study_id);
-            Value::Object(params)
-        }
-        "experiment.list" => {
-            check_flags(&parsed, &["study", "limit", "offset"])?;
-            if let Some(extra) = unique_positional(rest, "experiment.list")? {
-                return Err(CliError::new(
-                    codes::INVALID_REQUEST,
-                    format!("experiment list 不接受位置参数 {extra}"),
-                ));
-            }
-            let study_id = parsed
-                .study
-                .clone()
-                .unwrap_or_else(|| grant.study_id.clone());
-            let mut params = Map::new();
-            params.insert("study_id".into(), Value::String(study_id));
-            if let Some(limit) = parsed.limit {
-                params.insert("limit".into(), json!(limit));
-            }
-            if let Some(offset) = parsed.offset {
-                params.insert("offset".into(), json!(offset));
-            }
-            Value::Object(params)
-        }
-        "experiment.get" | "experiment.pause" | "experiment.resume" | "experiment.cancel" => {
-            check_flags(&parsed, &["run-id"])?;
-            let positional = unique_positional(rest, &method)?;
-            let run_id = match (positional, parsed.run_id.clone()) {
-                (Some(id), None) | (None, Some(id)) => id,
-                (Some(_), Some(_)) => {
-                    return Err(CliError::new(
-                        codes::INVALID_REQUEST,
-                        "run_id 不能同时通过位置参数和 --run-id 提供",
-                    ))
-                }
-                (None, None) => return Err(CliError::new(codes::INVALID_REQUEST, "缺少 run_id")),
-            };
-            if !protocol::is_valid_text_field(&run_id, 256) {
-                return Err(CliError::new(codes::INVALID_REQUEST, "run_id 格式无效"));
-            }
-            let mut params = Map::new();
-            params.insert("study_id".into(), Value::String(grant.study_id.clone()));
-            params.insert("run_id".into(), Value::String(run_id));
-            Value::Object(params)
-        }
-        "experiment.report" | "experiment.trials" => {
-            check_flags(&parsed, &["run-id", "limit", "offset"])?;
-            let positional = unique_positional(rest, &method)?;
-            let run_id = match (positional, parsed.run_id.clone()) {
-                (Some(id), None) | (None, Some(id)) => id,
-                (Some(_), Some(_)) => {
-                    return Err(CliError::new(
-                        codes::INVALID_REQUEST,
-                        "run_id 不能同时通过位置参数和 --run-id 提供",
-                    ))
-                }
-                (None, None) => return Err(CliError::new(codes::INVALID_REQUEST, "缺少 run_id")),
-            };
-            if !protocol::is_valid_text_field(&run_id, 256) {
-                return Err(CliError::new(codes::INVALID_REQUEST, "run_id 格式无效"));
-            }
-            let mut params = Map::new();
-            params.insert("study_id".into(), Value::String(grant.study_id.clone()));
-            params.insert("run_id".into(), Value::String(run_id));
-            if let Some(limit) = parsed.limit {
-                params.insert("limit".into(), json!(limit));
-            }
-            if let Some(offset) = parsed.offset {
-                params.insert("offset".into(), json!(offset));
-            }
-            Value::Object(params)
-        }
-        "experiment.compare" => {
-            check_flags(&parsed, &["baseline", "candidate"])?;
-            if let Some(extra) = unique_positional(rest, "experiment.compare")? {
-                return Err(CliError::new(
-                    codes::INVALID_REQUEST,
-                    format!("experiment compare 不接受位置参数 {extra}"),
-                ));
-            }
-            let baseline = parsed
-                .baseline
-                .clone()
-                .ok_or_else(|| CliError::new(codes::INVALID_REQUEST, "缺少 --baseline 参数"))?;
-            let candidate = parsed
-                .candidate
-                .clone()
-                .ok_or_else(|| CliError::new(codes::INVALID_REQUEST, "缺少 --candidate 参数"))?;
-            if !protocol::is_valid_text_field(&baseline, 256)
-                || !protocol::is_valid_text_field(&candidate, 256)
-            {
-                return Err(CliError::new(codes::INVALID_REQUEST, "run_id 格式无效"));
-            }
-            json!({
-                "study_id": grant.study_id,
-                "baseline_id": baseline,
-                "candidate_id": candidate,
-            })
-        }
         "indicator.import" => {
             check_flags(&parsed, &["file", "activate"])?;
             if let Some(extra) = unique_positional(rest, &method)? {
@@ -553,44 +467,6 @@ fn peek_request_id(args: &[String]) -> Option<String> {
     None
 }
 
-fn load_grant(parsed: &ParsedArgs, env: &CliEnv) -> Result<protocol::Grant, CliError> {
-    let path = parsed
-        .grant
-        .clone()
-        .or_else(|| env.grant_env.clone())
-        .ok_or_else(|| {
-            CliError::new(
-                codes::UNAUTHORIZED,
-                "未提供研究授权文件（--grant 或 BTC_SELECT_GRANT）",
-            )
-        })?;
-    let metadata = fs::metadata(&path)
-        .map_err(|_| CliError::new(codes::UNAUTHORIZED, "无法读取研究授权文件"))?;
-    if !metadata.is_file() || metadata.len() > protocol::MAX_GRANT_BYTES as u64 {
-        return Err(CliError::new(codes::UNAUTHORIZED, "研究授权文件无效"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != runtime::current_uid() {
-            return Err(CliError::new(
-                codes::UNAUTHORIZED,
-                "研究授权文件不属于当前用户",
-            ));
-        }
-    }
-    let bytes =
-        fs::read(&path).map_err(|_| CliError::new(codes::UNAUTHORIZED, "无法读取研究授权文件"))?;
-    protocol::parse_grant(&bytes).map_err(|message| CliError::new(codes::UNAUTHORIZED, message))
-}
-
-fn is_indicator_command(parsed: &ParsedArgs) -> bool {
-    parsed
-        .positional
-        .first()
-        .is_some_and(|first| first == "indicator" || first.starts_with("indicator."))
-}
-
 fn read_indicator_grant(path: &str) -> Result<protocol::Grant, CliError> {
     let metadata = fs::metadata(path)
         .map_err(|_| CliError::new(codes::UNAUTHORIZED, "无法读取指标授权文件"))?;
@@ -625,9 +501,7 @@ fn load_indicator_grant(parsed: &ParsedArgs, env: &CliEnv) -> Result<protocol::G
         return read_indicator_grant(path);
     }
     if let Some(path) = env.grant_env.as_deref() {
-        if let Ok(grant) = read_indicator_grant(path) {
-            return Ok(grant);
-        }
+        return read_indicator_grant(path);
     }
     let data_dir = runtime::resolve_default_data_dir()
         .map_err(|message| CliError::new(codes::NOT_RUNNING, message))?;
@@ -750,18 +624,13 @@ fn read_response_line<R: BufRead>(reader: &mut R, max: usize) -> Result<Vec<u8>,
     }
 }
 
-fn run_request(
+fn run_indicator_request(
     parsed: ParsedArgs,
     request_id: &str,
     env: &CliEnv,
-    out: &mut dyn Write,
 ) -> Result<Value, CliError> {
-    let grant = if is_indicator_command(&parsed) {
-        load_indicator_grant(&parsed, env)?
-    } else {
-        load_grant(&parsed, env)?
-    };
-    let (method, params, export_target) = resolve_command(parsed, &grant)?;
+    let grant = load_indicator_grant(&parsed, env)?;
+    let (method, params, export_target) = resolve_indicator_command(parsed)?;
     let paths = runtime::endpoint_paths(&grant.data_dir_path(), env.runtime_root.as_deref())
         .map_err(|message| CliError::new(codes::NOT_RUNNING, message))?;
     runtime::verify_existing_runtime_dir(&paths)
@@ -817,7 +686,6 @@ fn run_request(
             write_indicator_export(&mut response, &target)?;
         }
     }
-    let _ = out;
     Ok(response)
 }
 
@@ -900,12 +768,19 @@ fn emit_failure(
 }
 
 fn execute(args: &[String], env: &CliEnv, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h") {
         let _ = out.write_all(USAGE.as_bytes());
         return 0;
     }
-    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+    if matches!(args[0].as_str(), "--version" | "-V") {
         let _ = writeln!(out, "btc-select-ctl {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
+    if args[0] == "model" {
+        return run_model_command(&args[1..], env, out, err);
+    }
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        let _ = out.write_all(USAGE.as_bytes());
         return 0;
     }
     let fallback_request_id = peek_request_id(args);
@@ -926,7 +801,7 @@ fn execute(args: &[String], env: &CliEnv, out: &mut dyn Write, err: &mut dyn Wri
         None => generate_request_id(),
     };
     let _json_flag = parsed.json;
-    match run_request(parsed, &request_id, env, out) {
+    match run_indicator_request(parsed, &request_id, env) {
         Ok(response) => {
             if !write_json_line(out, &response) {
                 return 1;
@@ -961,25 +836,16 @@ fn main() {
 mod command_tests {
     use super::*;
 
-    fn grant() -> protocol::Grant {
-        protocol::Grant {
-            grant_id: protocol::INDICATOR_GRANT_ID.to_owned(),
-            token: "indicator-token".to_owned(),
-            study_id: protocol::INDICATOR_STUDY_ID.to_owned(),
-            data_dir: std::env::temp_dir().to_string_lossy().into_owned(),
-        }
-    }
-
     fn resolve(args: &[&str]) -> (String, Value, Option<IndicatorExportTarget>) {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let parsed = parse_args(&args).unwrap();
-        resolve_command(parsed, &grant()).unwrap()
+        resolve_indicator_command(parsed).unwrap()
     }
 
     fn resolve_error(args: &[&str]) -> CliError {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let parsed = parse_args(&args).unwrap();
-        resolve_command(parsed, &grant()).unwrap_err()
+        resolve_indicator_command(parsed).unwrap_err()
     }
 
     #[test]
@@ -1033,13 +899,65 @@ mod command_tests {
             codes::INVALID_REQUEST
         );
         assert_eq!(
-            resolve_error(&["indicator", "remove", "",]).code,
+            resolve_error(&["indicator", "remove", ""]).code,
             codes::INVALID_REQUEST
         );
         assert_eq!(
             resolve_error(&["indicator", "export", "some-id"]).code,
             codes::INVALID_REQUEST
         );
+        assert_eq!(resolve_error(&["model.enable", "x"]).code, codes::FORBIDDEN);
+    }
+
+    #[test]
+    fn model_cli_executes_locally_and_rejects_bad_engine_override() {
+        let env = CliEnv {
+            grant_env: None,
+            engine_env: None,
+            runtime_root: None,
+            timeout: Duration::from_secs(10),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let args = vec![
+            "model".to_owned(),
+            "strategies".to_owned(),
+            "--json".to_owned(),
+        ];
+        let code = execute(&args, &env, &mut out, &mut err);
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let payload: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(payload["ok"], true);
+        assert!(payload["result"]["builtin_strategies"].is_array());
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let validate_args = vec![
+            "model".to_owned(),
+            "validate".to_owned(),
+            "--config".to_owned(),
+            "../examples/agent-experiment.json".to_owned(),
+            "--json".to_owned(),
+        ];
+        let code = execute(&validate_args, &env, &mut out, &mut err);
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let payload: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["result"]["valid"], true);
+
+        let bad_env = CliEnv {
+            grant_env: None,
+            engine_env: Some(PathBuf::from("/nonexistent/btc-select-engine")),
+            runtime_root: None,
+            timeout: Duration::from_secs(2),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute(&args, &bad_env, &mut out, &mut err);
+        assert_eq!(code, protocol::exit_code_for(codes::ENGINE_UNAVAILABLE));
+        let payload: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["error"]["code"], codes::ENGINE_UNAVAILABLE);
     }
 }
 
@@ -1196,20 +1114,20 @@ mod tests {
             let root = TestRoot::new(tag);
             let data = root.0.join("data");
             fs::create_dir_all(&data).unwrap();
-            let grants = data.join("research").join("grants");
-            fs::create_dir_all(&grants).unwrap();
-            let grant_path = grants.join("grant_01.json");
+            let grant_path = runtime::indicator_grant_path(&data);
+            fs::create_dir_all(grant_path.parent().unwrap()).unwrap();
             let grant = json!({
-                "grant_id": "grant_01",
+                "grant_id": protocol::INDICATOR_GRANT_ID,
                 "expires_at": u64::MAX,
-                "token": "secret-token",
-                "study_id": "study_1",
+                "token": "indicator-token",
+                "study_id": protocol::INDICATOR_STUDY_ID,
                 "data_dir": data.to_string_lossy(),
             });
             fs::write(&grant_path, grant.to_string()).unwrap();
             fs::set_permissions(&grant_path, fs::Permissions::from_mode(0o600)).unwrap();
             let env = CliEnv {
                 grant_env: Some(grant_path.to_string_lossy().into_owned()),
+                engine_env: None,
                 runtime_root: Some(root.0.clone()),
                 timeout: Duration::from_secs(2),
             };
@@ -1244,346 +1162,9 @@ mod tests {
     }
 
     #[test]
-    fn maps_all_documented_commands_to_protocol_requests() {
-        let fixture = Fixture::new("commands");
-        let _server = FakeServer::start(&fixture.root.0, &fixture.data, echo_responder);
-
-        let (code, response, _) = fixture.run(&["capabilities"]);
-        assert_eq!(code, 0);
-        assert_eq!(response["ok"], true);
-        assert_eq!(response["result"]["method"], "capabilities");
-        assert_eq!(response["result"]["params"], json!({}));
-
-        let config = fixture.write_config(
-            "experiment.json",
-            json!({"strategy": "Baseline", "search": {"seed": 42}}),
-        );
-        let (code, response, _) = fixture.run(&[
-            "experiment",
-            "validate",
-            "--file",
-            &config,
-            "--request-id",
-            "req-42",
-        ]);
-        assert_eq!(code, 0);
-        assert_eq!(response["request_id"], "req-42");
-        assert_eq!(response["result"]["method"], "experiment.validate");
-        assert_eq!(
-            response["result"]["params"],
-            json!({"study_id": "study_1", "strategy": "Baseline", "search": {"seed": 42}})
-        );
-
-        let config_with_study = fixture.write_config(
-            "submit.json",
-            json!({"study_id": "study_other", "strategy": "Baseline"}),
-        );
-        let (code, response, _) = fixture.run(&[
-            "experiment",
-            "submit",
-            "--file",
-            &config_with_study,
-            "--request-id",
-            "submit-1",
-        ]);
-        assert_eq!(code, 0);
-        assert_eq!(response["request_id"], "submit-1");
-        assert_eq!(response["result"]["method"], "experiment.submit");
-        assert_eq!(
-            response["result"]["params"],
-            json!({"study_id": "study_other", "strategy": "Baseline"})
-        );
-
-        let (code, response, _) =
-            fixture.run(&["experiment", "list", "--limit", "10", "--offset", "5"]);
-        assert_eq!(code, 0);
-        assert_eq!(response["result"]["method"], "experiment.list");
-        assert_eq!(
-            response["result"]["params"],
-            json!({"study_id": "study_1", "limit": 10, "offset": 5})
-        );
-
-        let (code, response, _) = fixture.run(&["experiment", "list", "--study", "study_x"]);
-        assert_eq!(code, 0);
-        assert_eq!(response["result"]["params"], json!({"study_id": "study_x"}));
-
-        let (code, response, _) = fixture.run(&["study", "get", "study_x"]);
-        assert_eq!(code, 0);
-        assert_eq!(response["result"]["method"], "study.get");
-        assert_eq!(response["result"]["params"], json!({"study_id": "study_x"}));
-
-        let (code, response, _) = fixture.run(&["experiment", "get", "run_9"]);
-        assert_eq!(code, 0);
-        assert_eq!(response["result"]["method"], "experiment.get");
-        assert_eq!(
-            response["result"]["params"],
-            json!({"study_id": "study_1", "run_id": "run_9"})
-        );
-
-        let (code, response, _) =
-            fixture.run(&["experiment", "report", "--run-id", "run_9", "--limit", "20"]);
-        assert_eq!(code, 0);
-        assert_eq!(response["result"]["method"], "experiment.report");
-        assert_eq!(
-            response["result"]["params"],
-            json!({"study_id": "study_1", "run_id": "run_9", "limit": 20})
-        );
-
-        let (code, response, _) = fixture.run(&["experiment", "trials", "run_9", "--offset", "3"]);
-        assert_eq!(code, 0);
-        assert_eq!(response["result"]["method"], "experiment.trials");
-        assert_eq!(
-            response["result"]["params"],
-            json!({"study_id": "study_1", "run_id": "run_9", "offset": 3})
-        );
-
-        for action in ["pause", "resume", "cancel"] {
-            let (code, response, _) = fixture.run(&["experiment", action, "run_9"]);
-            assert_eq!(code, 0, "{action}");
-            assert_eq!(response["result"]["method"], format!("experiment.{action}"));
-            assert_eq!(
-                response["result"]["params"],
-                json!({"study_id": "study_1", "run_id": "run_9"})
-            );
-        }
-
-        let (code, response, _) = fixture.run(&[
-            "experiment",
-            "compare",
-            "--baseline",
-            "run_base",
-            "--candidate",
-            "run_cand",
-        ]);
-        assert_eq!(code, 0);
-        assert_eq!(response["result"]["method"], "experiment.compare");
-        assert_eq!(
-            response["result"]["params"],
-            json!({
-                "study_id": "study_1",
-                "baseline_id": "run_base",
-                "candidate_id": "run_cand"
-            })
-        );
-
-        let recommendation = fixture.write_config(
-            "recommendation.json",
-            json!({"run_id": "run_9", "summary": "更稳定"}),
-        );
-        let (code, response, _) =
-            fixture.run(&["recommendation", "submit", "--file", &recommendation]);
-        assert_eq!(code, 0);
-        assert_eq!(response["result"]["method"], "recommendation.submit");
-        assert_eq!(
-            response["result"]["params"],
-            json!({"study_id": "study_1", "run_id": "run_9", "summary": "更稳定"})
-        );
-
-        let (code, response, _) = fixture.run(&["experiment.get", "run_9"]);
-        assert_eq!(code, 0);
-        assert_eq!(response["result"]["method"], "experiment.get");
-
-        let requests = _server.requests();
-        assert_eq!(requests.len(), 15);
-        for request in &requests {
-            assert_eq!(request["protocol_version"], 1);
-            assert_eq!(request["grant_id"], "grant_01");
-            assert_eq!(request["token"], "secret-token");
-            assert!(protocol::is_valid_request_id(
-                request["request_id"].as_str().unwrap()
-            ));
-            assert!(request["params"].is_object());
-        }
-    }
-
-    #[test]
-    fn grant_flag_overrides_environment_and_missing_grant_fails_closed() {
-        let fixture = Fixture::new("grant");
-        let _server = FakeServer::start(&fixture.root.0, &fixture.data, echo_responder);
-        let alternate = fixture.root.0.join("alternate.json");
-        fs::write(
-            &alternate,
-            json!({
-                "grant_id": "grant_02",
-                "expires_at": u64::MAX,
-                "token": "other-token",
-                "study_id": "study_2",
-                "data_dir": fixture.data.to_string_lossy(),
-            })
-            .to_string(),
-        )
-        .unwrap();
-        fs::set_permissions(&alternate, fs::Permissions::from_mode(0o600)).unwrap();
-        let (code, _response, _) = fixture.run(&[
-            "capabilities",
-            "--grant",
-            alternate.to_string_lossy().as_ref(),
-        ]);
-        assert_eq!(code, 0);
-        let requests = _server.requests();
-        assert_eq!(requests.last().unwrap()["grant_id"], "grant_02");
-        assert_eq!(requests.last().unwrap()["token"], "other-token");
-
-        let no_grant_env = CliEnv {
-            grant_env: None,
-            runtime_root: Some(fixture.root.0.clone()),
-            timeout: Duration::from_secs(2),
-        };
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let args = vec!["capabilities".to_owned()];
-        let code = execute(&args, &no_grant_env, &mut out, &mut err);
-        assert_eq!(code, 4);
-        let value: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(value["ok"], false);
-        assert_eq!(value["error"]["code"], codes::UNAUTHORIZED);
-        assert!(!String::from_utf8_lossy(&err).is_empty());
-
-        fs::remove_file(&fixture.grant_path).unwrap();
-        let (code, response, _) = fixture.run(&["capabilities"]);
-        assert_eq!(code, 4);
-        assert_eq!(response["error"]["code"], codes::UNAUTHORIZED);
-    }
-
-    #[test]
-    fn returns_structured_errors_for_usage_config_and_missing_endpoint() {
-        let fixture = Fixture::new("errors");
-        let (code, response, _) = fixture.run(&["capabilities"]);
-        assert_eq!(code, 3);
-        assert_eq!(response["error"]["code"], codes::NOT_RUNNING);
-        assert_eq!(response["protocol_version"], 1);
-        assert!(protocol::is_valid_request_id(
-            response["request_id"].as_str().unwrap()
-        ));
-
-        let (code, response, _) = fixture.run(&["--request-id", "req-local", "unknown", "command"]);
-        assert_eq!(code, 2);
-        assert_eq!(response["error"]["code"], codes::INVALID_REQUEST);
-        assert_eq!(response["request_id"], "req-local");
-
-        let (code, response, _) = fixture.run(&["--bogus", "capabilities"]);
-        assert_eq!(code, 2);
-        assert_eq!(response["error"]["code"], codes::INVALID_REQUEST);
-
-        let (code, response, _) = fixture.run(&["experiment", "validate"]);
-        assert_eq!(code, 2);
-        assert_eq!(response["error"]["code"], codes::INVALID_REQUEST);
-
-        let bad = fixture.write_config("bad.json", json!({"ok": true}));
-        fs::write(&bad, "{not json").unwrap();
-        let (code, response, _) = fixture.run(&["experiment", "validate", "--file", &bad]);
-        assert_eq!(code, 6);
-        assert_eq!(response["error"]["code"], codes::INVALID_CONFIG);
-
-        let not_object = fixture.write_config("array.json", json!([1, 2]));
-        let (code, response, _) = fixture.run(&["experiment", "validate", "--file", &not_object]);
-        assert_eq!(code, 6);
-        assert_eq!(response["error"]["code"], codes::INVALID_CONFIG);
-
-        let (code, response, _) = fixture.run(&["model.enable", "x"]);
-        assert_eq!(code, 5);
-        assert_eq!(response["error"]["code"], codes::FORBIDDEN);
-
-        let config = fixture.write_config("experiment.json", json!({"strategy": "Baseline"}));
-        let (code, response, _) = fixture.run(&["experiment", "list", "--file", &config]);
-        assert_eq!(code, 2);
-        assert_eq!(response["error"]["code"], codes::INVALID_REQUEST);
-
-        // Endpoint exists but closed.
-        let paths = runtime::endpoint_paths(&fixture.data, Some(&fixture.root.0)).unwrap();
-        runtime::ensure_runtime_dir(&paths, Some(&fixture.root.0)).unwrap();
-        fs::write(
-            &paths.endpoint_file,
-            json!({
-                "protocol_version": 1,
-                "instance_id": "i",
-                "data_dir": paths.data_dir.to_string_lossy(),
-                "endpoint": paths.address,
-                "transport": paths.transport,
-                "listening": false,
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let (code, response, _) = fixture.run(&["capabilities"]);
-        assert_eq!(code, 3);
-        assert_eq!(response["error"]["code"], codes::NOT_RUNNING);
-        fs::remove_file(&paths.endpoint_file).unwrap();
-    }
-
-    #[test]
-    fn maps_business_errors_to_exit_codes_and_keeps_response_envelope() {
-        let fixture = Fixture::new("business");
-        let _server = FakeServer::start(&fixture.root.0, &fixture.data, |request| {
-            json!({
-                "protocol_version": 1,
-                "request_id": request["request_id"],
-                "ok": false,
-                "error": {"code": "quota_exceeded", "message": "研究额度已用尽"}
-            })
-        });
-        let (code, response, err) = fixture.run(&["capabilities", "--request-id", "quota-1"]);
-        assert_eq!(code, 9);
-        assert_eq!(response["ok"], false);
-        assert_eq!(response["request_id"], "quota-1");
-        assert_eq!(response["error"]["code"], "quota_exceeded");
-        assert_eq!(response["error"]["message"], "研究额度已用尽");
-        assert!(err.contains("quota_exceeded"));
-        assert!(response.get("result").is_none());
-    }
-
-    #[test]
-    fn rejects_invalid_business_responses_and_normalizes_transport_errors() {
-        let fixture = Fixture::new("invalid-response");
-        let server = FakeServer::start(&fixture.root.0, &fixture.data, |_request| {
-            json!({
-                "protocol_version": 1,
-                "request_id": "wrong-id",
-                "ok": true,
-                "result": {}
-            })
-        });
-        let (code, response, _) = fixture.run(&["capabilities"]);
-        assert_eq!(code, 11);
-        assert_eq!(response["error"]["code"], codes::ENGINE_UNAVAILABLE);
-        drop(server);
-
-        let server = FakeServer::start(&fixture.root.0, &fixture.data, |_| {
-            json!({
-                "protocol_version": 1,
-                "request_id": null,
-                "ok": false,
-                "error": {"code": "queue_full", "message": "连接数已达上限"}
-            })
-        });
-        let (code, response, _) = fixture.run(&["capabilities", "--request-id", "q-1"]);
-        assert_eq!(code, 10);
-        assert_eq!(response["request_id"], "q-1");
-        assert_eq!(response["error"]["code"], "queue_full");
-        drop(server);
-        let _ = fixture.root;
-    }
-
-    #[test]
-    fn indicator_import_uses_the_indicator_grant_and_maps_the_file_path() {
+    fn indicator_import_and_list_use_indicator_grant() {
         let fixture = Fixture::new("indicator-import");
         let _server = FakeServer::start(&fixture.root.0, &fixture.data, echo_responder);
-        let indicator_grant_path = runtime::indicator_grant_path(&fixture.data);
-        let indicator_grant = json!({
-            "grant_id": protocol::INDICATOR_GRANT_ID,
-            "expires_at": u64::MAX,
-            "token": "indicator-token",
-            "study_id": protocol::INDICATOR_STUDY_ID,
-            "data_dir": fixture.data.to_string_lossy(),
-        });
-        fs::create_dir_all(indicator_grant_path.parent().unwrap()).unwrap();
-        fs::write(&indicator_grant_path, indicator_grant.to_string()).unwrap();
-        fs::set_permissions(&indicator_grant_path, fs::Permissions::from_mode(0o600)).unwrap();
-        let env = CliEnv {
-            grant_env: Some(indicator_grant_path.to_string_lossy().into_owned()),
-            runtime_root: fixture.env.runtime_root.clone(),
-            timeout: fixture.env.timeout,
-        };
         let indicator_path = fixture.write_config(
             "agent-indicator.json",
             json!({
@@ -1592,14 +1173,13 @@ mod tests {
                 "plots": [{"title": "收盘", "value": "close"}]
             }),
         );
-        let args = [
+        let (code, response, _) = fixture.run(&[
             "indicator",
             "import",
             "--file",
             &indicator_path,
             "--no-activate",
-        ];
-        let (code, response, _) = fixture.run_with_env(&args, &env);
+        ]);
         assert_eq!(code, 0);
         assert_eq!(response["ok"], true);
         assert_eq!(response["result"]["method"], "indicator.import");
@@ -1612,10 +1192,38 @@ mod tests {
             json!({"path": canonical, "activate": false})
         );
 
+        let (code, response, _) = fixture.run(&["indicator", "list", "--request-id", "ind-1"]);
+        assert_eq!(code, 0);
+        assert_eq!(response["request_id"], "ind-1");
+        assert_eq!(response["result"]["method"], "indicator.list");
+
         let requests = _server.requests();
-        let last = requests.last().unwrap();
-        assert_eq!(last["grant_id"], protocol::INDICATOR_GRANT_ID);
-        assert_eq!(last["token"], "indicator-token");
-        assert_eq!(last["method"], "indicator.import");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["grant_id"], protocol::INDICATOR_GRANT_ID);
+        assert_eq!(requests[0]["token"], "indicator-token");
+    }
+
+    #[test]
+    fn returns_structured_errors_for_missing_endpoint_and_bad_args() {
+        let fixture = Fixture::new("errors");
+        let (code, response, _) = fixture.run(&["indicator", "list"]);
+        assert_eq!(code, 3);
+        assert_eq!(response["error"]["code"], codes::NOT_RUNNING);
+
+        let (code, response, _) = fixture.run(&["--request-id", "req-local", "unknown", "command"]);
+        assert_eq!(code, 2);
+        assert_eq!(response["error"]["code"], codes::INVALID_REQUEST);
+        assert_eq!(response["request_id"], "req-local");
+
+        fs::remove_file(&fixture.grant_path).unwrap();
+        let no_grant_env = CliEnv {
+            grant_env: Some(fixture.grant_path.to_string_lossy().into_owned()),
+            engine_env: None,
+            runtime_root: Some(fixture.root.0.clone()),
+            timeout: Duration::from_secs(2),
+        };
+        let (code, response, _) = fixture.run_with_env(&["indicator", "list"], &no_grant_env);
+        assert_eq!(code, 4);
+        assert_eq!(response["error"]["code"], codes::UNAUTHORIZED);
     }
 }

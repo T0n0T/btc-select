@@ -2,7 +2,7 @@
 import { computed } from 'vue';
 import type { ModelReport, TierMetric } from '@/types/ipc';
 import { formatProfitFactor, formatRatePercent, formatSignedPercent } from '@/utils/format';
-import { formatLabelSummary } from '@/utils/trainingOptions';
+import { formatLabelSummary } from '@/utils/labelSummary';
 
 const props = defineProps<{ report: ModelReport; tier: number }>();
 const sides = ['B', 'S'] as const;

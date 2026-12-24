@@ -18,12 +18,10 @@ import type {
   Period,
   SnapshotResponse,
   StateEvent,
-  StrategyMeta,
-  TrainOptions,
   TrendDisplayRule,
 } from '@/types/ipc';
 import { StateFrames } from './frames';
-import { findTrainingJob, getDataState, getJobState } from '@/utils/format';
+import { getDataState } from '@/utils/format';
 
 export type MainTab = 'watchlist' | 'training' | 'history' | 'settings';
 
@@ -33,7 +31,6 @@ export interface FeedbackState {
   at: number;
 }
 
-const TRAIN_PREF_KEY = 'btc-select:train-prefs:v1';
 const DEFAULT_TREND_RULE: TrendDisplayRule = {
   mode: 'strategy',
   period: '4h',
@@ -41,27 +38,6 @@ const DEFAULT_TREND_RULE: TrendDisplayRule = {
   slow: 48,
   neutralBps: 10,
 };
-
-type TrainPrefs = { trials: number; threads: number; history_days: number | 'full' };
-function loadTrainPrefs(): TrainPrefs {
-  const defaultThreads = Math.max(
-    1,
-    Math.min(4, Math.floor((typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4) / 2)),
-  );
-  try {
-    const raw = localStorage.getItem(TRAIN_PREF_KEY);
-    if (!raw) return { trials: 20, threads: defaultThreads, history_days: 1095 };
-    const parsed = JSON.parse(raw) as Partial<TrainPrefs>;
-    return {
-      history_days: parsed.history_days === 'full' || (typeof parsed.history_days === 'number' &&
-        Number.isSafeInteger(parsed.history_days) && parsed.history_days >= 820) ? parsed.history_days : 1095,
-      trials: typeof parsed.trials === 'number' && parsed.trials >= 1 ? Math.round(parsed.trials) : 20,
-      threads: typeof parsed.threads === 'number' && parsed.threads >= 1 ? Math.round(parsed.threads) : defaultThreads,
-    };
-  } catch {
-    return { trials: 20, threads: defaultThreads, history_days: 1095 };
-  }
-}
 
 export const useAppStore = defineStore('app', () => {
   const snapshot = shallowRef<Partial<SnapshotResponse> | null>(null);
@@ -87,12 +63,6 @@ export const useAppStore = defineStore('app', () => {
   const reportSymbol = ref<string>('');
   const checkedSymbols = ref<Set<string>>(new Set());
 
-  const initialPrefs = loadTrainPrefs();
-  const trainTrials = ref<number>(initialPrefs.trials);
-  const trainThreads = ref<number>(initialPrefs.threads);
-  const trainHistoryDays = ref(initialPrefs.history_days);
-  const selectedStrategy = ref<string>('');
-
   let mode: WindowRole = 'main';
   let frames = new StateFrames();
   let unlisten: (() => void) | null = null;
@@ -101,17 +71,6 @@ export const useAppStore = defineStore('app', () => {
   let missedRevision = false;
   let clockTimer: number | null = null;
   let lastTickerRows: number | null = null;
-
-  function saveTrainPrefs() {
-    try {
-      localStorage.setItem(
-        TRAIN_PREF_KEY,
-        JSON.stringify({ trials: trainTrials.value, threads: trainThreads.value, history_days: trainHistoryDays.value }),
-      );
-    } catch {
-      // Ignore storage errors
-    }
-  }
 
   function setFeedback(text: string, tone: FeedbackState['tone'] = 'info') {
     feedback.value = { text, tone, at: Date.now() };
@@ -143,11 +102,6 @@ export const useAppStore = defineStore('app', () => {
     );
     if (!reportSymbol.value || !reportPool.includes(reportSymbol.value)) {
       reportSymbol.value = reportPool[0] ?? '';
-    }
-
-    const strategies = next.strategies ?? [];
-    if (!selectedStrategy.value || !strategies.includes(selectedStrategy.value)) {
-      selectedStrategy.value = strategies[0] ?? '';
     }
 
     // Remove checked symbols that are no longer in watchlist or are actively syncing/paused
@@ -183,7 +137,7 @@ export const useAppStore = defineStore('app', () => {
     lastSnapshotAt.value = Date.now();
     if (mode === 'ticker') {
       if (patch.watchlist) void syncTickerWindowSize(patch.watchlist.length);
-    } else if (patch.watchlist || patch.models || patch.strategies || patch.data) {
+    } else if (patch.watchlist || patch.models || patch.data) {
       reconcileSelections(frames.data);
     }
   }
@@ -283,10 +237,7 @@ export const useAppStore = defineStore('app', () => {
   const signals = computed(() => snapshot.value?.signals ?? []);
   const threshold = computed(() => snapshot.value?.threshold ?? 70);
   const trendRule = computed(() => snapshot.value?.trendRule ?? DEFAULT_TREND_RULE);
-  const strategies = computed(() => snapshot.value?.strategies ?? []);
-  const builtinStrategies = computed(() => snapshot.value?.builtinStrategies ?? []);
   const models = computed(() => snapshot.value?.models ?? []);
-  const jobs = computed(() => snapshot.value?.jobs ?? {});
   const backendError = computed(() => snapshot.value?.error ?? '');
 
   const isOnline = computed(() => {
@@ -312,18 +263,6 @@ export const useAppStore = defineStore('app', () => {
     let count = 0;
     for (const d of Object.values(dataMap.value)) {
       if (getDataState(d) === 'syncing') count += 1;
-    }
-    return count;
-  });
-
-  const activeTrainCount = computed(() => {
-    let count = 0;
-    for (const [k, j] of Object.entries(jobs.value)) {
-      const lower = k.toLowerCase();
-      const isSyncKey = lower.startsWith('sync');
-      if (!isSyncKey && getJobState(j.status) === 'running') {
-        count += 1;
-      }
     }
     return count;
   });
@@ -436,98 +375,11 @@ export const useAppStore = defineStore('app', () => {
     });
   }
 
-  async function fetchStrategyMeta(strategy: string): Promise<StrategyMeta> {
-    return ipcRequest('strategy_meta', { strategy });
-  }
-
-  async function startTrain(
-    symbol: string,
-    strategy: string,
-    trials: number,
-    threads: number,
-    options?: TrainOptions,
-  ): Promise<boolean> {
-    trainTrials.value = trials;
-    trainThreads.value = threads;
-    selectedStrategy.value = strategy;
-    saveTrainPrefs();
-    const ok = await runAction(
-      `train:${symbol}`,
-      () =>
-        ipcRequest('train', {
-          symbol,
-          strategy,
-          trials,
-          threads,
-          history_days: trainHistoryDays.value,
-          ...(options && Object.keys(options).length > 0 ? { options } : {}),
-        }),
-      `已启动 ${symbol} 训练任务（${strategy}，最多 ${trials} 次试验，${threads} 线程），已启用模型继续盯盘。`,
-    );
-    return ok;
-  }
-
-  async function pauseTrain(symbol: string): Promise<boolean> {
-    const ok = await runAction(
-      `pause_train:${symbol}`,
-      () => ipcRequest('pause_train', { symbol }),
-      `已暂停 ${symbol} 训练任务，行情继续更新。`,
-    );
-    return ok;
-  }
-
-  async function resumeTrain(symbol: string, threads?: number): Promise<boolean> {
-    const existing = findTrainingJob(jobs.value, symbol)?.job;
-    const fromCheckpoint =
-      existing != null &&
-      (getJobState(existing.status) === 'interrupted' || Boolean(existing.resumable));
-    if (fromCheckpoint && threads != null) {
-      trainThreads.value = threads;
-      saveTrainPrefs();
-    }
-    const ok = await runAction(
-      `resume_train:${symbol}`,
-      () =>
-        ipcRequest('resume_train', {
-          symbol,
-          ...(threads != null ? { threads } : {}),
-        }),
-      fromCheckpoint
-        ? `已恢复 ${symbol} 断点续训（${existing?.strategy ?? '原策略'}，${existing?.trials ?? ''} 次试验）。`
-        : `已恢复 ${symbol} 训练任务。`,
-    );
-    return ok;
-  }
-
-  async function discardTrain(symbol: string): Promise<boolean> {
-    const ok = await runAction(
-      `discard_train:${symbol}`,
-      () => ipcRequest('discard_train', { symbol }),
-      `已清理 ${symbol} 未完成的训练断点。`,
-    );
-    return ok;
-  }
-
-  async function cancelTrain(symbol: string, discard = false): Promise<boolean> {
-    const ok = await runAction(
-      `cancel_train:${symbol}`,
-      () =>
-        ipcRequest('cancel_train', {
-          symbol,
-          ...(discard ? { discard: true } : {}),
-        }),
-      discard
-        ? `已停止 ${symbol} 训练任务，并清理未完成断点。`
-        : `已停止 ${symbol} 训练任务，断点已保留可续训。`,
-    );
-    return ok;
-  }
-
   async function activateModel(symbol: string, version: string): Promise<boolean> {
     const ok = await runAction(
       `activate:${symbol}:${version}`,
       () => ipcRequest('activate', { symbol, version }),
-      `已设置 ${symbol} 版本 ${version} 在下一根 15 分钟线收盘接管。`,
+      `已启用 ${symbol} 版本 ${version}，将在下一根 15 分钟线收盘接管。`,
     );
     return ok;
   }
@@ -626,37 +478,6 @@ export const useAppStore = defineStore('app', () => {
     );
   }
 
-  async function importStrategy(
-    source: string,
-    filename: string,
-    overwrite = false,
-  ): Promise<boolean> {
-    const ok = await runAction(
-      `import_strategy:${filename}`,
-      () =>
-        ipcRequest('import_strategy', {
-          source,
-          filename,
-          ...(overwrite ? { overwrite: true } : {}),
-        }),
-      overwrite ? `已覆盖更新策略文件 ${filename}。` : `已导入策略文件 ${filename}。`,
-    );
-    return ok;
-  }
-
-  async function deleteStrategy(name: string): Promise<boolean> {
-    const remaining = strategies.value.filter((strategy) => strategy !== name);
-    const ok = await runAction(
-      `delete_strategy:${name}`,
-      () => ipcRequest('delete_strategy', { name }),
-      `已删除自定义策略 ${name}。`,
-    );
-    if (ok && selectedStrategy.value === name) {
-      selectedStrategy.value = remaining[0] ?? '';
-    }
-    return ok;
-  }
-
   async function toggleTickerWindow(visible?: boolean): Promise<void> {
     const nextVisible = visible ?? !tickerVisible.value;
     const ok = await runAction(
@@ -740,10 +561,6 @@ export const useAppStore = defineStore('app', () => {
     chartModalSymbol,
     reportSymbol,
     checkedSymbols,
-    trainTrials,
-    trainThreads,
-    trainHistoryDays,
-    selectedStrategy,
     watchlist,
     capacity,
     quotes,
@@ -753,17 +570,12 @@ export const useAppStore = defineStore('app', () => {
     signals,
     threshold,
     trendRule,
-    strategies,
-    builtinStrategies,
     models,
-    jobs,
     backendError,
     tickerVisible,
     isOnline,
     latestQuoteAt,
     activeSyncCount,
-    activeTrainCount,
-    saveTrainPrefs,
     setFeedback,
     clearFeedback,
     generation,
@@ -778,12 +590,6 @@ export const useAppStore = defineStore('app', () => {
     pauseSync,
     resumeSync,
     fetchCandles,
-    fetchStrategyMeta,
-    startTrain,
-    pauseTrain,
-    resumeTrain,
-    discardTrain,
-    cancelTrain,
     activateModel,
     deactivateModel,
     deleteModel,
@@ -791,8 +597,6 @@ export const useAppStore = defineStore('app', () => {
     importModel,
     setThreshold,
     setTrendRule,
-    importStrategy,
-    deleteStrategy,
     toggleTickerWindow,
     openMainFromTicker,
     jumpToManageData,

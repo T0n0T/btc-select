@@ -4,8 +4,7 @@
 //! bridge reads imported files, hands operations to the main window (which owns
 //! the indicator store and JSON formula validator), and waits for the result so
 //! the CLI gets a real success, validation, or lookup error.
-use crate::control::{Dispatcher, EngineDispatcher};
-use crate::engine::Engine;
+use crate::control::Dispatcher;
 use crate::protocol::{self, codes};
 use crate::runtime;
 use serde_json::{json, Value};
@@ -314,10 +313,8 @@ fn single_line_message(raw: &str) -> String {
     }
 }
 
-/// Routes indicator control methods to the window bridge; all research
-/// methods continue through the existing supervised Python engine.
+/// Routes indicator control methods to the window bridge.
 pub struct IndicatorDispatcher {
-    pub engine: Engine,
     pub bridge: Arc<IndicatorBridge>,
 }
 
@@ -331,10 +328,7 @@ impl Dispatcher for IndicatorDispatcher {
         {
             return self.bridge.request_from_envelope(&params);
         }
-        EngineDispatcher {
-            engine: self.engine.clone(),
-        }
-        .dispatch(method, params)
+        Err("不支持的本机控制方法".into())
     }
 }
 

@@ -161,7 +161,6 @@ async def test_portable_ensemble_import_export_and_missing_input_policy(tmp_path
     from test_desktop import _build_model_package
 
     from btc_select.app import Desktop
-    from btc_select.research.store import install_schema
 
     files, X, expected = ensemble_files
     original = _build_model_package(
@@ -173,13 +172,28 @@ async def test_portable_ensemble_import_export_and_missing_input_policy(tmp_path
     )
     app = Desktop(tmp_path / "app")
     try:
-        install_schema(app.store)
         imported = await app.handle("import_model", {"path": str(original)})
         version = imported["version"]
         assert not imported["warnings"]
-        assert app.store.db.execute("SELECT count(*) FROM holdout_usage").fetchone()[0] == 0
-        with pytest.raises(ValueError, match="没有通过验收"):
-            await app.handle("activate", {"symbol": "BTC", "version": version})
+        await app.handle("activate", {"symbol": "BTC", "version": version})
+        pending = next(m for m in app.store.models(0) if m["version"] == version)
+        assert pending["pending"] and not pending["active"]
+        effective = app.store.db.execute(
+            "SELECT time FROM activations WHERE symbol='BTC' AND version=?", (version,)
+        ).fetchone()[0]
+        active = next(m for m in app.store.models(effective) if m["version"] == version)
+        assert active["active"] and not active["pending"]
+        app.store.commit_bars(
+            "BTC",
+            {"time": effective, "trend": "down", "sent": True},
+            [("BTC", effective, "B", 0.61, 0, 85000.0, version, 1200.0)],
+            [],
+        )
+        assert [s["version"] for s in app.store.live_signals(effective, 55, {"BTC"})] == [version]
+        assert app.store.live_signals(effective, 65, {"BTC"}) == []
+        app.store.deactivate("BTC", effective)
+        deact_time = effective + 900_000
+        assert app.store.live_signals(deact_time, 55, {"BTC"}) == []
         directory = app.root / "models" / version
         classifier = PortableClassifier(directory / "side_B")
         np.testing.assert_array_equal(classifier.predict_proba(X)[:, 1], expected)

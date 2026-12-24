@@ -110,7 +110,11 @@ def main():
     for packaged in packaged_files:
         if not packaged.is_file() or packaged.stat().st_size == 0:
             raise SystemExit(f"缺少打包产物: {packaged}")
-    for forbidden in (BUNDLE / "docs" / "research", BUNDLE / "engine" / "btc_select_studies"):
+    for forbidden in (
+        BUNDLE / "docs" / "research",
+        BUNDLE / "engine" / "btc_select_studies",
+        BUNDLE / "engine" / "btc_select" / "research",
+    ):
         if forbidden.exists():
             raise SystemExit(f"打包内容混入了不该分发的目录: {forbidden}")
     # Exercise the copied interpreter, rather than the original virtualenv.
@@ -119,7 +123,7 @@ def main():
             str(runtime / "python.exe"), "-B", "-c",
             (
                 "import ccxt.pro, czsc, talib, xgboost, win32job; "
-                "from btc_select import app; from btc_select.ml import training; from btc_select.strategies import loader as strategy; print(training.FREQTRADE_VERSION)"
+                "from btc_select import app, cli; from btc_select.ml import training; from btc_select.strategies import loader as strategy; print(training.FREQTRADE_VERSION)"
             ),
         ],
         cwd=BUNDLE / "engine",

@@ -36,7 +36,7 @@ const store = useAppStore();
 
 const TABS: { key: MainTab; label: string; icon: Component }[] = [
   { key: 'watchlist', label: '自选看盘', icon: CandlestickChart },
-  { key: 'training', label: '训练验证', icon: Cpu },
+  { key: 'training', label: '模型管理', icon: Cpu },
   { key: 'history', label: '信号记录', icon: BellRing },
   { key: 'settings', label: '设置', icon: Settings },
 ];
@@ -107,7 +107,6 @@ const statusTimestampText = computed(() => {
 const rightFooterStatus = computed(() => {
   const parts: string[] = [];
   if (store.activeSyncCount > 0) parts.push(`同步中 ${store.activeSyncCount}`);
-  if (store.activeTrainCount > 0) parts.push(`训练中 ${store.activeTrainCount}`);
   if (parts.length === 0) parts.push(`提醒门槛 ${store.threshold}%`);
   return parts.join(' · ');
 });
@@ -164,12 +163,7 @@ const feedbackIcon = computed(() => {
           <component :is="tab.icon" :size="14" aria-hidden="true" />
           <span>{{ tab.label }}</span>
           <span
-            v-if="tab.key === 'training' && store.activeTrainCount > 0"
-            class="tab-dot"
-            title="有训练任务运行中"
-          />
-          <span
-            v-else-if="tab.key === 'settings' && store.activeSyncCount > 0"
+            v-if="tab.key === 'settings' && store.activeSyncCount > 0"
             class="tab-dot"
             title="有历史数据正在同步"
           />

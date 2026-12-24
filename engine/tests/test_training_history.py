@@ -5,10 +5,8 @@ import pandas as pd
 import pytest
 
 from btc_select.ml.experiment_config import capabilities, resolve_config
-from btc_select.research.reports import project_report
-from btc_select.research.snapshots import create_snapshot, load_snapshot
 from btc_select.ml.training import _apply_data_cutoff, train
-from btc_select.ml.validation import STEP, split_research_and_sealed, training_history
+from btc_select.ml.validation import split_research_and_sealed, training_history
 from test_training import _install_fast_mock_strategy, _make_structured_ohlcv
 
 
@@ -17,13 +15,12 @@ def test_history_resolution_and_projection():
     base = resolve_config({"history_days": "full"})
     assert resolve_config({}, baseline=base)["history_days"] == "full"
     assert resolve_config({"history_days": 900}, baseline=base)["history_days"] == 900
-    assert project_report({}, base)["config"]["history_days"] == "full"
     for bad in (False, None, 0, -1, 819, 830.0, "1095", {}, []):
         with pytest.raises(ValueError, match="history_days"):
             resolve_config({"history_days": bad})
 
 
-def test_snapshot_and_checkpoint_use_selected_days_without_moving_end(tmp_path):
+def test_checkpoint_uses_selected_days_without_moving_end():
     frame = _make_structured_ohlcv(days=1400, start="2020-01-01")
     original = frame.copy()
     selected = training_history(frame, 1095)
@@ -31,22 +28,16 @@ def test_snapshot_and_checkpoint_use_selected_days_without_moving_end(tmp_path):
     cp = {}
     _apply_data_cutoff(selected, cp)
     pd.testing.assert_frame_equal(selected, _apply_data_cutoff(frame, cp))
-    saved = create_snapshot(tmp_path, frame.drop(index=1), "BTC")
-    assert saved["research_bars"] == 730 * 96
-    assert saved["sealed_bars"] == 365 * 96
-    assert pd.Timestamp(saved["start"]) == selected.date.iloc[0]
-    assert pd.Timestamp(saved["end_exclusive"]) == frame.date.iloc[-1] + STEP
+    split = split_research_and_sealed(frame)
     narrow = training_history(
-        load_snapshot(tmp_path, saved["snapshot_id"]),
+        split["research"],
         820,
-        research_boundary=pd.Timestamp(saved["sealed_start"]),
+        research_boundary=split["sealed_start"],
     )
     assert len(narrow) == 455 * 96
     assert narrow.date.iloc[0] == frame.date.iloc[-820 * 96]
     assert len(training_history(frame, "full")) == len(original)
     pd.testing.assert_frame_equal(frame, original)
-    with pytest.raises(ValueError, match="连续"):
-        create_snapshot(tmp_path, frame.drop(index=len(frame) - 100), "BTC")
 
 
 def test_manual_and_research_ranges_match_through_deferred_evaluation(tmp_path, monkeypatch):
