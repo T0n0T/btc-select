@@ -19,6 +19,9 @@ import {
 } from '@/utils/format';
 
 const DRAG_THRESHOLD_PX = 6;
+const TICKER_WIDTH = 276;
+const TICKER_ROW_HEIGHT = 24;
+const TICKER_VERTICAL_PADDING = 4;
 
 const store = useAppStore();
 const prefs = usePrefsStore();
@@ -32,9 +35,9 @@ onMounted(() => {
   observer = new ResizeObserver(() => {
     if (!store.snapshot || !store.capacity) return;
     const rows = Math.max(1, store.watchlist.length);
-    const height = 8 + 38 * Math.min(rows, store.capacity);
+    const height = TICKER_VERTICAL_PADDING + TICKER_ROW_HEIGHT * Math.min(rows, store.capacity);
     if (
-      Math.abs(window.innerWidth - 435) > 1 ||
+      Math.abs(window.innerWidth - TICKER_WIDTH) > 1 ||
       Math.abs(window.innerHeight - height) > 1
     ) {
       void resizeTickerWindow(rows);
@@ -159,7 +162,7 @@ const rows = computed(() => store.watchlist.map(getRowData));
         "
         @click="handleRowClick(row.symbol)"
       >
-        <CoinBadge :symbol="row.symbol" :size="20" />
+        <CoinBadge :symbol="row.symbol" :size="13" />
 
         <b>{{ formatPrice(row.symbol, row.quote?.price) }}</b>
 
@@ -212,12 +215,12 @@ const rows = computed(() => store.watchlist.map(getRowData));
       class="ticker-empty"
       @click="handleRowClick()"
     >
-      <WifiOff :size="14" aria-hidden="true" />
+      <WifiOff :size="11" aria-hidden="true" />
       <span>未连接服务 · 点击打开主窗口</span>
     </button>
 
     <button v-else class="ticker-empty" @click="handleRowClick()">
-      <Plus :size="14" aria-hidden="true" />
+      <Plus :size="11" aria-hidden="true" />
       <span>添加自选合约</span>
     </button>
   </div>
@@ -228,5 +231,9 @@ const rows = computed(() => store.watchlist.map(getRowData));
   display: inline-flex;
   justify-content: flex-end;
   align-items: center;
+}
+
+.ticker-row :deep(.coin-badge) {
+  gap: 3px;
 }
 </style>

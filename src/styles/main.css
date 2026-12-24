@@ -1142,16 +1142,16 @@ th,
   opacity: 1;
 }
 
-/* Native Floating Ticker Window (435px width, 38px rows + 8px vertical padding/border) */
+/* Native Floating Ticker Window (276px width, 24px rows + 4px vertical padding/border) */
 .ticker-shell {
   box-sizing: border-box;
   width: 100%;
-  max-width: 435px;
+  max-width: 276px;
   height: 100%;
   background: var(--ticker-bg);
   border: 1px solid var(--ticker-border);
-  border-radius: 10px;
-  padding: 3px 11px 3px 19px;
+  border-radius: 5px;
+  padding: 1px 6px 1px 10px;
   position: relative;
   color: var(--text-light);
   overflow: hidden;
@@ -1195,7 +1195,7 @@ body.ticker-transparent .ticker-shell,
   top: 0;
   bottom: 0;
   left: 0;
-  width: 17px;
+  width: 9px;
   display: grid;
   place-items: center;
   cursor: grab;
@@ -1207,23 +1207,24 @@ body.ticker-transparent .ticker-shell,
 
 .ticker-grip::after {
   content: '';
-  width: 8px;
-  height: 22px;
-  background: radial-gradient(circle, var(--ticker-grip) 1px, transparent 1.2px) 0 0 / 4px 5px;
+  width: 4px;
+  height: 14px;
+  background: radial-gradient(circle, var(--ticker-grip) 0.8px, transparent 1px) 0 0 / 3px 3.5px;
 }
 
 .ticker-row {
   box-sizing: border-box;
   display: grid;
-  grid-template-columns: 112px 84px 62px 54px minmax(0, 1fr);
+  grid-template-columns: 52px 58px 44px 38px minmax(0, 1fr);
   align-items: center;
   text-align: right;
-  gap: 6px;
+  gap: 3px;
   width: 100%;
-  height: 38px;
-  font-size: 13px;
-  padding: 0 2px;
-  border-radius: 5px;
+  height: 24px;
+  font-size: 10px;
+  line-height: 1;
+  padding: 0 1px;
+  border-radius: 3px;
 }
 
 .ticker-row > * {
@@ -1255,12 +1256,12 @@ body.ticker-transparent .ticker-shell,
 .ticker-empty {
   box-sizing: border-box;
   width: 100%;
-  height: 38px;
+  height: 24px;
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  font-size: 12px;
+  gap: 4px;
+  font-size: 10px;
   font-weight: 500;
   color: var(--gold);
 }
@@ -1273,13 +1274,13 @@ body.ticker-transparent .ticker-shell,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  height: 22px;
-  border-radius: 5px;
+  gap: 2px;
+  height: 16px;
+  border-radius: 3px;
   font-weight: 650;
   background: var(--pill-neutral-bg);
-  font-size: 11.5px;
-  padding: 0 6px;
+  font-size: 9.5px;
+  padding: 0 4px;
   white-space: nowrap;
   text-shadow: none;
 }

@@ -45,6 +45,9 @@ const emit = defineEmits<{
 
 const store = useAppStore();
 const showEmptySide = ref(false);
+const CONFIRM_POPOVER_STYLE = {
+  maxWidth: 'min(400px, calc(100vw - 24px))',
+} as const;
 
 const isWaveReport = computed(
   () =>
@@ -225,6 +228,7 @@ function handleThresholdChange(e: Event): void {
             v-if="!inspectedModel.active && !inspectedModel.pending"
             positive-text="确认启用"
             negative-text="取消"
+            :style="CONFIRM_POPOVER_STYLE"
             @positive-click="emit('activate-model', inspectedModel.symbol, inspectedModel.version)"
           >
             <template #trigger>
@@ -237,7 +241,7 @@ function handleThresholdChange(e: Event): void {
                 启用版本
               </button>
             </template>
-            <span>
+            <span class="confirm-copy">
               确认启用 {{ inspectedModel.symbol }} {{ inspectedModel.version }}？将在下一根 15
               分钟 K 线收盘（{{ nextEvalText }}）按当前提醒门槛（{{ store.threshold }}%）接管盯盘。
             </span>
@@ -247,6 +251,7 @@ function handleThresholdChange(e: Event): void {
             v-if="inspectedModel.pending"
             positive-text="确认取消待接管"
             negative-text="保留"
+            :style="CONFIRM_POPOVER_STYLE"
             @positive-click="emit('deactivate-model', inspectedModel.symbol)"
           >
             <template #trigger>
@@ -258,7 +263,7 @@ function handleThresholdChange(e: Event): void {
                 取消待接管
               </button>
             </template>
-            <span>
+            <span class="confirm-copy">
               确认取消 {{ inspectedModel.symbol }} {{ inspectedModel.version }}
               的待接管安排？当前正在盯盘的版本不受影响。
             </span>
@@ -268,6 +273,7 @@ function handleThresholdChange(e: Event): void {
             v-if="inspectedModel.active"
             positive-text="确认停用盯盘"
             negative-text="取消"
+            :style="CONFIRM_POPOVER_STYLE"
             @positive-click="emit('deactivate-active', inspectedModel.symbol)"
           >
             <template #trigger>
@@ -279,7 +285,7 @@ function handleThresholdChange(e: Event): void {
                 停用盯盘
               </button>
             </template>
-            <span>
+            <span class="confirm-copy">
               确认停用 {{ inspectedModel.symbol }} {{ inspectedModel.version }}？
               将在下一根 15 分钟 K 线收盘（{{ nextEvalText }}
               ）生效，之后仅恢复基线趋势预览且不再触发 B/S 信号。
@@ -313,6 +319,7 @@ function handleThresholdChange(e: Event): void {
             v-if="inspectedModel.deletable"
             positive-text="确认删除"
             negative-text="取消"
+            :style="CONFIRM_POPOVER_STYLE"
             @positive-click="emit('delete-model', inspectedModel)"
           >
             <template #trigger>
@@ -328,7 +335,7 @@ function handleThresholdChange(e: Event): void {
                 <span>删除版本</span>
               </button>
             </template>
-            <span>
+            <span class="confirm-copy">
               确认删除模型版本 {{ inspectedModel.symbol }} {{ inspectedModel.version }}？
               将同时清理 models/{{ inspectedModel.version }} 磁盘目录，操作不可撤销。
             </span>
@@ -608,5 +615,14 @@ function handleThresholdChange(e: Event): void {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+.confirm-copy {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
 }
 </style>

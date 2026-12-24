@@ -25,9 +25,9 @@ use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Size, State, Theme, WebviewWindow,
 };
 
-const TICKER_WIDTH: f64 = 435.0;
-const TICKER_ROW_HEIGHT: f64 = 38.0;
-const TICKER_VERTICAL_PADDING: f64 = 8.0;
+const TICKER_WIDTH: f64 = 276.0;
+const TICKER_ROW_HEIGHT: f64 = 24.0;
+const TICKER_VERTICAL_PADDING: f64 = 4.0;
 const PREFS_EVENT: &str = "btc-select:prefs";
 const OPEN_SETTINGS_EVENT: &str = "btc-select:open-settings";
 
@@ -710,7 +710,11 @@ fn main() {
             let _ = window.set_always_on_top(true);
             #[cfg(target_os = "windows")]
             let _ = window.set_shadow(false);
-            let _ = set_ticker_size(&window, TICKER_WIDTH, 84.0);
+            let _ = set_ticker_size(
+                &window,
+                TICKER_WIDTH,
+                TICKER_VERTICAL_PADDING + TICKER_ROW_HEIGHT * 2.0,
+            );
             restore_ticker_position(&window, initial_x, initial_y);
             if initial_visible {
                 let _ = window.show();
