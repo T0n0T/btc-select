@@ -6,15 +6,15 @@
 
 趋势研究当前没有证明可用的连续状态预测模型。桌面行情状态可沿用策略当前状态、改为自定义均线状态或隐藏。它只描述已收盘行情，不代表预测能力。研究结论与边界见 [TrendState 4H](docs/trend-state-4h.md)。
 
-当前源码为 `0.1.3-rc.2`，`release/` 内已有安装包可能早于源码，新功能请重新构建。
+当前源码为 `0.1.3-rc.3`，`release/` 内已有安装包可能早于源码，新功能请重新构建。
 
 ## 安装与运行
 
 **Ubuntu 24.04 x86_64**（内置 Python、Freqtrade、CZSC 与 CPU 版 XGBoost；系统需 GTK 3、WebKitGTK 4.1、libgomp、Ayatana AppIndicator）：
 
 ~~~sh
-(cd release && sha256sum -c btc-select_0.1.3-rc.2_amd64.deb.sha256)
-sudo apt install ./release/btc-select_0.1.3-rc.2_amd64.deb
+(cd release && sha256sum -c btc-select_0.1.3-rc.3_amd64.deb.sha256)
+sudo apt install ./release/btc-select_0.1.3-rc.3_amd64.deb
 btc-select
 ~~~
 
