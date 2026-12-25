@@ -6,19 +6,19 @@
 
 趋势研究当前没有证明可用的连续状态预测模型。桌面行情状态可沿用策略当前状态、改为自定义均线状态或隐藏。它只描述已收盘行情，不代表预测能力。研究结论与边界见 [TrendState 4H](docs/trend-state-4h.md)。
 
-当前源码为 `0.1.3-rc.1`，`release/` 内已有安装包可能早于源码，新功能请重新构建。
+当前源码为 `0.1.3-rc.2`，`release/` 内已有安装包可能早于源码，新功能请重新构建。
 
 ## 安装与运行
 
 **Ubuntu 24.04 x86_64**（内置 Python、Freqtrade、CZSC 与 CPU 版 XGBoost；系统需 GTK 3、WebKitGTK 4.1、libgomp、Ayatana AppIndicator）：
 
 ~~~sh
-(cd release && sha256sum -c btc-select_0.1.3-rc.1_amd64.deb.sha256)
-sudo apt install ./release/btc-select_0.1.3-rc.1_amd64.deb
+(cd release && sha256sum -c btc-select_0.1.3-rc.2_amd64.deb.sha256)
+sudo apt install ./release/btc-select_0.1.3-rc.2_amd64.deb
 btc-select
 ~~~
 
-**Windows x64**：发布产物为未签名的当前用户 NSIS 安装包（需 WebView2，缺少时自动下载）。Windows 实装尚未在本机验证。
+**Windows x64**：发布产物包含未签名的当前用户 NSIS 安装包（需 WebView2，缺少时自动下载）与便携版 `btc-select_<版本>_x64-portable.zip`。便携版完整解压后直接运行同目录的 `btc-select.exe`（需系统已安装 WebView2，Windows 10/11 通常自带），命令行工具为 `btc-select-ctl.exe`。Windows 实装尚未在本机验证。
 
 **源码运行**（可直连 OKX 时省略代理）：
 

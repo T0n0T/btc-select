@@ -123,6 +123,62 @@ jobs:
           $installers = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe)
           if ($installers.Count -ne 1) { throw "Expected exactly one NSIS installer, found $($installers.Count)" }
           Copy-Item $installers[0].FullName "release/btc-select_${version}_x64-setup.exe"
+      - name: Build portable package
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $bundle = 'src-tauri/target/windows-bundle'
+          $binary = 'src-tauri/target/release/btc-select.exe'
+          if (!(Test-Path $binary)) { throw 'Portable executable missing' }
+          $name = "btc-select_${version}_x64-portable"
+          $staging = Join-Path $env:RUNNER_TEMP 'btc-select-portable'
+          if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
+          $root = Join-Path $staging $name
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Copy-Item $binary $root
+          Copy-Item -Path (Join-Path $bundle '*') -Destination $root -Recurse -Force
+          foreach ($required in @(
+            'btc-select.exe',
+            'btc-select-ctl.exe',
+            'engine/.venv/python.exe',
+            'engine/btc_select/__init__.py',
+            'examples/agent-experiment.json',
+            'docs/agent-training.md',
+            'scripts/smoke-packaged.py',
+            'README.md'
+          )) {
+            if (!(Test-Path (Join-Path $root $required))) { throw "Portable package missing $required" }
+          }
+          foreach ($forbidden in @('docs/research', 'engine/btc_select/research', 'engine/btc_select_studies')) {
+            if (Test-Path (Join-Path $root $forbidden)) { throw "Portable package contains forbidden path $forbidden" }
+          }
+          $releaseDir = (Resolve-Path release).Path
+          $archive = Join-Path $releaseDir "${name}.zip"
+          Push-Location $staging
+          try {
+            & tar.exe -a -c -f $archive $name
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+      - name: Extract and check portable package
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $name = "btc-select_${version}_x64-portable"
+          $archive = (Get-ChildItem "release/${name}.zip").FullName
+          $extract = Join-Path $env:RUNNER_TEMP 'btc-select-portable-smoke'
+          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+          Expand-Archive -LiteralPath $archive -DestinationPath $extract
+          $root = Join-Path $extract $name
+          if (!(Test-Path "$root/btc-select.exe")) { throw 'Portable executable missing' }
+          if (!(Test-Path "$root/btc-select-ctl.exe")) { throw 'Portable CLI missing' }
+          if (!(Test-Path "$root/examples/agent-experiment.json")) { throw 'Portable example config missing' }
+          if (!(Test-Path "$root/docs/agent-training.md")) { throw 'Portable agent guide missing' }
+          Push-Location $env:TEMP
+          try {
+            & "$root/engine/.venv/python.exe" "$root/scripts/smoke-packaged.py"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          $file = Get-Item $archive
+          $hash = (Get-FileHash -Algorithm SHA256 $file.FullName).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText("$($file.FullName).sha256", "$hash  $($file.Name)`n", [System.Text.Encoding]::ASCII)
       - name: Install and check packaged engine
         run: |
           $installer = (Get-ChildItem release/*-setup.exe).FullName
@@ -146,6 +202,7 @@ jobs:
           name: windows-x64
           path: |
             release/*-setup.exe
+            release/*-portable.zip
             release/*.sha256
           if-no-files-found: error
           compression-level: 0
@@ -171,7 +228,7 @@ jobs:
           cd release
           version=${RELEASE_TAG#v}
           assets=()
-          for file in "btc-select_${version}_amd64.deb" "btc-select_${version}_x64-setup.exe"; do
+          for file in "btc-select_${version}_amd64.deb" "btc-select_${version}_x64-setup.exe" "btc-select_${version}_x64-portable.zip"; do
             test -s "$file"
             sha256sum "$file" | diff - "$file.sha256"
             assets+=("$file" "$file.sha256")
