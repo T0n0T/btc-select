@@ -494,10 +494,12 @@ function handleCrosshairMove(param: MouseEventParams<Time>) {
 function initChart() {
   if (!plotRef.value || chart) return;
   const palette = currentPalette();
+  const theme = buildChartThemeOptions(palette);
 
   chart = createChart(plotRef.value, {
     autoSize: true,
-    ...buildChartThemeOptions(palette),
+    ...theme,
+    layout: { ...theme.layout, attributionLogo: false },
     rightPriceScale: {
       borderVisible: false,
       scaleMargins: { top: 0.08, bottom: 0.08 },

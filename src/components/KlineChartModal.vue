@@ -385,7 +385,7 @@ onBeforeUnmount(() => {
             target="_blank"
             rel="noopener noreferrer"
           >
-            TradingView Lightweight Charts™ · Copyright (c) 2026 TradingView, Inc.
+            Powered by TradingView
           </a>
         </footer>
       </div>

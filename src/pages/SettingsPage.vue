@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { Database, Palette, PanelTop, ScrollText } from '@lucide/vue';
+import { Database, Info, Palette, PanelTop, ScrollText } from '@lucide/vue';
 import { type Component, ref } from 'vue';
+import SettingsAboutSection from '@/components/settings/SettingsAboutSection.vue';
 import SettingsAppearanceSection from '@/components/settings/SettingsAppearanceSection.vue';
 import SettingsDataSection from '@/components/settings/SettingsDataSection.vue';
 import SettingsLogsSection from '@/components/settings/SettingsLogsSection.vue';
 import SettingsTickerSection from '@/components/settings/SettingsTickerSection.vue';
 import { useAppStore } from '@/stores/app';
 
-type SettingsSectionId = 'data' | 'appearance' | 'ticker' | 'logs';
+type SettingsSectionId = 'data' | 'appearance' | 'ticker' | 'logs' | 'about';
 
 const store = useAppStore();
 
@@ -16,6 +17,7 @@ const NAV_ITEMS: readonly { id: SettingsSectionId; label: string; icon: Componen
   { id: 'appearance', label: '外观与配色', icon: Palette },
   { id: 'ticker', label: '悬浮条与提醒', icon: PanelTop },
   { id: 'logs', label: '日志与诊断', icon: ScrollText },
+  { id: 'about', label: '关于', icon: Info },
 ];
 
 const activeSection = ref<SettingsSectionId>('data');
@@ -101,6 +103,11 @@ function handleMainScroll() {
       <!-- 4. Logs & Diagnostics -->
       <section :ref="(el) => setSectionRef('logs', el)" class="flat-section">
         <SettingsLogsSection />
+      </section>
+
+      <!-- 5. About -->
+      <section :ref="(el) => setSectionRef('about', el)" class="flat-section">
+        <SettingsAboutSection />
       </section>
     </div>
   </div>
