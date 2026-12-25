@@ -1,5 +1,6 @@
 import type { IChartApi, ISeriesApi } from 'lightweight-charts';
 import { computed, ref, watch } from 'vue';
+import { isDesktopRuntime, pickIndicatorFile } from '@/api/ipc';
 import { ImportedIndicatorLayer } from '@/charts/importedIndicatorLayer';
 import { useImportedIndicatorsStore } from '@/stores/importedIndicators';
 import type { Candle } from '@/types/ipc';
@@ -17,6 +18,7 @@ export function useKlineImportedIndicators(getCandles: () => readonly Candle[]) 
   importedIndicators.init();
 
   const formulaPopoverOpen = ref(false);
+  const formulaPicking = ref(false);
   const formulaImportError = ref('');
   const formulaRuntimeError = ref('');
   const activeImportedRecord = computed(() => importedIndicators.activeRecord);
@@ -64,6 +66,23 @@ export function useKlineImportedIndicators(getCandles: () => readonly Candle[]) 
 
   function clearFormulaImportError() {
     formulaImportError.value = '';
+  }
+
+  async function pickFormulaFile() {
+    formulaImportError.value = '';
+    if (!isDesktopRuntime() || formulaPicking.value) return;
+    formulaPicking.value = true;
+    try {
+      const picked = await pickIndicatorFile();
+      if (!picked) return;
+      importedIndicators.importFile(picked.file_name, picked.content);
+      formulaPopoverOpen.value = false;
+    } catch (error) {
+      formulaImportError.value = importedErrorText(error);
+      formulaPopoverOpen.value = true;
+    } finally {
+      formulaPicking.value = false;
+    }
   }
 
   async function handleFormulaFileChange(event: Event) {
@@ -120,6 +139,7 @@ export function useKlineImportedIndicators(getCandles: () => readonly Candle[]) 
   return {
     activeImportedRecord,
     formulaPopoverOpen,
+    formulaPicking,
     formulaImportError,
     formulaRuntimeError,
     bindLayer,
@@ -127,6 +147,7 @@ export function useKlineImportedIndicators(getCandles: () => readonly Candle[]) 
     renderImportedIndicator,
     resetImportedRenderer,
     clearFormulaImportError,
+    pickFormulaFile,
     handleFormulaFileChange,
     activateImportedIndicator,
     deactivateImportedIndicator,

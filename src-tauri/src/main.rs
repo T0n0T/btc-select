@@ -6,7 +6,9 @@
 use btc_select::{
     control::{ControlConfig, ControlServer},
     engine::Engine,
-    indicator_import::{ensure_agent_grant, IndicatorBridge, IndicatorDispatcher},
+    indicator_import::{
+        ensure_agent_grant, read_indicator_file, IndicatorBridge, IndicatorDispatcher,
+    },
     instance::InstanceLock,
     logger, runtime,
 };
@@ -412,6 +414,41 @@ async fn pick_model_package(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+async fn pick_indicator_file(app: AppHandle) -> Result<Option<Value>, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut builder = app
+        .dialog()
+        .file()
+        .set_title("选择主图 JSON 指标文件")
+        .add_filter("JSON 指标文件", &["json"]);
+    if let Ok(window) = main_window(&app) {
+        builder = builder.set_parent(&window);
+    }
+    builder.pick_file(move |picked| {
+        let _ = tx.send(picked);
+    });
+    let Some(file_path) = rx.await.map_err(|_| "文件选择对话框已中断".to_owned())? else {
+        return Ok(None);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|_| "无法读取所选文件的本地路径".to_owned())?;
+    logger::info(
+        "dialog",
+        format!("picked indicator file: {}", path.display()),
+    );
+    let (file_name, content) = tokio::task::spawn_blocking(move || read_indicator_file(&path))
+        .await
+        .map_err(|_| "读取指标文件任务已中断".to_owned())??;
+    Ok(Some(json!({
+        "file_name": file_name,
+        "content": content,
+    })))
+}
+
+#[tauri::command]
 fn get_logs_info(state: State<'_, Engine>) -> Value {
     logger::init(&state.data).info_json()
 }
@@ -745,6 +782,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             request,
             pick_model_package,
+            pick_indicator_file,
             get_logs_info,
             read_log_tail,
             clear_log,

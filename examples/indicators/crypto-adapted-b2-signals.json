@@ -73,6 +73,6 @@
   "signals": [
     { "title": "阳包阴", "when": "yangEngulf", "shape": "arrowup", "position": "below", "color": "orange", "text": "阳包阴", "size": "small" },
     { "title": "B2", "when": "b2", "shape": "arrowup", "position": "below", "color": "red", "text": "B2", "size": "small" },
-    { "title": "卖出", "when": "sell", "shape": "arrowdown", "position": "above", "color": "lime", "text": "←卖出", "size": "small" }
+    { "title": "卖出", "when": "sell", "shape": "arrowdown", "position": "above", "color": "lime", "text": "卖出", "size": "small" }
   ]
 }

@@ -124,12 +124,28 @@ export async function ipcRequest<M extends IpcMethod>(
   }
 }
 
+export interface PickedIndicatorFile {
+  file_name: string;
+  content: string;
+}
+
 export async function pickModelPackage(): Promise<string | null> {
   if (!isDesktopRuntime()) {
     throw new Error('未检测到 Tauri 桌面运行时，请通过桌面客户端启动 BTC Select');
   }
   try {
     return await invoke<string | null>('pick_model_package');
+  } catch (err) {
+    throw new Error(formatIpcError(err));
+  }
+}
+
+export async function pickIndicatorFile(): Promise<PickedIndicatorFile | null> {
+  if (!isDesktopRuntime()) {
+    throw new Error('未检测到 Tauri 桌面运行时，请通过桌面客户端启动 BTC Select');
+  }
+  try {
+    return await invoke<PickedIndicatorFile | null>('pick_indicator_file');
   } catch (err) {
     throw new Error(formatIpcError(err));
   }

@@ -151,9 +151,10 @@ const {
 
 const {
   formulaPopoverOpen,
+  formulaPicking,
   formulaImportError,
   formulaRuntimeError,
-  clearFormulaImportError,
+  pickFormulaFile,
   handleFormulaFileChange,
   activateImportedIndicator,
   deactivateImportedIndicator,
@@ -655,9 +656,10 @@ onBeforeUnmount(() => {
       :display-kdj="displayKdj"
       :latest-bar="latestBar"
       :latest-macd="latestMacd"
+      :picking-formula="formulaPicking"
       :formula-import-error="formulaImportError"
       :formula-runtime-error="formulaRuntimeError"
-      @pick-formula="clearFormulaImportError"
+      @pick-formula="pickFormulaFile"
       @formula-file-change="handleFormulaFileChange"
       @activate-formula="activateImportedIndicator"
       @deactivate-formula="deactivateImportedIndicator"

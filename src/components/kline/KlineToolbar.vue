@@ -13,6 +13,7 @@ import {
 } from '@lucide/vue';
 import { NInputNumber, NPopover } from 'naive-ui';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { isDesktopRuntime } from '@/api/ipc';
 import { useImportedIndicatorsStore } from '@/stores/importedIndicators';
 import { usePrefsStore } from '@/stores/prefs';
 import type { Candle, Period } from '@/types/ipc';
@@ -55,11 +56,13 @@ const props = withDefaults(
     latestBar: Candle | null;
     latestMacd: MacdPoint | null;
     formulaPopoverOpen?: boolean;
+    pickingFormula?: boolean;
     formulaImportError?: string;
     formulaRuntimeError?: string;
   }>(),
   {
     formulaPopoverOpen: false,
+    pickingFormula: false,
     formulaImportError: '',
     formulaRuntimeError: '',
   },
@@ -135,8 +138,11 @@ onBeforeUnmount(() => {
 });
 
 function handleOpenFormulaPicker() {
+  if (props.pickingFormula) return;
   emit('pick-formula');
-  formulaFileInputRef.value?.click();
+  if (!isDesktopRuntime()) {
+    formulaFileInputRef.value?.click();
+  }
 }
 
 function handleFormulaInputChange(event: Event) {
@@ -412,10 +418,12 @@ function formatVol(v: number): string {
           <button
             type="button"
             class="ui-btn strong formula-import-btn"
+            :disabled="pickingFormula"
             @click="handleOpenFormulaPicker"
           >
-            <Plus :size="12" aria-hidden="true" />
-            <span>导入 JSON</span>
+            <Loader2 v-if="pickingFormula" :size="12" class="spin" aria-hidden="true" />
+            <Plus v-else :size="12" aria-hidden="true" />
+            <span>{{ pickingFormula ? '正在选择…' : '导入 JSON' }}</span>
           </button>
           <span class="formula-scope dim">仅主图叠加</span>
         </div>

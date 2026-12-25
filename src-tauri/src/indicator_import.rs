@@ -69,6 +69,23 @@ pub fn ensure_agent_grant(data_dir: &Path) -> Result<std::path::PathBuf, String>
     Ok(grant_file)
 }
 
+pub fn read_indicator_file(path: &Path) -> Result<(String, String), String> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => return Err("指标文件不存在或不是普通文件".to_owned()),
+    };
+    if metadata.len() > protocol::MAX_INDICATOR_FILE_BYTES as u64 {
+        return Err("指标文件超过 128 KB 上限".to_owned());
+    }
+    let content = fs::read_to_string(path).map_err(|_| "无法以 UTF-8 读取指标文件".to_owned())?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("indicator.json")
+        .to_owned();
+    Ok((file_name, content))
+}
+
 /// Pending request/response correlation between the control thread and the
 /// main window. The window validates with the same TypeScript parser used by
 /// file picker imports and answers through the `indicator_request_result` command.
@@ -153,30 +170,13 @@ impl IndicatorBridge {
                     "指标文件路径必须是绝对路径",
                 ));
             }
-            let metadata = match fs::metadata(path) {
-                Ok(metadata) if metadata.is_file() => metadata,
-                _ => {
+            let (file_name, content) = match read_indicator_file(path) {
+                Ok(result) => result,
+                Err(message) => {
                     return Ok(protocol::error_envelope(
                         Some(&request_id),
                         codes::INVALID_CONFIG,
-                        "指标文件不存在或不是普通文件",
-                    ))
-                }
-            };
-            if metadata.len() > protocol::MAX_INDICATOR_FILE_BYTES as u64 {
-                return Ok(protocol::error_envelope(
-                    Some(&request_id),
-                    codes::INVALID_CONFIG,
-                    "指标文件超过 128 KB 上限",
-                ));
-            }
-            let content = match fs::read_to_string(path) {
-                Ok(content) => content,
-                Err(_) => {
-                    return Ok(protocol::error_envelope(
-                        Some(&request_id),
-                        codes::INVALID_CONFIG,
-                        "无法以 UTF-8 读取指标文件",
+                        &message,
                     ))
                 }
             };
@@ -195,11 +195,6 @@ impl IndicatorBridge {
                 .get("activate")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            let file_name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("indicator.json")
-                .to_owned();
 
             json!({
                 "request_id": request_id,

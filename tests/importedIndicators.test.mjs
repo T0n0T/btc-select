@@ -177,6 +177,6 @@ test('crypto-adapted TDX example can emit 阳包阴, B2 and 卖出 signals', () 
   const texts = new Set((result.markers ?? []).map((marker) => marker.text));
   assert.equal(texts.has('阳包阴'), true);
   assert.equal(texts.has('B2'), true);
-  assert.equal(texts.has('←卖出'), true);
+  assert.equal(texts.has('卖出'), true);
   assert.ok((result.barColors ?? []).length > 0);
 });
