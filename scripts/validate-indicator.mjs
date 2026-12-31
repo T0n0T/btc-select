@@ -15,6 +15,7 @@ try {
   console.log(`OK: ${parsed.title}`);
   console.log(`id: ${parsed.id}`);
   console.log(`pane: ${definition.metadata.overlay ? '主图叠加' : '独立副图'}`);
+  console.log(`语义色: ${parsed.usesSemanticColors ? '支持（up / down 跟随涨跌配色）' : '无（固定颜色）'}`);
   console.log(`inputs: ${definition.inputConfig.map((input) => input.id).join(', ') || '(none)'}`);
   console.log(`plots: ${definition.plotConfig.map((plot) => plot.id).join(', ') || '(none)'}`);
   console.log('状态: 可导入，公式已用 320 根合成 K 线试算');

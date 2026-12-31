@@ -7,11 +7,22 @@ import {
 } from 'lightweight-charts-indicators/render';
 import {
   buildImportedIndicatorDefinition,
+  specUsesSemanticColors,
   type ImportedIndicatorRecord,
+  type IndicatorSemanticColors,
 } from '../utils/importedIndicators';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function semanticKey(colors: IndicatorSemanticColors | undefined): string {
+  return colors ? `${colors.up}|${colors.down}` : '';
+}
+
+export interface ImportedIndicatorLayerOptions {
+  /** Read current host up/down colors so `"up"` / `"down"` tokens track theme and color scheme. */
+  getSemanticColors?: () => IndicatorSemanticColors;
 }
 
 /**
@@ -23,28 +34,47 @@ function errorMessage(error: unknown): string {
  */
 export class ImportedIndicatorLayer {
   private renderer: IndicatorRenderer | null = null;
+  private activeRecord: ImportedIndicatorRecord | null = null;
   private definition: IndicatorDefinition | null = null;
   private entry: RenderableIndicator | null = null;
+  private usesSemanticColors = false;
+  private lastSemanticKey = '';
+  private readonly getSemanticColors: () => IndicatorSemanticColors | undefined;
 
   constructor(
     private readonly chart: IChartApi,
     private readonly mainSeries: ISeriesApi<'Candlestick'>,
     private readonly getBars: () => Bar[],
-  ) {}
+    options: ImportedIndicatorLayerOptions = {},
+  ) {
+    this.getSemanticColors = options.getSemanticColors ?? (() => undefined);
+  }
 
   /** Replace the active main-chart formula. Does not draw until render() is called. */
   setIndicator(record: ImportedIndicatorRecord | null): string | null {
     this.clearRenderer();
+    this.activeRecord = record;
     this.definition = null;
     this.entry = null;
+    this.usesSemanticColors = false;
+    this.lastSemanticKey = '';
     if (!record) return null;
 
+    return this.compileRecord(record, this.getSemanticColors());
+  }
+
+  private compileRecord(
+    record: ImportedIndicatorRecord,
+    semanticColors?: IndicatorSemanticColors,
+  ): string | null {
     try {
-      const definition = buildImportedIndicatorDefinition(record.spec);
+      const definition = buildImportedIndicatorDefinition(record.spec, semanticColors);
       if (!definition.metadata.overlay) {
         return '当前仅支持主图指标：JSON 的 pane 需要设为 "price"，或输出主图价格类序列';
       }
       this.definition = definition;
+      this.usesSemanticColors = specUsesSemanticColors(record.spec);
+      this.lastSemanticKey = semanticKey(semanticColors);
       this.entry = {
         overlay: true,
         plotConfig: definition.plotConfig,
@@ -65,6 +95,16 @@ export class ImportedIndicatorLayer {
     if (bars.length === 0) return null;
 
     try {
+      const semanticColors = this.getSemanticColors();
+      const nextSemanticKey = semanticKey(semanticColors);
+      // Rebuild definition/entry when theme or colorScheme changes on a semantic-color indicator,
+      // because static plot/hline colors are baked into plotConfig/hlineConfig during declaration.
+      if (this.usesSemanticColors && nextSemanticKey !== this.lastSemanticKey && this.activeRecord) {
+        this.clearRenderer();
+        const err = this.compileRecord(this.activeRecord, semanticColors);
+        if (err) return err;
+      }
+
       const inputs = this.definition.defaultInputs;
       const result = this.definition.calculate(bars, inputs);
       if (!this.renderer) {
@@ -91,8 +131,11 @@ export class ImportedIndicatorLayer {
 
   dispose(): void {
     this.clearRenderer();
+    this.activeRecord = null;
     this.definition = null;
     this.entry = null;
+    this.usesSemanticColors = false;
+    this.lastSemanticKey = '';
   }
 
   private clearRenderer(): void {

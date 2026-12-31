@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
+  buildImportedIndicatorDefinition,
   exportImportedIndicatorText,
   ImportedIndicatorLookupError,
   importedIndicatorId,
@@ -9,6 +10,7 @@ import {
   parseImportedIndicatorText,
   readImportedIndicatorState,
   resolveImportedIndicatorRecord,
+  specUsesSemanticColors,
 } from '../src/utils/importedIndicators.ts';
 
 const examplePath = new URL('../examples/indicators/double-volume-color.json', import.meta.url);
@@ -179,4 +181,65 @@ test('crypto-adapted TDX example can emit 阳包阴, B2 and 卖出 signals', () 
   assert.equal(texts.has('B2'), true);
   assert.equal(texts.has('卖出'), true);
   assert.ok((result.barColors ?? []).length > 0);
+});
+
+test('resolves semantic up/down colors per color scheme while preserving raw spec', () => {
+  const fixedParsed = parseImportedIndicatorText(readFileSync(examplePath, 'utf8'));
+  assert.equal(fixedParsed.usesSemanticColors, false);
+
+  const semanticSpec = validSpec({
+    title: '语义色测试',
+    values: { upBar: 'close > open', downBar: 'close < open', sma5: 'sma(close, 5)' },
+    plots: [{ title: 'SMA5', value: 'sma5', color: 'up' }],
+    levels: [{ title: '基线', value: 100, color: 'down' }],
+    barColors: [{ title: '强阳', when: 'upBar', color: 'up', opacity: 1 }],
+    signals: [
+      { title: '看涨', when: 'upBar', position: 'below', color: 'up', text: '涨' },
+      { title: '看跌', when: 'downBar', position: 'above', color: 'down', text: '跌' },
+    ],
+  });
+  const parsedSemantic = parseImportedIndicatorText(JSON.stringify(semanticSpec));
+  assert.equal(parsedSemantic.usesSemanticColors, true);
+  assert.equal(parsedSemantic.spec.barColors[0].color, 'up');
+
+  const bars = [
+    { time: 1_700_000_000, open: 100, high: 102, low: 99, close: 101, volume: 10 },
+    { time: 1_700_003_600, open: 101, high: 102, low: 98, close: 99, volume: 10 },
+  ];
+  const usColors = { up: '#2ebd85', down: '#f6465d' };
+  const cnColors = { up: '#f6465d', down: '#2ebd85' };
+
+  const usDef = buildImportedIndicatorDefinition(parsedSemantic.spec, usColors);
+  assert.equal(usDef.plotConfig[0].color, '#2ebd85');
+  assert.equal(usDef.hlineConfig[0].color, '#f6465d');
+  const usRes = usDef.calculate(bars, usDef.defaultInputs);
+  assert.equal(usRes.barColors?.[0].color, '#2ebd85');
+  assert.equal(usRes.markers?.find((m) => m.text === '涨')?.color, '#2ebd85');
+  assert.equal(usRes.markers?.find((m) => m.text === '跌')?.color, '#f6465d');
+
+  const cnDef = buildImportedIndicatorDefinition(parsedSemantic.spec, cnColors);
+  assert.equal(cnDef.plotConfig[0].color, '#f6465d');
+  assert.equal(cnDef.hlineConfig[0].color, '#2ebd85');
+  const cnRes = cnDef.calculate(bars, cnDef.defaultInputs);
+  assert.equal(cnRes.barColors?.[0].color, '#f6465d');
+  assert.equal(cnRes.markers?.find((m) => m.text === '涨')?.color, '#f6465d');
+  assert.equal(cnRes.markers?.find((m) => m.text === '跌')?.color, '#2ebd85');
+
+  // crypto-adapted example uses semantic tokens and round-trips raw tokens intact
+  const adapted = parseImportedIndicatorText(readFileSync(adaptedSignalPath, 'utf8'));
+  assert.equal(adapted.usesSemanticColors, true);
+  assert.equal(specUsesSemanticColors(adapted.spec), true);
+  assert.equal(adapted.spec.barColors[0].color, 'up');
+  assert.equal(adapted.spec.signals.find((s) => s.text === 'B2')?.color, 'up');
+  assert.equal(adapted.spec.signals.find((s) => s.text === '卖出')?.color, 'down');
+  const roundTripped = parseImportedIndicatorText(
+    exportImportedIndicatorText({
+      id: adapted.id,
+      title: adapted.title,
+      fileName: 'crypto-adapted-b2-signals.json',
+      importedAt: 1,
+      spec: adapted.spec,
+    }),
+  );
+  assert.deepEqual(roundTripped.spec, adapted.spec);
 });

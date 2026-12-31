@@ -53,6 +53,10 @@ App 支持导入由外部 Agent 编写的 **主图指标 JSON 文件**。文件�
 
 公式按 K 线序列计算，可以引用 `open/high/low/close/volume` 等序列及前面的 `values`；常见函数包括 `sma`、`ema`、`rma`、`previous`、`highest`、`lowest`、`sum`、`atr`、`crossover`、`crossunder`。完整函数清单以安装包文档为准。
 
+### 语义色令牌（扩展）
+
+在 `inputs`（`type: "color"` 的 `default`）、`plots`（含 `colorWhen`）、`levels`、`fills`、`signals`、`background`、`barColors` 的 `color` 字段中，可使用 `"up"` / `"down"` 令牌替代写死的红/绿。App 会按当前涨跌配色（绿涨红跌 / 红涨绿跌）与深浅主题动态解析并即时重绘，同时在本地存储和导出中保留原始 `"up"` / `"down"` 令牌（如 [crypto-adapted-b2-signals.json](../examples/indicators/crypto-adapted-b2-signals.json) 已将 `B2` 关键 K / 箭头设为 `"up"`、`卖出` 设为 `"down"`）。使用该令牌的 JSON 在交给原生 `oakscriptjs` 校验器前需先经过宿主预处理。
+
 ## 导入与保存
 
 在图表上方工具栏打开 **主图公式**，点击 **导入 JSON**，选择 `.json` 文件。成功后会立即启用；失败时弹窗内显示具体错误。

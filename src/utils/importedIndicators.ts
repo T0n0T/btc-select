@@ -23,11 +23,124 @@ export interface ImportedIndicatorState {
   activeId: string | null;
 }
 
+export interface IndicatorSemanticColors {
+  up: string;
+  down: string;
+}
+
+/** Fallback when no host palette is supplied (e.g. CLI validation): btc-select default `us` dark scheme. */
+const DEFAULT_SEMANTIC_COLORS: IndicatorSemanticColors = {
+  up: '#2ebd85',
+  down: '#f6465d',
+};
+
 export interface ParsedImportedIndicator {
   id: string;
   title: string;
   spec: IndicatorJson;
   definition: IndicatorDefinition;
+  usesSemanticColors: boolean;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isSemanticColorToken(value: unknown): value is 'up' | 'down' {
+  if (typeof value !== 'string') return false;
+  const lower = value.trim().toLowerCase();
+  return lower === 'up' || lower === 'down';
+}
+
+function resolveColorValue(value: unknown, semanticColors: IndicatorSemanticColors): unknown {
+  if (typeof value !== 'string') return value;
+  const lower = value.trim().toLowerCase();
+  if (lower === 'up') return semanticColors.up;
+  if (lower === 'down') return semanticColors.down;
+  return value;
+}
+
+export function specUsesSemanticColors(spec: IndicatorJson): boolean {
+  if (isPlainObject(spec.inputs)) {
+    for (const input of Object.values(spec.inputs)) {
+      if (isPlainObject(input) && input.type === 'color' && isSemanticColorToken(input.default)) {
+        return true;
+      }
+    }
+  }
+  if (Array.isArray(spec.plots)) {
+    for (const plot of spec.plots) {
+      if (!isPlainObject(plot)) continue;
+      if (isSemanticColorToken(plot.color)) return true;
+      if (
+        isPlainObject(plot.colorWhen) &&
+        (isSemanticColorToken(plot.colorWhen.color) || isSemanticColorToken(plot.colorWhen.else))
+      ) {
+        return true;
+      }
+    }
+  }
+  for (const key of ['levels', 'fills', 'signals', 'background', 'barColors'] as const) {
+    const list = spec[key];
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (isPlainObject(item) && isSemanticColorToken(item.color)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns a cloned spec with `"up"` / `"down"` tokens resolved to concrete host palette colors
+ * so `oakscriptjs` validates and renders them without altering the stored/exported spec.
+ */
+export function resolveIndicatorSpecColors(
+  spec: IndicatorJson,
+  semanticColors: IndicatorSemanticColors = DEFAULT_SEMANTIC_COLORS,
+): IndicatorJson {
+  if (!isPlainObject(spec)) return spec;
+  const next: Record<string, unknown> = { ...spec };
+
+  if (isPlainObject(spec.inputs)) {
+    const inputs: Record<string, unknown> = {};
+    for (const [id, rawInput] of Object.entries(spec.inputs)) {
+      if (isPlainObject(rawInput) && rawInput.type === 'color') {
+        inputs[id] = { ...rawInput, default: resolveColorValue(rawInput.default, semanticColors) };
+      } else {
+        inputs[id] = rawInput;
+      }
+    }
+    next.inputs = inputs;
+  }
+
+  if (Array.isArray(spec.plots)) {
+    next.plots = spec.plots.map((plot) => {
+      if (!isPlainObject(plot)) return plot;
+      const cloned: Record<string, unknown> = { ...plot };
+      if (plot.color !== undefined) cloned.color = resolveColorValue(plot.color, semanticColors);
+      if (isPlainObject(plot.colorWhen)) {
+        cloned.colorWhen = {
+          ...plot.colorWhen,
+          color: resolveColorValue(plot.colorWhen.color, semanticColors),
+          ...(plot.colorWhen.else !== undefined
+            ? { else: resolveColorValue(plot.colorWhen.else, semanticColors) }
+            : {}),
+        };
+      }
+      return cloned;
+    });
+  }
+
+  for (const key of ['levels', 'fills', 'signals', 'background', 'barColors'] as const) {
+    const list = spec[key];
+    if (!Array.isArray(list)) continue;
+    next[key] = list.map((item) => {
+      if (!isPlainObject(item) || item.color === undefined) return item;
+      return { ...item, color: resolveColorValue(item.color, semanticColors) };
+    });
+  }
+
+  return next as unknown as IndicatorJson;
 }
 
 function stableStringHash(value: string): string {
@@ -52,8 +165,12 @@ function errorMessage(error: unknown): string {
  * The JSON language is the public contract. Keep creation in one place so validation and
  * the renderer always use the same strict interpreter and the same declaration pass.
  */
-export function buildImportedIndicatorDefinition(spec: IndicatorJson): IndicatorDefinition {
-  return defineIndicatorFromJson(spec, {
+export function buildImportedIndicatorDefinition(
+  spec: IndicatorJson,
+  semanticColors?: IndicatorSemanticColors,
+): IndicatorDefinition {
+  const resolved = resolveIndicatorSpecColors(spec, semanticColors ?? DEFAULT_SEMANTIC_COLORS);
+  return defineIndicatorFromJson(resolved, {
     strict: true,
     onWarning: () => {},
   });
@@ -99,7 +216,8 @@ export function parseImportedIndicatorText(text: string): ParsedImportedIndicato
     throw new Error('指标文件顶层必须是 JSON 对象');
   }
 
-  const issues = checkIndicatorJson(raw);
+  const rawSpec = raw as IndicatorJson;
+  const issues = checkIndicatorJson(resolveIndicatorSpecColors(rawSpec, DEFAULT_SEMANTIC_COLORS));
   if (issues.length > 0) {
     throw new Error(`指标文件格式错误：\n${issues.join('\n')}`);
   }
@@ -107,7 +225,7 @@ export function parseImportedIndicatorText(text: string): ParsedImportedIndicato
   let definition: IndicatorDefinition;
   let overlay: boolean;
   try {
-    definition = buildImportedIndicatorDefinition(raw as IndicatorJson);
+    definition = buildImportedIndicatorDefinition(rawSpec, DEFAULT_SEMANTIC_COLORS);
     overlay = definition.metadata.overlay;
   } catch (error) {
     throw new Error(`指标定义无效：${errorMessage(error)}`);
@@ -122,13 +240,13 @@ export function parseImportedIndicatorText(text: string): ParsedImportedIndicato
     throw new Error(`公式无法计算：${errorMessage(error)}`);
   }
 
-  const spec = raw as IndicatorJson;
-  const title = String(spec.title).trim();
+  const title = String(rawSpec.title).trim();
   return {
     id: importedIndicatorId(title),
     title,
-    spec,
+    spec: rawSpec,
     definition,
+    usesSemanticColors: specUsesSemanticColors(rawSpec),
   };
 }
 

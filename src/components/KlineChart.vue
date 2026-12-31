@@ -103,7 +103,13 @@ const maPointsMap = new Map<string, MaPoint[]>();
 const maByTimeMap = new Map<string, Map<number, number>>();
 
 let data!: ReturnType<typeof useKlineData>;
-const imported = useKlineImportedIndicators(() => data.getSortedCandles());
+const imported = useKlineImportedIndicators(
+  () => data.getSortedCandles(),
+  () => {
+    const palette = currentPalette();
+    return { up: palette.rise, down: palette.fall };
+  },
+);
 
 const dataHooks: KlineDataHooks = {
   onLoadingChange: (val) => emit('loadingChange', val),
@@ -548,6 +554,7 @@ function applyThemeAndColors() {
   if (hasCandles.value) {
     beginRangeSuppression();
     syncSubSeriesData(palette);
+    renderImportedIndicator();
     if (prevRange) {
       chart.timeScale().setVisibleLogicalRange(prevRange);
     }

@@ -7,13 +7,17 @@ import type { Candle } from '@/types/ipc';
 import {
   MAX_IMPORTED_INDICATOR_BYTES,
   type ImportedIndicatorRecord,
+  type IndicatorSemanticColors,
 } from '@/utils/importedIndicators';
 
 function importedErrorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function useKlineImportedIndicators(getCandles: () => readonly Candle[]) {
+export function useKlineImportedIndicators(
+  getCandles: () => readonly Candle[],
+  getSemanticColors?: () => IndicatorSemanticColors,
+) {
   const importedIndicators = useImportedIndicatorsStore();
   importedIndicators.init();
 
@@ -54,7 +58,9 @@ export function useKlineImportedIndicators(getCandles: () => readonly Candle[]) 
   }
 
   function bindLayer(chart: IChartApi, mainSeries: ISeriesApi<'Candlestick'>) {
-    importedLayer = new ImportedIndicatorLayer(chart, mainSeries, currentOakBars);
+    importedLayer = new ImportedIndicatorLayer(chart, mainSeries, currentOakBars, {
+      getSemanticColors,
+    });
     applyActiveImportedRecord(activeImportedRecord.value);
   }
 
