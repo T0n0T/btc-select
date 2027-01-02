@@ -136,7 +136,9 @@ export const useAppStore = defineStore('app', () => {
     loadingInitial.value = false;
     lastSnapshotAt.value = Date.now();
     if (mode === 'ticker') {
-      if (patch.watchlist) void syncTickerWindowSize(patch.watchlist.length);
+      if (patch.watchlist || patch.tickerSymbols) {
+        void syncTickerWindowSize(tickerSymbols.value.length);
+      }
     } else if (patch.watchlist || patch.models || patch.data) {
       reconcileSelections(frames.data);
     }
@@ -183,7 +185,7 @@ export const useAppStore = defineStore('app', () => {
           capacity.value = rows;
           if (mode === 'ticker') {
             lastTickerRows = null;
-            void syncTickerWindowSize(watchlist.value.length);
+            void syncTickerWindowSize(tickerSymbols.value.length);
           }
         },
       );
@@ -230,6 +232,13 @@ export const useAppStore = defineStore('app', () => {
   }
 
   const watchlist = computed(() => snapshot.value?.watchlist ?? []);
+  const tickerSymbols = computed(() => {
+    const watched = watchlist.value;
+    const configured = snapshot.value?.tickerSymbols;
+    if (!Array.isArray(configured)) return watched;
+    const allowed = new Set(watched);
+    return configured.filter((symbol) => allowed.has(symbol));
+  });
   const quotes = computed(() => snapshot.value?.quotes ?? {});
   const markets = computed(() => snapshot.value?.markets ?? []);
   const dataMap = computed(() => snapshot.value?.data ?? {});
@@ -297,7 +306,9 @@ export const useAppStore = defineStore('app', () => {
     const ok = await runAction(
       `add:${symbol}`,
       async () => ipcRequest('add', { symbol, scale: await getCssPixelScale() }),
-      hadData ? `已添加 ${symbol}，并关联本地历史数据。` : `已添加 ${symbol}，可在设置中按需同步历史。`,
+      hadData
+        ? `已添加 ${symbol} 并加入悬浮条，同时关联本地历史数据。`
+        : `已添加 ${symbol} 并加入悬浮条，可在设置中按需同步历史。`,
     );
     if (ok) {
       selectedSymbol.value = symbol;
@@ -311,12 +322,27 @@ export const useAppStore = defineStore('app', () => {
     const ok = await runAction(
       `remove:${symbol}`,
       () => ipcRequest('remove', { symbol }),
-      `${symbol} 已移出自选，本地历史数据保留。`,
+      `${symbol} 已移出自选并从悬浮条移除，本地历史数据保留。`,
     );
     if (ok && selectedSymbol.value === symbol) {
       selectedSymbol.value = watchlist.value.find((s) => s !== symbol) ?? '';
     }
     return ok;
+  }
+
+  async function setTickerSymbol(symbol: string, pinned: boolean): Promise<boolean> {
+    return runAction(
+      `ticker_symbol:${symbol}`,
+      async () =>
+        ipcRequest('set_ticker_symbol', {
+          symbol,
+          pinned,
+          scale: await getCssPixelScale(),
+        }),
+      pinned
+        ? `已将 ${symbol} 加入悬浮条。`
+        : `已将 ${symbol} 从悬浮条移除，仍保留在自选。`,
+    );
   }
 
   async function deleteSymbolData(symbol: string): Promise<boolean> {
@@ -562,6 +588,7 @@ export const useAppStore = defineStore('app', () => {
     reportSymbol,
     checkedSymbols,
     watchlist,
+    tickerSymbols,
     capacity,
     quotes,
     markets,
@@ -585,6 +612,7 @@ export const useAppStore = defineStore('app', () => {
     disconnect,
     addSymbol,
     removeSymbol,
+    setTickerSymbol,
     deleteSymbolData,
     syncSymbols,
     pauseSync,

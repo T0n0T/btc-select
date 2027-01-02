@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Plus, WifiOff } from '@lucide/vue';
+import { Plus, Star, WifiOff } from '@lucide/vue';
 import { computed, onBeforeUnmount, onMounted } from 'vue';
 import {
   resizeTickerWindow,
@@ -34,7 +34,7 @@ onMounted(() => {
   void store.connect('ticker');
   observer = new ResizeObserver(() => {
     if (!store.snapshot || !store.capacity) return;
-    const rows = Math.max(1, store.watchlist.length);
+    const rows = Math.max(1, store.tickerSymbols.length);
     const height = TICKER_VERTICAL_PADDING + TICKER_ROW_HEIGHT * Math.min(rows, store.capacity);
     if (
       Math.abs(window.innerWidth - TICKER_WIDTH) > 1 ||
@@ -131,7 +131,7 @@ function getRowData(symbol: string) {
   return { symbol, quote, trend, activeSignal, rowOnline };
 }
 
-const rows = computed(() => store.watchlist.map(getRowData));
+const rows = computed(() => store.tickerSymbols.map(getRowData));
 </script>
 
 <template>
@@ -150,7 +150,7 @@ const rows = computed(() => store.watchlist.map(getRowData));
       @pointerdown.left.prevent.stop="handleGripDrag"
     />
 
-    <template v-if="store.watchlist.length > 0">
+    <template v-if="store.tickerSymbols.length > 0">
       <button
         v-for="row in rows"
         :key="row.symbol"
@@ -220,8 +220,9 @@ const rows = computed(() => store.watchlist.map(getRowData));
     </button>
 
     <button v-else class="ticker-empty" @click="handleRowClick()">
-      <Plus :size="11" aria-hidden="true" />
-      <span>添加自选合约</span>
+      <Star v-if="store.watchlist.length > 0" :size="11" aria-hidden="true" />
+      <Plus v-else :size="11" aria-hidden="true" />
+      <span>{{ store.watchlist.length > 0 ? '悬浮条暂无合约 · 点击添加' : '添加自选合约' }}</span>
     </button>
   </div>
 </template>

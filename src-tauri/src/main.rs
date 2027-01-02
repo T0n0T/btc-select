@@ -502,7 +502,7 @@ async fn request(
         frame["data"]["ticker"] = json!(bar.is_visible().unwrap_or(false));
         return Ok(frame);
     }
-    if method == "add" {
+    if matches!(method.as_str(), "add" | "set_ticker_symbol") {
         let scale = normalized_ticker_scale(params.get("scale").and_then(Value::as_f64));
         if let Some(map) = params.as_object_mut() {
             map.remove("scale");

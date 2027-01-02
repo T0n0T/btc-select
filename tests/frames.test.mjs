@@ -63,3 +63,23 @@ test('per-symbol deltas keep other job and history data and honor deletions', ()
   assert.deepEqual(state.data.jobs, { 'train:BTC': { progress: 30 }, 'train:ETH': { progress: 9 } });
   assert.equal(initial.data.data.BTC.count, 100);
 });
+
+test('ticker membership patches update independently of watchlist and quotes', () => {
+  const state = new StateFrames();
+  state.apply(frame(1, {
+    watchlist: ['BTC', 'ETH'],
+    tickerSymbols: ['BTC', 'ETH'],
+    quotes: initial.data.quotes,
+  }, true));
+  state.apply(frame(2, { tickerSymbols: ['ETH'] }));
+  assert.deepEqual(state.data.tickerSymbols, ['ETH']);
+  assert.deepEqual(state.data.watchlist, ['BTC', 'ETH']);
+  assert.equal(state.data.quotes.BTC.price, 1);
+  state.apply(frame(3, {
+    watchlist: ['ETH', 'SOL'],
+    tickerSymbols: ['ETH', 'SOL'],
+    quotes: { ETH: initial.data.quotes.ETH },
+  }));
+  assert.deepEqual(state.data.tickerSymbols, ['ETH', 'SOL']);
+  assert.deepEqual(Object.keys(state.data.quotes), ['ETH']);
+});

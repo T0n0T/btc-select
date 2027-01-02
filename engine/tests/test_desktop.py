@@ -186,6 +186,84 @@ async def test_watchlist_retains_cache_and_offline_quote(tmp_path):
     await other.close()
 
 
+@pytest.mark.asyncio
+async def test_ticker_symbols_form_a_persisted_subset_of_watchlist(tmp_path):
+    app = Desktop(tmp_path)
+    app.set_markets(["BTC", "ETH", "SOL"])
+    initial = app.changes(initial=True)
+    assert initial["watchlist"] == ["BTC", "ETH"]
+    assert initial["tickerSymbols"] == ["BTC", "ETH"]
+
+    await app.handle("set_ticker_symbol", dict(symbol="BTC", pinned=False))
+    patch = app.changes()
+    assert patch["tickerSymbols"] == ["ETH"]
+    assert "watchlist" not in patch
+
+    with pytest.raises(ValueError):
+        await app.handle("set_ticker_symbol", dict(symbol="SOL", pinned=True))
+    with pytest.raises(ValueError):
+        await app.handle("set_ticker_symbol", dict(symbol="BTC", pinned="no"))
+    with pytest.raises(ValueError):
+        await app.handle("set_ticker_symbol", dict(symbol="DOGE", pinned=False))
+
+    # A new watchlist contract joins the ticker, without re-pinning others.
+    await app.handle("add", dict(symbol="SOL", capacity=3))
+    patch = app.changes()
+    assert patch["watchlist"] == ["BTC", "ETH", "SOL"]
+    assert patch["tickerSymbols"] == ["ETH", "SOL"]
+
+    # Pinning appends in ticker order; removing from watchlist also unpins.
+    await app.handle("set_ticker_symbol", dict(symbol="BTC", pinned=True, capacity=3))
+    patch = app.changes()
+    assert patch["tickerSymbols"] == ["ETH", "SOL", "BTC"]
+    assert "watchlist" not in patch
+    await app.handle("remove", dict(symbol="SOL"))
+    patch = app.changes()
+    assert patch["watchlist"] == ["BTC", "ETH"]
+    assert patch["tickerSymbols"] == ["ETH", "BTC"]
+    await app.close()
+
+    reopened = Desktop(tmp_path)
+    snapshot = reopened.changes(initial=True)
+    assert snapshot["watchlist"] == ["BTC", "ETH"]
+    assert snapshot["tickerSymbols"] == ["ETH", "BTC"]
+    await reopened.handle("set_ticker_symbol", dict(symbol="ETH", pinned=False))
+    await reopened.handle("set_ticker_symbol", dict(symbol="BTC", pinned=False))
+    assert reopened.changes()["tickerSymbols"] == []
+    await reopened.close()
+
+    empty = Desktop(tmp_path)
+    snapshot = empty.changes(initial=True)
+    assert snapshot["watchlist"] == ["BTC", "ETH"]
+    assert snapshot["tickerSymbols"] == []
+    await empty.close()
+
+
+@pytest.mark.asyncio
+async def test_ticker_pin_respects_current_screen_capacity(tmp_path):
+    app = Desktop(tmp_path)
+    app.set_markets(["BTC", "ETH", "SOL"])
+    app.changes(initial=True)
+    await app.handle("add", dict(symbol="SOL", capacity=3))
+    assert app.changes()["tickerSymbols"] == ["BTC", "ETH", "SOL"]
+
+    # The display now fits two rows; existing watchlist rows are not removed.
+    await app.handle("set_ticker_symbol", dict(symbol="BTC", pinned=False))
+    assert app.changes()["tickerSymbols"] == ["ETH", "SOL"]
+    with pytest.raises(ValueError, match="容量"):
+        await app.handle(
+            "set_ticker_symbol",
+            dict(symbol="BTC", pinned=True, capacity=2),
+        )
+    assert app.ticker_symbols == ["ETH", "SOL"]
+
+    await app.handle("set_ticker_symbol", dict(symbol="SOL", pinned=False))
+    app.changes()
+    await app.handle("set_ticker_symbol", dict(symbol="BTC", pinned=True, capacity=2))
+    assert app.changes()["tickerSymbols"] == ["ETH", "BTC"]
+    await app.close()
+
+
 def _portable_test_files():
     from test_portable_model import portable_test_files
     return portable_test_files()

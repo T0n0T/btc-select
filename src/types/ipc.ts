@@ -175,6 +175,7 @@ export interface JobInfo {
 
 export interface SnapshotResponse {
   watchlist: string[];
+  tickerSymbols: string[];
   capacity: number;
   quotes: Record<string, QuoteInfo>;
   markets: string[];
@@ -244,6 +245,10 @@ export interface IpcRequestMap {
   };
   remove: {
     params: { symbol: string };
+    result: unknown;
+  };
+  set_ticker_symbol: {
+    params: { symbol: string; pinned: boolean; scale?: number };
     result: unknown;
   };
   delete_data: {

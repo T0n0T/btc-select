@@ -1,6 +1,6 @@
 # BTC Select
 
-面向 OKX USDT 本位永续合约的桌面盯盘与离线模型研究工具。主窗口管理自选、行情、模型与信号记录，悬浮条显示报价、可配置行情状态与已启用模型的 B/S 提醒。**仅接入公共行情，无密钥管理、实盘或模拟盘下单功能。**
+面向 OKX USDT 本位永续合约的桌面盯盘与离线模型研究工具。主窗口管理自选、行情、模型与信号记录，悬浮条显示已星标自选合约的报价、可配置行情状态与已启用模型的 B/S 提醒。**仅接入公共行情，无密钥管理、实盘或模拟盘下单功能。**
 
 [训练方式](docs/model-training.md) · [Agent 研究](docs/agent-training.md) · [模型包](docs/model-packages.md) · [主图指标文件](docs/chart-indicator-files.md) · [架构与规范](AGENTS.md) · [验证记录](VERIFICATION.md) · [实施规格](IMPLEMENTATION_SPEC.md)
 
@@ -26,7 +26,7 @@ btc-select
 BTC_SELECT_PROXY=http://127.0.0.1:7890 ./src-tauri/target/debug/btc-select
 ~~~
 
-基本流程：添加自选（默认 BTC、ETH）→「设置 → 数据管理」手动下载 15m 历史（仅完成初始化的合约自动追赶收盘）→ 离线使用 `btc-select-ctl model ...`（或配套 Agent Skills）完成快照隔离、策略因果校验、两阶段训练与 `.btcmodel.zip` 打包 → 在桌面「模型管理」导入 `.btcmodel.zip`、核对参考指标/回放后**手动启用**（下一根 15m 收盘生效）。
+基本流程：添加自选（默认 BTC、ETH；每行的星标按钮单独控制是否显示于悬浮条，取消星标仍保留自选与盯盘）→「设置 → 数据管理」手动下载 15m 历史（仅完成初始化的合约自动追赶收盘）→ 离线使用 `btc-select-ctl model ...`（或配套 Agent Skills）完成快照隔离、策略因果校验、两阶段训练与 `.btcmodel.zip` 打包 → 在桌面「模型管理」导入 `.btcmodel.zip`、核对参考指标/回放后**手动启用**（下一根 15m 收盘生效）。
 
 ## 架构与数据
 

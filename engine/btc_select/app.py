@@ -68,6 +68,7 @@ class Desktop:
         self.model_lock = asyncio.Lock()
         self.sync_locks = {}
         self.watched = self.store.get("watchlist", ["BTC", "ETH"])
+        self.ticker_symbols = self._restore_ticker_symbols()
         self.markets = self.store.get("markets", [])
         self.quotes = {s: {**q, "online": False} for s, q in self.store.get("quotes", {}).items()}
         self.data = self.store.get("data", {})
@@ -91,6 +92,21 @@ class Desktop:
         self.tier = self.store.threshold()
         self.boundary = now_ms() // STEP_MS
         self.has_pending = False
+
+    def _restore_ticker_symbols(self):
+        stored = self.store.get("ticker_symbols")
+        if not isinstance(stored, list):
+            # Existing installs show every watchlist contract in the ticker.
+            return list(self.watched)
+        watched = set(self.watched)
+        seen = set()
+        pinned = []
+        for symbol in stored:
+            if not isinstance(symbol, str) or symbol not in watched or symbol in seen:
+                continue
+            seen.add(symbol)
+            pinned.append(symbol)
+        return pinned
 
     def mark(self, *fields):
         self.dirty.update(fields)
@@ -456,6 +472,7 @@ class Desktop:
         self.changed.clear()
         values = {
             "watchlist": self.watched,
+            "tickerSymbols": self.ticker_symbols,
             "markets": self.markets,
             "threshold": self.tier,
             "error": self.error,
@@ -723,6 +740,25 @@ class Desktop:
             for symbol in symbols:
                 self.schedule(symbol)
             return
+        if method == "set_ticker_symbol":
+            symbol = params.get("symbol")
+            pinned = params.get("pinned")
+            if symbol not in self.watched:
+                raise ValueError("请先将该合约加入自选")
+            if not isinstance(pinned, bool):
+                raise ValueError("无效的悬浮条显示设置")
+            included = symbol in self.ticker_symbols
+            if pinned and not included:
+                if len(self.ticker_symbols) >= capacity:
+                    raise ValueError("悬浮条已达到屏幕容量上限，请先移除其他合约")
+                self.ticker_symbols.append(symbol)
+            elif not pinned and included:
+                self.ticker_symbols.remove(symbol)
+            else:
+                return
+            self.mark("tickerSymbols")
+            self.store.put("ticker_symbols", self.ticker_symbols)
+            return
         if method not in ("add", "candles", "remove", "pause_sync", "resume_sync", "delete_data", "activate"):
             raise ValueError("未知指令")
         symbol = params["symbol"]
@@ -732,8 +768,11 @@ class Desktop:
             if len(self.watched) >= capacity:
                 raise ValueError("已达到屏幕容量，请先移除其他合约")
             self.watched.append(symbol)
-            self.mark("watchlist")
+            if symbol not in self.ticker_symbols:
+                self.ticker_symbols.append(symbol)
+            self.mark("watchlist", "tickerSymbols")
             self.store.put("watchlist", self.watched)
+            self.store.put("ticker_symbols", self.ticker_symbols)
             self.recovering.add(symbol)
             return
         if method == "candles":
@@ -751,8 +790,11 @@ class Desktop:
             raise ValueError("未找到该合约")
         if method == "remove":
             self.watched.remove(symbol)
-            self.mark("watchlist")
+            if symbol in self.ticker_symbols:
+                self.ticker_symbols.remove(symbol)
+            self.mark("watchlist", "tickerSymbols")
             self.store.put("watchlist", self.watched)
+            self.store.put("ticker_symbols", self.ticker_symbols)
             self.quotes.pop(symbol, None)
         elif method == "pause_sync":
             task = self.downloads.get(symbol)

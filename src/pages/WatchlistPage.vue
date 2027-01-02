@@ -10,7 +10,7 @@ import {
   Plus,
   Star,
 } from '@lucide/vue';
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import CoinBadge from '@/components/CoinBadge.vue';
 import ContractSearchModal from '@/components/ContractSearchModal.vue';
 import { useAppStore } from '@/stores/app';
@@ -26,6 +26,11 @@ import {
 
 const store = useAppStore();
 const searching = ref(false);
+const tickerSymbolSet = computed(() => new Set(store.tickerSymbols));
+
+function isTickerPinned(symbol: string): boolean {
+  return tickerSymbolSet.value.has(symbol);
+}
 
 function getModelSummary(symbol: string): { text: string; pendingText: string } {
   const list = store.models.filter((m) => m.symbol === symbol);
@@ -71,7 +76,7 @@ function getRowSignal(symbol: string) {
               : `${store.watchlist.length} 个`
           }}
         </span>
-        <span class="toolbar-hint dim">点击任意合约打开 K 线看盘弹窗</span>
+        <span class="toolbar-hint dim">点击任意合约打开 K 线看盘弹窗 · 星标控制悬浮条</span>
       </div>
 
       <div class="actions-row">
@@ -102,6 +107,14 @@ function getRowSignal(symbol: string) {
       <table class="data-table flat-table watch-table">
         <thead>
           <tr>
+            <th
+              class="ticker-pin-col"
+              scope="col"
+              title="悬浮条显示状态"
+              aria-label="悬浮条显示状态"
+            >
+              <Star :size="12" aria-hidden="true" />
+            </th>
             <th>合约</th>
             <th>最新价 (USDT)</th>
             <th>24h 涨跌</th>
@@ -120,6 +133,39 @@ function getRowSignal(symbol: string) {
             :class="{ chosen: sym === store.selectedSymbol }"
             @click="store.openChartModal(sym)"
           >
+            <td class="ticker-pin-col">
+              <button
+                type="button"
+                class="ticker-pin-btn"
+                :class="{ pinned: isTickerPinned(sym) }"
+                :aria-pressed="isTickerPinned(sym)"
+                :aria-label="
+                  isTickerPinned(sym)
+                    ? `将 ${sym} 从悬浮条移除`
+                    : `将 ${sym} 加入悬浮条`
+                "
+                :title="
+                  isTickerPinned(sym)
+                    ? `从悬浮条移除 ${sym}（仍保留在自选）`
+                    : `将 ${sym} 加入悬浮条`
+                "
+                :disabled="store.isBusy(`ticker_symbol:${sym}`)"
+                @click.stop="store.setTickerSymbol(sym, !isTickerPinned(sym))"
+              >
+                <Loader2
+                  v-if="store.isBusy(`ticker_symbol:${sym}`)"
+                  :size="12"
+                  class="spin"
+                  aria-hidden="true"
+                />
+                <Star
+                  v-else
+                  :size="14"
+                  :fill="isTickerPinned(sym) ? 'currentColor' : 'none'"
+                  aria-hidden="true"
+                />
+              </button>
+            </td>
             <td>
               <div class="coin-cell">
                 <CoinBadge :symbol="sym" :size="18" />
@@ -272,6 +318,57 @@ function getRowSignal(symbol: string) {
 .watch-table th {
   padding: 7px 14px;
   font-size: 11px;
+}
+
+.watch-table th.ticker-pin-col,
+.watch-table td.ticker-pin-col {
+  width: 34px;
+  padding-left: 10px;
+  padding-right: 0;
+  text-align: center;
+}
+
+.watch-table th.ticker-pin-col {
+  color: var(--text-muted);
+}
+
+.ticker-pin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border-ctrl);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  vertical-align: middle;
+  transition:
+    color 0.12s ease,
+    background-color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.ticker-pin-btn:hover:not(:disabled) {
+  color: var(--gold);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.ticker-pin-btn.pinned {
+  color: var(--gold);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.ticker-pin-btn.pinned:hover:not(:disabled) {
+  background: var(--accent-border);
+  color: var(--gold-hover);
+}
+
+.ticker-pin-btn:disabled {
+  opacity: 0.55;
 }
 
 .watch-row {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Check, Loader2, Plus, Search, X } from '@lucide/vue';
+import { Loader2, Search, Star, X } from '@lucide/vue';
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import CoinBadge from '@/components/CoinBadge.vue';
 import { useAppStore } from '@/stores/app';
@@ -24,6 +24,7 @@ const atCapacity = computed(
 );
 
 const watchSet = computed(() => new Set(store.watchlist));
+const pinnedSet = computed(() => new Set(store.tickerSymbols));
 
 const matchingMarkets = computed(() => {
   const q = query.value.trim().toUpperCase();
@@ -90,7 +91,24 @@ function handlePreview(symbol: string) {
   store.openChartModal(symbol);
 }
 
-async function handleAdd(symbol: string) {
+function tickerToggleTitle(symbol: string): string {
+  if (pinnedSet.value.has(symbol)) return `将 ${symbol} 从悬浮条移除（仍保留在自选）`;
+  if (watchSet.value.has(symbol)) return `将 ${symbol} 加入悬浮条`;
+  if (atCapacity.value) return `已达自选上限 (${store.capacity})`;
+  return `将 ${symbol} 加入自选并显示在悬浮条`;
+}
+
+function tickerToggleLabel(symbol: string): string {
+  if (pinnedSet.value.has(symbol)) return `${symbol} 已显示在悬浮条，点击移除`;
+  if (watchSet.value.has(symbol)) return `${symbol} 未显示在悬浮条，点击加入`;
+  return `将 ${symbol} 加入自选和悬浮条`;
+}
+
+async function handleTickerToggle(symbol: string) {
+  if (watchSet.value.has(symbol)) {
+    await store.setTickerSymbol(symbol, !pinnedSet.value.has(symbol));
+    return;
+  }
   const ok = await store.addSymbol(symbol);
   if (ok) {
     close();
@@ -168,26 +186,28 @@ async function handleAdd(symbol: string) {
             <button
               type="button"
               class="market-add-icon"
-              :class="{ watched: watchSet.has(sym) }"
-              :disabled="atCapacity || watchSet.has(sym) || store.isBusy(`add:${sym}`)"
-              :title="
-                watchSet.has(sym)
-                  ? '已在自选'
-                  : atCapacity
-                    ? `已达自选上限 (${store.capacity})`
-                    : `将 ${sym} 加入自选`
+              :class="{ watched: watchSet.has(sym), pinned: pinnedSet.has(sym) }"
+              :disabled="
+                (atCapacity && !watchSet.has(sym)) ||
+                store.isBusy(`add:${sym}`) ||
+                store.isBusy(`ticker_symbol:${sym}`)
               "
-              :aria-label="watchSet.has(sym) ? `${sym} 已在自选` : `将 ${sym} 加入自选`"
-              @click.stop="handleAdd(sym)"
+              :title="tickerToggleTitle(sym)"
+              :aria-label="tickerToggleLabel(sym)"
+              @click.stop="handleTickerToggle(sym)"
             >
               <Loader2
-                v-if="store.isBusy(`add:${sym}`)"
+                v-if="store.isBusy(`add:${sym}`) || store.isBusy(`ticker_symbol:${sym}`)"
                 :size="13"
                 class="spin"
                 aria-hidden="true"
               />
-              <Check v-else-if="watchSet.has(sym)" :size="13" aria-hidden="true" />
-              <Plus v-else :size="14" aria-hidden="true" />
+              <Star
+                v-else
+                :size="14"
+                :fill="pinnedSet.has(sym) ? 'currentColor' : 'none'"
+                aria-hidden="true"
+              />
             </button>
           </div>
 
@@ -362,22 +382,40 @@ async function handleAdd(symbol: string) {
   justify-content: center;
   width: 24px;
   height: 24px;
+  padding: 0;
   border-radius: var(--radius-ui, 4px);
   background: transparent;
-  border: 1px solid transparent;
+  border: 1px solid var(--border-ctrl);
   color: var(--text-dim);
+  transition:
+    color 0.12s ease,
+    background-color 0.12s ease,
+    border-color 0.12s ease;
 }
 
 .market-add-icon:hover:not(:disabled) {
-  background: var(--bg-row-chosen);
-  color: var(--text-light);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--gold);
 }
 
 .market-add-icon.watched {
-  background: transparent;
-  border-color: transparent;
-  color: var(--ok);
-  opacity: 0.85;
+  color: var(--text-light);
+}
+
+.market-add-icon.pinned {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--gold);
+}
+
+.market-add-icon.pinned:hover:not(:disabled) {
+  background: var(--accent-border);
+  color: var(--gold-hover);
+}
+
+.market-add-icon:disabled {
+  opacity: 0.45;
 }
 
 .modal-more {

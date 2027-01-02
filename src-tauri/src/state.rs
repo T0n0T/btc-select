@@ -4,6 +4,7 @@ use serde_json::{json, Map, Value};
 
 const TICKER_FIELDS: &[&str] = &[
     "watchlist",
+    "tickerSymbols",
     "quotes",
     "trends",
     "trendRule",
@@ -133,5 +134,32 @@ mod tests {
         let patch = json!({"trendRule":{"mode":"strategy"}});
         let (_, event) = cache.apply(false, patch.as_object().unwrap());
         assert_eq!(event.unwrap()["data"], patch);
+    }
+
+    #[test]
+    fn ticker_receives_membership_updates_without_quotes() {
+        let mut cache = Cache::default();
+        let initial = json!({
+            "watchlist": ["BTC", "ETH"],
+            "tickerSymbols": ["BTC", "ETH"],
+            "quotes": {"BTC": 1, "ETH": 2}
+        });
+        cache.apply(true, initial.as_object().unwrap());
+
+        let patch = json!({"tickerSymbols": ["ETH"]});
+        let (main, ticker) = cache.apply(false, patch.as_object().unwrap());
+        assert_eq!(main["revision"], 2);
+        let ticker = ticker.unwrap();
+        assert_eq!(ticker["revision"], 2);
+        assert_eq!(ticker["data"], patch);
+        assert_eq!(
+            cache.snapshot(true)["data"]["tickerSymbols"],
+            json!(["ETH"])
+        );
+        assert_eq!(cache.snapshot(true)["data"]["quotes"], initial["quotes"]);
+        assert_eq!(
+            cache.snapshot(false)["data"]["tickerSymbols"],
+            json!(["ETH"])
+        );
     }
 }
