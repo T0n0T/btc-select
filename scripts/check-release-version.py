@@ -27,4 +27,21 @@ for filename, actual in versions.items():
 actual = tomllib.loads((root / "engine/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 if actual != python_version:
     raise SystemExit(f"engine/pyproject.toml 中的版本 {actual} 应为 {python_version}")
+
+
+def _locked_package_version(path: Path, package_name: str) -> str | None:
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    for pkg in data.get("package", ()):
+        if pkg.get("name") == package_name:
+            return pkg.get("version")
+    return None
+
+
+for lock_rel, pkg_name, expected in (
+    ("src-tauri/Cargo.lock", "btc-select", version),
+    ("engine/uv.lock", "btc-select-engine", python_version),
+):
+    lock_actual = _locked_package_version(root / lock_rel, pkg_name)
+    if lock_actual != expected:
+        raise SystemExit(f"{lock_rel} 中 {pkg_name} 的版本 {lock_actual} 应为 {expected}")
 print(f"版本校验通过 {tag}")
