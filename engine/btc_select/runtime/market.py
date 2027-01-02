@@ -17,22 +17,12 @@ import ccxt.async_support as ccxt_async
 import ccxt.pro as ccxt_pro
 
 
+from .candles import normalize_symbol
+
 DEFAULT_HOSTNAME = "www.okx.com"
 DEFAULT_WS_HOSTS = ("ws.okx.com", "wspap.okx.com")
 
-
-def normalize_symbol(symbol: str) -> str:
-    """Normalize plain ('btc'), unified ('BTC/USDT:USDT'), or OKX ('BTC-USDT-SWAP') symbols."""
-    raw = (symbol or "").strip().upper()
-    if not raw:
-        raise ValueError("Symbol must be a non-empty string")
-    if "/" in raw:
-        return raw.split("/", 1)[0].strip()
-    if raw.endswith("-USDT-SWAP"):
-        return raw[: -len("-USDT-SWAP")].strip()
-    if "-" in raw:
-        return raw.split("-", 1)[0].strip()
-    return raw
+__all__ = ["DEFAULT_HOSTNAME", "DEFAULT_WS_HOSTS", "Market", "normalize_symbol"]
 
 
 def _detect_proxy(explicit_proxy: str | None, host: str) -> str | None:

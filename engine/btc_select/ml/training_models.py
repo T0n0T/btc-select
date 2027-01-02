@@ -23,20 +23,6 @@ SIDE_CONFIG: dict[str, dict[str, str]] = {
 }
 
 
-def _freqai_pair(symbol: str) -> str:
-    """Normalize symbol into FreqAI's expected 'BASE/QUOTE' format."""
-    if "/" in symbol:
-        parts = symbol.split("/", 1)
-        return f"{parts[0]}/{parts[1]}"
-    for sep in ("-", "_"):
-        if sep in symbol:
-            parts = symbol.split(sep, 1)
-            return f"{parts[0]}/{parts[1]}"
-    if symbol.endswith("USDT") and len(symbol) > 4:
-        return f"{symbol[:-4]}/USDT"
-    return f"{symbol}/USDT"
-
-
 def _build_xgb_training_params(
     threads: int, xgb_params: dict[str, Any], seed: int = 42
 ) -> dict[str, Any]:

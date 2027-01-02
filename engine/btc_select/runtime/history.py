@@ -15,14 +15,21 @@ import uuid
 import ccxt
 import pandas as pd
 
-from .candles import COLUMNS, PERIOD_MS, STEP_MS
-from .market import Market, normalize_symbol
+from .candles import (
+    COLUMNS,
+    FEATHER_SUFFIX as _FILE_SUFFIX,
+    PERIOD_MS,
+    STEP_MS,
+    empty_ohlcv_frame as _empty_frame,
+    normalize_ohlcv_frame as _normalize_frame,
+    normalize_symbol,
+)
+from .market import Market
 
 
 _RECENT_CANDLES_BAR_LIMIT = 1000
 _CANDLES_PAGE_LIMIT = 300
 _HISTORY_PAGE_LIMIT = 300
-_FILE_SUFFIX = "_USDT_USDT-15m-futures.feather"
 _TRANSIENT_ERRORS = (
     ccxt.RateLimitExceeded,
     ccxt.DDoSProtection,
@@ -33,19 +40,6 @@ _TRANSIENT_ERRORS = (
     TimeoutError,
     OSError,
 )
-
-
-def _empty_frame() -> pd.DataFrame:
-    return pd.DataFrame(
-        {
-            "date": pd.Series(dtype="datetime64[ns, UTC]"),
-            "open": pd.Series(dtype="float64"),
-            "high": pd.Series(dtype="float64"),
-            "low": pd.Series(dtype="float64"),
-            "close": pd.Series(dtype="float64"),
-            "volume": pd.Series(dtype="float64"),
-        }
-    )
 
 
 def _latest_closed_open_ms(now_ms: int) -> int:
@@ -69,34 +63,6 @@ def _bars_dict_to_frame(
     for col in COLUMNS[1:]:
         frame[col] = frame[col].astype("float64")
     return frame.reset_index(drop=True)
-
-
-def _normalize_frame(frame: pd.DataFrame, *, max_open_ms: int) -> pd.DataFrame:
-    if frame is None or frame.empty:
-        return _empty_frame()
-    if not set(COLUMNS).issubset(frame.columns):
-        return _empty_frame()
-    df = frame.loc[:, COLUMNS].copy()
-    dates = pd.to_datetime(df["date"], utc=True, errors="coerce")
-    valid = dates.notna()
-    for col in COLUMNS[1:]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-        valid &= df[col].notna()
-    df = df.loc[valid].copy()
-    if df.empty:
-        return _empty_frame()
-
-    df["date"] = dates.loc[df.index].astype("datetime64[ns, UTC]")
-    ts_ms = df["date"].astype("int64") // 1_000_000
-    aligned = (ts_ms >= 0) & ((ts_ms % STEP_MS) == 0) & (ts_ms <= max_open_ms)
-    df = df.loc[aligned].copy()
-    if df.empty:
-        return _empty_frame()
-
-    df = df.drop_duplicates("date", keep="last").sort_values("date").reset_index(drop=True)
-    for col in COLUMNS[1:]:
-        df[col] = df[col].astype("float64")
-    return df
 
 
 def _frame_to_bars_dict(frame: pd.DataFrame) -> dict[int, tuple[float, float, float, float, float]]:

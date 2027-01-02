@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import json
 import os
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,6 +16,7 @@ import sklearn
 import xgboost
 from freqtrade import __version__ as FREQTRADE_VERSION
 
+from ..runtime.jobs import now_ms as _now_ms
 from . import experiment_config
 from .experiment_config import DEFAULT_XGB_PARAMS, XGB_PARAM_ORDER
 from .signals import LABEL_VERSION, resolve_label_spec
@@ -44,10 +44,6 @@ def _parse_utc_timestamp(value: Any, label: str) -> pd.Timestamp:
     else:
         stamp = stamp.tz_convert("UTC")
     return stamp.as_unit("ns")
-
-
-def _now_ms() -> int:
-    return time.time_ns() // 1_000_000
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:

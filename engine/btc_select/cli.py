@@ -31,12 +31,17 @@ from .ml.portable_model import portable_side_layout
 from .ml.signals import TIERS, first_alerts
 from .ml.training import predict, train
 from .ml.validation import DEFAULT_HISTORY_DAYS, validate_history_days
-from .runtime.candles import STEP
+from .runtime.candles import (
+    COLUMNS as REQUIRED_OHLCV_COLS,
+    STEP,
+    feather_filename,
+    normalize_ohlcv_frame,
+    normalize_symbol as _canonical_normalize_symbol,
+)
 from .runtime.jobs import protocol_stream
 from .strategies.loader import analyze, strategy_meta, validate_strategy
 
 APP_IDENTIFIER = "io.btcselect.desktop"
-REQUIRED_OHLCV_COLS = ("date", "open", "high", "low", "close", "volume")
 
 
 class CliError(Exception):
@@ -73,14 +78,10 @@ def _default_desktop_data_dir() -> Path:
 
 
 def _normalize_symbol(symbol: str) -> str:
-    cleaned = symbol.strip().upper()
-    for suffix in ("-USDT-SWAP", "/USDT:USDT", "_USDT_USDT", "-USDT"):
-        if cleaned.endswith(suffix):
-            cleaned = cleaned[: -len(suffix)]
-            break
-    if not cleaned:
-        raise CliError("invalid_request", "合约代码不能为空")
-    return cleaned
+    try:
+        return _canonical_normalize_symbol(symbol)
+    except ValueError as exc:
+        raise CliError("invalid_request", "合约代码不能为空") from exc
 
 
 def _locate_feather(path: Path, symbol: str | None = None) -> Path:
@@ -94,8 +95,7 @@ def _locate_feather(path: Path, symbol: str | None = None) -> Path:
     if pre_sealed.is_file():
         candidates.append(pre_sealed)
     if symbol:
-        sym = _normalize_symbol(symbol)
-        fname = f"{sym}_USDT_USDT-15m-futures.feather"
+        fname = feather_filename(symbol)
         for rel in (Path("data") / "futures" / fname, Path("futures") / fname, Path(fname)):
             cand = target / rel
             if cand.is_file():
@@ -119,12 +119,7 @@ def _load_ohlcv(input_path: Path, symbol: str | None = None) -> tuple[pd.DataFra
     missing = [c for c in REQUIRED_OHLCV_COLS if c not in frame.columns]
     if missing:
         raise CliError("invalid_request", f"行情文件缺少列：{', '.join(missing)}")
-    df = frame.loc[:, list(REQUIRED_OHLCV_COLS)].copy()
-    df["date"] = pd.to_datetime(df["date"], utc=True)
-    for col in REQUIRED_OHLCV_COLS[1:]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df = df.dropna(subset=list(REQUIRED_OHLCV_COLS)).sort_values("date").drop_duplicates("date")
-    df = df.reset_index(drop=True)
+    df = normalize_ohlcv_frame(frame)
     if df.empty:
         raise CliError("invalid_request", f"行情文件为空：{feather}")
     return df, feather
@@ -184,7 +179,7 @@ def _cmd_snapshot(args: argparse.Namespace) -> dict[str, Any]:
     else:
         sealed_start = last_close
         sliced = df
-        filename = f"{symbol}_USDT_USDT-15m-futures.feather"
+        filename = feather_filename(symbol)
         research_only = False
 
     out_dir.mkdir(parents=True, exist_ok=True)

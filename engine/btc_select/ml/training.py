@@ -41,6 +41,7 @@ from ..strategies.loader import (
     param_space,
     strategy_label_mode,
 )
+from ..runtime.candles import to_freqai_pair as _freqai_pair
 from .training_models import (
     SIDE_CONFIG,
     _build_freqai_config,
@@ -48,7 +49,6 @@ from .training_models import (
     _cast_xgb_param_value,
     _extract_candidates,
     _feature_columns,
-    _freqai_pair,
     _initial_xgb_value,
     _load_side_bundle,
     _sample_xgb_params,
@@ -2066,6 +2066,7 @@ def _run_frozen_training(
         "model_version": output_dir.name,
         "engine_version": MODEL_ENGINE_VERSION,
         "label_version": label_mode,
+        "label_config": copy.deepcopy(label_config),
         "acceptance_mode": acceptance_mode,
         "versions": versions,
         "symbol": symbol,
@@ -2119,8 +2120,6 @@ def _run_frozen_training(
             "metrics": sealed_metrics,
         },
     }
-    if label_config is not None:
-        report["label_config"] = copy.deepcopy(label_config)
     _atomic_write_json(output_dir / MANIFEST_FILENAME, manifest)
     _atomic_write_json(output_dir / REPORT_FILENAME, report)
     _clear_checkpoint(output_dir)

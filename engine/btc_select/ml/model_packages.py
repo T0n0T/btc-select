@@ -25,6 +25,13 @@ from .portable_model import (
     PortableClassifier,
     portable_side_layout,
 )
+from .training_reports import (
+    MANIFEST_FILENAME,
+    MODEL_ENGINE_VERSION,
+    REPORT_FILENAME,
+    SCHEMA_VERSION,
+    _runtime_versions,
+)
 
 PACKAGE_FORMAT = "btc-select-model-package"
 PACKAGE_FORMAT_VERSION = 2
@@ -41,18 +48,6 @@ _WINDOWS_RESERVED = {
     *(f"lpt{i}" for i in range(1, 10)),
 }
 
-
-
-def _training_meta():
-    from .training import (
-        MANIFEST_FILENAME,
-        MODEL_ENGINE_VERSION,
-        REPORT_FILENAME,
-        SCHEMA_VERSION,
-        _runtime_versions,
-    )
-
-    return MANIFEST_FILENAME, REPORT_FILENAME, MODEL_ENGINE_VERSION, SCHEMA_VERSION, _runtime_versions
 
 
 def _reject_json_constant(value: str):
@@ -217,9 +212,11 @@ def _trained_side_specs(manifest: dict[str, Any]) -> list[tuple[str, str]]:
 
 def validate_model_inference(model_dir: Path) -> dict[str, Any]:
     """Verify native artifacts before activation, without executing strategy snapshots."""
-    manifest_name, _, engine_version, schema_version, _ = _training_meta()
-    manifest = _read_json_file(model_dir / manifest_name, "manifest.json")
-    if manifest.get("engine_version") != engine_version or manifest.get("schema_version") != schema_version:
+    manifest = _read_json_file(model_dir / MANIFEST_FILENAME, "manifest.json")
+    if (
+        manifest.get("engine_version") != MODEL_ENGINE_VERSION
+        or manifest.get("schema_version") != SCHEMA_VERSION
+    ):
         raise ValueError("模型推理格式不兼容，请清理旧模型并重新训练")
     for side, _ in _trained_side_specs(manifest):
         side_dir = model_dir / f"side_{side}"
@@ -240,9 +237,8 @@ def _collect_export_entries(
     strategy: str,
     created: int,
 ) -> tuple[list[tuple[Path, str]], dict[str, Any], dict[str, Any], int]:
-    manifest_name, report_name, _, _, _ = _training_meta()
-    manifest_path = model_dir / manifest_name
-    report_path = model_dir / report_name
+    manifest_path = model_dir / MANIFEST_FILENAME
+    report_path = model_dir / REPORT_FILENAME
     if not manifest_path.is_file():
         raise ValueError("模型目录缺少 manifest.json")
     if not report_path.is_file():
@@ -300,7 +296,6 @@ def export_model_package(
     destination: str | Path | None = None,
     created: int | None = None,
 ) -> dict[str, Any]:
-    _, _, _, _, runtime_versions = _training_meta()
     model_dir = root / "models" / version
     if not model_dir.is_dir():
         raise ValueError("模型目录不存在，无法导出")
@@ -338,7 +333,7 @@ def export_model_package(
     params = manifest.get("params")
     if params is None:
         params = report.get("params") or {}
-    runtime = manifest.get("versions") or report.get("versions") or runtime_versions()
+    runtime = manifest.get("versions") or report.get("versions") or _runtime_versions()
     package = {
         "format": PACKAGE_FORMAT,
         "format_version": PACKAGE_FORMAT_VERSION,
@@ -392,13 +387,12 @@ def export_model_package(
 
 
 def _compatibility_warnings(package: dict[str, Any]) -> list[str]:
-    _, _, _, _, runtime_versions = _training_meta()
     warnings: list[str] = []
     saved_deps = package.get("dependency_versions", package.get("versions"))
     if not isinstance(saved_deps, dict):
         warnings.append("模型包缺少依赖版本信息，无法核对运行环境")
     else:
-        current = runtime_versions()
+        current = _runtime_versions()
         for name in sorted(set(saved_deps) | set(current)):
             if name not in saved_deps:
                 warnings.append(f"模型包缺少依赖 {name} 的版本信息")
@@ -445,7 +439,10 @@ def _parse_created(package: dict[str, Any]) -> int:
 
 
 def prepare_model_package_import(source_path: Path, temp_root: Path) -> dict[str, Any]:
-    manifest_name, report_name, engine_version, schema_version, _ = _training_meta()
+    manifest_name = MANIFEST_FILENAME
+    report_name = REPORT_FILENAME
+    engine_version = MODEL_ENGINE_VERSION
+    schema_version = SCHEMA_VERSION
     if not source_path.is_file():
         raise ValueError("模型包文件不存在")
     try:

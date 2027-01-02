@@ -10,6 +10,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ..runtime.candles import normalize_ohlcv_frame as normalize_ohlcv_frame
+
 STEP = pd.Timedelta(minutes=15)
 ONE_YEAR = pd.Timedelta(days=365)
 THREE_MONTHS = pd.Timedelta(days=90)
@@ -94,26 +96,6 @@ def to_json_safe(value: Any) -> Any:
     if pd.isna(value):
         return None
     return str(value)
-
-
-def normalize_ohlcv_frame(frame: pd.DataFrame) -> pd.DataFrame:
-    """Return a chronologically sorted, 15m-aligned UTC-ns copy with a clean RangeIndex."""
-    cols = ["date", "open", "high", "low", "close", "volume"]
-    if frame is None or frame.empty:
-        out = pd.DataFrame(columns=cols)
-        out["date"] = pd.to_datetime(out["date"], utc=True).astype("datetime64[ns, UTC]")
-        for col in ("open", "high", "low", "close", "volume"):
-            out[col] = out[col].astype(np.float64)
-        return out
-    df = frame[cols].copy()
-    df["date"] = pd.to_datetime(df["date"], utc=True).dt.as_unit("ns")
-    for col in ("open", "high", "low", "close", "volume"):
-        df[col] = pd.to_numeric(df[col], errors="coerce").astype(np.float64)
-    df = df.dropna(subset=cols)
-    df = df[df["date"].dt.floor("15min") == df["date"]]
-    df = df.drop_duplicates(subset=["date"], keep="last")
-    df = df.sort_values("date").reset_index(drop=True)
-    return df
 
 
 def empty_side_metrics(acceptance_mode: str = "standard") -> dict[str, dict[str, Any]]:
