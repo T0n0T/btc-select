@@ -52,9 +52,7 @@ impl Cache {
         // A watchlist change always includes all surviving quotes. Other quote
         // patches contain only symbols updated since the last emission.
         for (key, value) in fields {
-            if !initial
-                && (matches!(key.as_str(), "data" | "jobs")
-                    || (key == "quotes" && !fields.contains_key("watchlist")))
+            if !initial && (key == "data" || (key == "quotes" && !fields.contains_key("watchlist")))
             {
                 if let (Some(Value::Object(entries)), Value::Object(delta)) =
                     (self.data.get_mut(key), value)
@@ -90,14 +88,14 @@ mod tests {
     fn independent_revisions_and_quote_deltas() {
         let mut cache = Cache::default();
         let init = json!({"watchlist":["BTC","ETH"],"quotes":{"BTC":1,"ETH":2},
-            "markets":["SOL"],"models":[{"version":"v1"}],"data":{"BTC":1,"ETH":2},"jobs":{}});
+            "markets":["SOL"],"models":[{"version":"v1"}],"data":{"BTC":1,"ETH":2}});
         let (_, first) = cache.apply(true, init.as_object().unwrap());
         let first = first.unwrap();
         assert_eq!(first["revision"], 1);
         for key in ["markets", "models", "data"] {
             assert!(first["data"].get(key).is_none());
         }
-        let (_, event) = cache.apply(false, json!({"jobs":{"BTC":{}}}).as_object().unwrap());
+        let (_, event) = cache.apply(false, json!({"data":{"BTC":2}}).as_object().unwrap());
         assert!(event.is_none());
         let patch = json!({"quotes":{"BTC":3}});
         let (main, ticker) = cache.apply(false, patch.as_object().unwrap());
@@ -109,16 +107,12 @@ mod tests {
             cache.snapshot(true)["data"]["quotes"],
             json!({"BTC":3,"ETH":2})
         );
-        let progress = json!({"data":{"BTC":3,"ETH":null},"jobs":{"ETH":{}}});
+        let progress = json!({"data":{"BTC":3,"ETH":null}});
         assert!(cache
             .apply(false, progress.as_object().unwrap())
             .1
             .is_none());
         assert_eq!(cache.snapshot(false)["data"]["data"], json!({"BTC":3}));
-        assert_eq!(
-            cache.snapshot(false)["data"]["jobs"],
-            json!({"BTC":{},"ETH":{}})
-        );
         let removal = json!({"watchlist":["ETH"],"quotes":{"ETH":2}});
         cache.apply(false, removal.as_object().unwrap());
         assert_eq!(cache.snapshot(false)["data"]["quotes"], json!({"ETH":2}));

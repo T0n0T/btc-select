@@ -28,11 +28,10 @@ export class StateFrames {
     if (same && (this.disconnected || frame.revision <= this.revision)) return 'ignored';
     if (!frame.initial && (!same || frame.revision !== this.revision + 1)) return 'gap';
 
-    const { data, jobs, ...patch } = frame.data;
+    const { data, ...patch } = frame.data;
     const previous = frame.initial ? null : this.data;
     const next: Partial<SnapshotResponse> = { ...previous, ...patch };
     if (data) next.data = mergeEntries(previous?.data, data);
-    if (jobs) next.jobs = mergeEntries(previous?.jobs, jobs);
     if (patch.quotes && !patch.watchlist && !frame.initial) {
       next.quotes = { ...this.data?.quotes, ...patch.quotes };
     } else if (patch.watchlist && this.data?.quotes) {

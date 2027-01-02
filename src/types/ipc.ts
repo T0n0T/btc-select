@@ -160,19 +160,6 @@ export interface ModelTransferInfo {
   importFiles: ModelPackageFile[];
 }
 
-export interface JobInfo {
-  status: string;
-  progress: number;
-  message: string;
-  version?: string;
-  strategy?: string;
-  trials?: number;
-  history_days?: number | 'full';
-  threads?: number;
-  stage?: string;
-  resumable?: boolean;
-}
-
 export interface SnapshotResponse {
   watchlist: string[];
   tickerSymbols: string[];
@@ -188,7 +175,6 @@ export interface SnapshotResponse {
   strategies: string[];
   builtinStrategies: string[];
   models: ModelInfo[];
-  jobs: Record<string, JobInfo>;
   error: string;
   ticker: boolean;
 }
@@ -197,9 +183,8 @@ export interface StateFrame {
   generation: number;
   revision: number;
   initial: boolean;
-  data: Omit<Partial<SnapshotResponse>, 'data' | 'jobs'> & {
+  data: Omit<Partial<SnapshotResponse>, 'data'> & {
     data?: Record<string, DataStatus | null>;
-    jobs?: Record<string, JobInfo | null>;
   };
 }
 

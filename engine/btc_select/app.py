@@ -480,19 +480,18 @@ class Desktop:
             "trendRule": self.trend_rule,
         }
         patch = {k: v for k, v in values.items() if initial or k in fields}
-        for name, entries in (("data", self.data), ("jobs", {})):
-            if initial or name in fields:
-                # Progress callbacks mutate these flat dictionaries in place.
-                old = self.sent_maps.get(name, {})
-                current = {k: v.copy() for k, v in entries.items()}
-                self.sent_maps[name] = current
-                if initial:
-                    patch[name] = current
-                else:
-                    delta = {k: v for k, v in current.items() if old.get(k) != v}
-                    delta.update(dict.fromkeys(old.keys() - current.keys()))
-                    if delta:
-                        patch[name] = delta
+        if initial or "data" in fields:
+            # Progress callbacks mutate these flat dictionaries in place.
+            old = self.sent_maps.get("data", {})
+            current = {k: v.copy() for k, v in self.data.items()}
+            self.sent_maps["data"] = current
+            if initial:
+                patch["data"] = current
+            else:
+                delta = {k: v for k, v in current.items() if old.get(k) != v}
+                delta.update(dict.fromkeys(old.keys() - current.keys()))
+                if delta:
+                    patch["data"] = delta
         if initial or "watchlist" in fields:
             fields.update(("quotes", "signals", "trends"))
             self.quote_updates = set(self.watched)

@@ -10,7 +10,6 @@ const initial = frame(1, {
   watchlist: ['BTC', 'ETH'],
   quotes: { BTC: { price: 1, at: 1, online: true }, ETH: { price: 2, at: 1, online: true } },
   data: { BTC: { count: 100 }, ETH: { count: 200 } },
-  jobs: { 'train:BTC': { progress: 30 }, 'train:ETH': { progress: 2 } },
 }, true);
 
 test('late bootstrap and duplicate events cannot roll back a price', () => {
@@ -36,17 +35,17 @@ test('a missing revision requires a new snapshot and leaves existing data intact
   assert.deepEqual(state.data.quotes, {});
 });
 
-test('reconnect ignores old workers, retains the newest offline quote, and drops stale jobs', () => {
+test('reconnect ignores old workers, retains the newest offline quote, and drops stale data', () => {
   const state = new StateFrames();
   state.apply(initial);
   assert.equal(state.apply({ generation: 1, error: 'offline' }), 'error');
   assert.equal(state.apply(frame(2, { watchlist: [] }, true)), 'ignored');
   assert.equal(state.apply(frame(3, { quotes: {} }, false, 2)), 'gap');
   assert.equal(state.apply(frame(1, {
-    watchlist: ['BTC'], quotes: { BTC: { price: 0, at: 0, online: false } }, jobs: {},
+    watchlist: ['BTC'], quotes: { BTC: { price: 0, at: 0, online: false } }, data: {},
   }, true, 2)), 'updated');
   assert.deepEqual(state.data.quotes, { BTC: { price: 1, at: 1, online: false } });
-  assert.deepEqual(state.data.jobs, {});
+  assert.deepEqual(state.data.data, {});
   assert.equal(state.apply({ generation: 1, error: 'offline' }), 'ignored');
   assert.equal(state.apply(frame(25, { watchlist: [] })), 'ignored');
   assert.equal(state.disconnected, false);
@@ -55,12 +54,11 @@ test('reconnect ignores old workers, retains the newest offline quote, and drops
   assert.equal(state.data.quotes.BTC.price, 5);
 });
 
-test('per-symbol deltas keep other job and history data and honor deletions', () => {
+test('per-symbol deltas keep other history data and honor deletions', () => {
   const state = new StateFrames();
   state.apply(initial);
-  state.apply(frame(2, { data: { BTC: null }, jobs: { 'train:ETH': { progress: 9 } } }));
-  assert.deepEqual(state.data.data, { ETH: { count: 200 } });
-  assert.deepEqual(state.data.jobs, { 'train:BTC': { progress: 30 }, 'train:ETH': { progress: 9 } });
+  state.apply(frame(2, { data: { BTC: null, SOL: { count: 50 } } }));
+  assert.deepEqual(state.data.data, { ETH: { count: 200 }, SOL: { count: 50 } });
   assert.equal(initial.data.data.BTC.count, 100);
 });
 

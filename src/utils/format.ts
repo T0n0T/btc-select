@@ -1,4 +1,4 @@
-import type { DataStatus, JobInfo, SignalRecord, TrendDirection } from '@/types/ipc';
+import type { DataStatus, SignalRecord, TrendDirection } from '@/types/ipc';
 
 const BAR_MS = 15 * 60 * 1000;
 
@@ -188,58 +188,6 @@ export function getDataState(d?: DataStatus | null): CanonicalDataState {
     return 'synced';
   }
   return 'empty';
-}
-
-export type CanonicalJobState = 'running' | 'paused' | 'interrupted' | 'error' | 'done' | 'idle';
-
-export function getJobState(status?: string | null): CanonicalJobState {
-  const s = (status || '').toLowerCase();
-  if (['running', 'queued', 'pending', 'training', 'tuning', '运行中', '训练中', '排队中'].includes(s)) {
-    return 'running';
-  }
-  if (['paused', '已暂停'].includes(s)) {
-    return 'paused';
-  }
-  if (['interrupted', 'resumable', '已中断', '可续训'].includes(s)) {
-    return 'interrupted';
-  }
-  if (['error', 'failed', '失败', '异常'].includes(s)) {
-    return 'error';
-  }
-  if (['done', 'completed', 'finished', 'success', '已完成'].includes(s)) {
-    return 'done';
-  }
-  return 'idle';
-}
-
-export function findTrainingJob(
-  jobs: Record<string, JobInfo> | undefined,
-  symbol: string,
-): { key: string; job: JobInfo } | null {
-  if (!jobs || !symbol) return null;
-  const candidates = [
-    `train:${symbol}`,
-    `train_${symbol}`,
-    `training:${symbol}`,
-    `training_${symbol}`,
-  ];
-  for (const key of candidates) {
-    if (jobs[key]) return { key, job: jobs[key] };
-  }
-  const upperSym = symbol.toUpperCase();
-  for (const [key, job] of Object.entries(jobs)) {
-    const lowerKey = key.toLowerCase();
-    if (lowerKey.startsWith('sync')) continue;
-    const isTrainKey =
-      lowerKey.includes('train') || lowerKey.includes('tune') || lowerKey.includes('optuna');
-    if (
-      isTrainKey &&
-      (key.toUpperCase().includes(upperSym) || (job.message ?? '').toUpperCase().includes(upperSym))
-    ) {
-      return { key, job };
-    }
-  }
-  return null;
 }
 
 export function getTrendDisplay(
