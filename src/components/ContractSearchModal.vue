@@ -23,16 +23,13 @@ const atCapacity = computed(
   () => store.capacity > 0 && store.watchlist.length >= store.capacity,
 );
 
-const watchSet = computed(() => new Set(store.watchlist));
-const pinnedSet = computed(() => new Set(store.tickerSymbols));
-
 const matchingMarkets = computed(() => {
   const q = query.value.trim().toUpperCase();
   const watched: string[] = [];
   const unwatched: string[] = [];
   for (const sym of store.markets) {
     if (q && !sym.toUpperCase().includes(q)) continue;
-    if (watchSet.value.has(sym)) {
+    if (store.isWatched(sym)) {
       watched.push(sym);
     } else {
       unwatched.push(sym);
@@ -92,25 +89,21 @@ function handlePreview(symbol: string) {
 }
 
 function tickerToggleTitle(symbol: string): string {
-  if (pinnedSet.value.has(symbol)) return `将 ${symbol} 从悬浮条移除（仍保留在自选）`;
-  if (watchSet.value.has(symbol)) return `将 ${symbol} 加入悬浮条`;
+  if (store.isTickerPinned(symbol)) return `将 ${symbol} 从悬浮条移除（仍保留在自选）`;
+  if (store.isWatched(symbol)) return `将 ${symbol} 加入悬浮条`;
   if (atCapacity.value) return `已达自选上限 (${store.capacity})`;
   return `将 ${symbol} 加入自选并显示在悬浮条`;
 }
 
 function tickerToggleLabel(symbol: string): string {
-  if (pinnedSet.value.has(symbol)) return `${symbol} 已显示在悬浮条，点击移除`;
-  if (watchSet.value.has(symbol)) return `${symbol} 未显示在悬浮条，点击加入`;
+  if (store.isTickerPinned(symbol)) return `${symbol} 已显示在悬浮条，点击移除`;
+  if (store.isWatched(symbol)) return `${symbol} 未显示在悬浮条，点击加入`;
   return `将 ${symbol} 加入自选和悬浮条`;
 }
 
 async function handleTickerToggle(symbol: string) {
-  if (watchSet.value.has(symbol)) {
-    await store.setTickerSymbol(symbol, !pinnedSet.value.has(symbol));
-    return;
-  }
-  const ok = await store.addSymbol(symbol);
-  if (ok) {
+  const { added, ok } = await store.toggleTickerSymbol(symbol);
+  if (added && ok) {
     close();
   }
 }
@@ -186,9 +179,9 @@ async function handleTickerToggle(symbol: string) {
             <button
               type="button"
               class="market-add-icon"
-              :class="{ watched: watchSet.has(sym), pinned: pinnedSet.has(sym) }"
+              :class="{ watched: store.isWatched(sym), pinned: store.isTickerPinned(sym) }"
               :disabled="
-                (atCapacity && !watchSet.has(sym)) ||
+                (atCapacity && !store.isWatched(sym)) ||
                 store.isBusy(`add:${sym}`) ||
                 store.isBusy(`ticker_symbol:${sym}`)
               "
@@ -205,7 +198,7 @@ async function handleTickerToggle(symbol: string) {
               <Star
                 v-else
                 :size="14"
-                :fill="pinnedSet.has(sym) ? 'currentColor' : 'none'"
+                :fill="store.isTickerPinned(sym) ? 'currentColor' : 'none'"
                 aria-hidden="true"
               />
             </button>

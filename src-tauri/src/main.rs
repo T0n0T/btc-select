@@ -35,6 +35,8 @@ const OPEN_SETTINGS_EVENT: &str = "btc-select:open-settings";
 
 static QUITTING: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicBool = AtomicBool::new(false);
+static TICKER_CSS_SCALE_BITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1.0_f64.to_bits());
 
 #[cfg(target_os = "linux")]
 static THEME_PINNED: AtomicBool = AtomicBool::new(false);
@@ -313,6 +315,16 @@ fn normalized_ticker_scale(scale: Option<f64>) -> f64 {
         .unwrap_or(1.0)
 }
 
+fn remember_ticker_scale(scale: Option<f64>) -> f64 {
+    let normalized = normalized_ticker_scale(scale);
+    TICKER_CSS_SCALE_BITS.store(normalized.to_bits(), Ordering::Relaxed);
+    normalized
+}
+
+fn current_ticker_scale() -> f64 {
+    f64::from_bits(TICKER_CSS_SCALE_BITS.load(Ordering::Relaxed))
+}
+
 fn capacity(window: &WebviewWindow, scale: f64) -> usize {
     let row_height = TICKER_ROW_HEIGHT * scale;
     let padding = TICKER_VERTICAL_PADDING * scale;
@@ -497,13 +509,13 @@ async fn request(
     if method == "snapshot" {
         let mut frame = state.snapshot(window.label() == "ticker").await?;
         let bar = ticker(&app)?;
-        let scale = normalized_ticker_scale(params.get("scale").and_then(Value::as_f64));
+        let scale = remember_ticker_scale(params.get("scale").and_then(Value::as_f64));
         frame["data"]["capacity"] = json!(capacity(&bar, scale));
         frame["data"]["ticker"] = json!(bar.is_visible().unwrap_or(false));
         return Ok(frame);
     }
     if matches!(method.as_str(), "add" | "set_ticker_symbol") {
-        let scale = normalized_ticker_scale(params.get("scale").and_then(Value::as_f64));
+        let scale = remember_ticker_scale(params.get("scale").and_then(Value::as_f64));
         if let Some(map) = params.as_object_mut() {
             map.remove("scale");
         }
@@ -562,7 +574,7 @@ fn indicator_request_result(
 #[tauri::command]
 fn resize_ticker(app: AppHandle, rows: usize, scale: Option<f64>) -> Result<(), String> {
     let window = ticker(&app)?;
-    let scale = normalized_ticker_scale(scale);
+    let scale = remember_ticker_scale(scale);
     let clamped_rows = rows.clamp(1, capacity(&window, scale));
     let height = (TICKER_VERTICAL_PADDING + TICKER_ROW_HEIGHT * clamped_rows as f64) * scale;
     set_ticker_size(&window, TICKER_WIDTH * scale, height)?;
@@ -760,17 +772,17 @@ fn main() {
             apply_tool_window_style(&window);
 
             let bar = window.clone();
-            let last_capacity = AtomicUsize::new(capacity(&bar, 1.0));
+            let last_capacity = AtomicUsize::new(capacity(&bar, current_ticker_scale()));
             window.on_window_event(move |event| match event {
                 tauri::WindowEvent::Moved(_) => {
                     save_ticker_position(bar.app_handle());
-                    let rows = capacity(&bar, 1.0);
+                    let rows = capacity(&bar, current_ticker_scale());
                     if rows != last_capacity.swap(rows, Ordering::Relaxed) {
                         let _ = bar.app_handle().emit("btc-select:capacity", rows);
                     }
                 }
                 tauri::WindowEvent::ScaleFactorChanged { .. } => {
-                    let rows = capacity(&bar, 1.0);
+                    let rows = capacity(&bar, current_ticker_scale());
                     if rows != last_capacity.swap(rows, Ordering::Relaxed) {
                         let _ = bar.app_handle().emit("btc-select:capacity", rows);
                     }

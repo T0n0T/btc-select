@@ -10,7 +10,7 @@ import {
   Plus,
   Star,
 } from '@lucide/vue';
-import { computed, ref } from 'vue';
+import { ref } from 'vue';
 import CoinBadge from '@/components/CoinBadge.vue';
 import ContractSearchModal from '@/components/ContractSearchModal.vue';
 import { useAppStore } from '@/stores/app';
@@ -26,11 +26,6 @@ import {
 
 const store = useAppStore();
 const searching = ref(false);
-const tickerSymbolSet = computed(() => new Set(store.tickerSymbols));
-
-function isTickerPinned(symbol: string): boolean {
-  return tickerSymbolSet.value.has(symbol);
-}
 
 function getModelSummary(symbol: string): { text: string; pendingText: string } {
   const list = store.models.filter((m) => m.symbol === symbol);
@@ -137,20 +132,20 @@ function getRowSignal(symbol: string) {
               <button
                 type="button"
                 class="ticker-pin-btn"
-                :class="{ pinned: isTickerPinned(sym) }"
-                :aria-pressed="isTickerPinned(sym)"
+                :class="{ pinned: store.isTickerPinned(sym) }"
+                :aria-pressed="store.isTickerPinned(sym)"
                 :aria-label="
-                  isTickerPinned(sym)
+                  store.isTickerPinned(sym)
                     ? `将 ${sym} 从悬浮条移除`
                     : `将 ${sym} 加入悬浮条`
                 "
                 :title="
-                  isTickerPinned(sym)
+                  store.isTickerPinned(sym)
                     ? `从悬浮条移除 ${sym}（仍保留在自选）`
                     : `将 ${sym} 加入悬浮条`
                 "
                 :disabled="store.isBusy(`ticker_symbol:${sym}`)"
-                @click.stop="store.setTickerSymbol(sym, !isTickerPinned(sym))"
+                @click.stop="store.toggleTickerSymbol(sym)"
               >
                 <Loader2
                   v-if="store.isBusy(`ticker_symbol:${sym}`)"
@@ -161,7 +156,7 @@ function getRowSignal(symbol: string) {
                 <Star
                   v-else
                   :size="14"
-                  :fill="isTickerPinned(sym) ? 'currentColor' : 'none'"
+                  :fill="store.isTickerPinned(sym) ? 'currentColor' : 'none'"
                   aria-hidden="true"
                 />
               </button>

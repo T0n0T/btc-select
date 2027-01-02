@@ -5,7 +5,7 @@ import { ImportedIndicatorLayer } from '@/charts/importedIndicatorLayer';
 import { useImportedIndicatorsStore } from '@/stores/importedIndicators';
 import type { Candle } from '@/types/ipc';
 import {
-  MAX_IMPORTED_INDICATOR_BYTES,
+  assertIndicatorByteLength,
   type ImportedIndicatorRecord,
   type IndicatorSemanticColors,
 } from '@/utils/importedIndicators';
@@ -99,11 +99,7 @@ export function useKlineImportedIndicators(
 
     formulaImportError.value = '';
     try {
-      if (file.size > MAX_IMPORTED_INDICATOR_BYTES) {
-        throw new Error(
-          `指标文件超过 ${Math.round(MAX_IMPORTED_INDICATOR_BYTES / 1024)} KB 上限`,
-        );
-      }
+      assertIndicatorByteLength(file.size);
       importedIndicators.importFile(file.name, await file.text());
       formulaPopoverOpen.value = false;
     } catch (error) {

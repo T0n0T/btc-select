@@ -195,16 +195,20 @@ function createValidationBars(): Bar[] {
   return bars;
 }
 
+/** Reject oversized indicator files before parsing or reading large blobs into memory. */
+export function assertIndicatorByteLength(bytes: number): void {
+  if (bytes > MAX_IMPORTED_INDICATOR_BYTES) {
+    throw new Error(`指标文件超过 ${Math.round(MAX_IMPORTED_INDICATOR_BYTES / 1024)} KB 上限`);
+  }
+}
+
 /**
  * Parse and exercise one JSON indicator. Formula errors can surface only when a script is
  * evaluated, so validation runs it once against deterministic synthetic bars as well.
  * This first version accepts main-chart overlays only.
  */
 export function parseImportedIndicatorText(text: string): ParsedImportedIndicator {
-  const bytes = new TextEncoder().encode(text).byteLength;
-  if (bytes > MAX_IMPORTED_INDICATOR_BYTES) {
-    throw new Error(`指标文件超过 ${Math.round(MAX_IMPORTED_INDICATOR_BYTES / 1024)} KB 上限`);
-  }
+  assertIndicatorByteLength(new TextEncoder().encode(text).byteLength);
 
   let raw: unknown;
   try {

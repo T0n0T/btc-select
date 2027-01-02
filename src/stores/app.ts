@@ -330,6 +330,26 @@ export const useAppStore = defineStore('app', () => {
     return ok;
   }
 
+  const watchlistSet = computed(() => new Set(watchlist.value));
+  const tickerSymbolSet = computed(() => new Set(tickerSymbols.value));
+
+  function isWatched(symbol: string): boolean {
+    return watchlistSet.value.has(symbol);
+  }
+
+  function isTickerPinned(symbol: string): boolean {
+    return tickerSymbolSet.value.has(symbol);
+  }
+
+  async function toggleTickerSymbol(symbol: string): Promise<{ added: boolean; ok: boolean }> {
+    if (isWatched(symbol)) {
+      const ok = await setTickerSymbol(symbol, !isTickerPinned(symbol));
+      return { added: false, ok };
+    }
+    const ok = await addSymbol(symbol);
+    return { added: true, ok };
+  }
+
   async function setTickerSymbol(symbol: string, pinned: boolean): Promise<boolean> {
     return runAction(
       `ticker_symbol:${symbol}`,
@@ -612,7 +632,10 @@ export const useAppStore = defineStore('app', () => {
     disconnect,
     addSymbol,
     removeSymbol,
+    isWatched,
+    isTickerPinned,
     setTickerSymbol,
+    toggleTickerSymbol,
     deleteSymbolData,
     syncSymbols,
     pauseSync,
