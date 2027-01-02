@@ -375,10 +375,9 @@ fn connect_windows_pipe(address: &str) -> io::Result<fs::File> {
             thread::sleep(Duration::from_millis(10));
             continue;
         }
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("无法连接本机管道（系统错误 {error}）"),
-        ));
+        return Err(io::Error::other(format!(
+            "无法连接本机管道（系统错误 {error}）"
+        )));
     }
 }
 
