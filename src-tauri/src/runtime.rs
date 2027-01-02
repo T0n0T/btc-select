@@ -2,10 +2,12 @@
 //! checks shared by the desktop control server and `btc-select-ctl`.
 use std::{
     env, fs,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
+
+use crate::protocol;
 
 pub const APP_IDENTIFIER: &str = "io.btcselect.desktop";
 pub const ENDPOINT_FILE: &str = "endpoint.json";
@@ -379,6 +381,133 @@ fn connect_windows_pipe(address: &str) -> io::Result<fs::File> {
             "无法连接本机管道（系统错误 {error}）"
         )));
     }
+}
+
+pub enum LineOutcome {
+    Line(Vec<u8>),
+    TooLong,
+    Eof,
+}
+
+/// Read a single newline-delimited frame without allocating past `max` bytes.
+pub fn read_line_limited<R: BufRead>(reader: &mut R, max: usize) -> io::Result<LineOutcome> {
+    let mut line = Vec::new();
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return if line.is_empty() {
+                Ok(LineOutcome::Eof)
+            } else {
+                Ok(LineOutcome::Line(line))
+            };
+        }
+        if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+            if line.len() + position > max {
+                reader.consume(position + 1);
+                return Ok(LineOutcome::TooLong);
+            }
+            line.extend_from_slice(&buffer[..position]);
+            reader.consume(position + 1);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            return Ok(LineOutcome::Line(line));
+        }
+        let available = buffer.len();
+        if line.len() + available > max {
+            reader.consume(available);
+            return Ok(LineOutcome::TooLong);
+        }
+        line.extend_from_slice(buffer);
+        reader.consume(available);
+    }
+}
+
+/// Load and validate the dedicated indicator grant without following symlinks.
+pub fn load_verified_indicator_grant(
+    path: &Path,
+    expected_data_dir: Option<&Path>,
+) -> Result<protocol::Grant, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "无法读取指标授权文件".to_owned())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("指标授权文件无效".to_owned());
+    }
+    if meta.len() > protocol::MAX_GRANT_BYTES as u64 {
+        return Err("指标授权文件无效".to_owned());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != current_uid() {
+            return Err("指标授权文件不属于当前用户".to_owned());
+        }
+    }
+    let bytes = fs::read(path).map_err(|_| "无法读取指标授权文件".to_owned())?;
+    let grant = protocol::parse_grant(&bytes)?;
+    if grant.grant_id != protocol::INDICATOR_GRANT_ID {
+        return Err("该文件不是独立的指标授权".to_owned());
+    }
+    if let Some(expected) = expected_data_dir {
+        let grant_data = canonical_data_dir(grant.data_dir_path().as_path());
+        if grant_data != canonical_data_dir(expected) {
+            return Err("本机授权与当前数据目录不匹配".to_owned());
+        }
+    }
+    Ok(grant)
+}
+
+/// Locate the Python engine directory shared by both the desktop shell and `btc-select-ctl`.
+pub fn locate_engine_root(
+    override_dir: Option<&Path>,
+    manifest_dir: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(dir) = override_dir {
+        if dir.join("btc_select").is_dir() {
+            return Ok(dir.to_path_buf());
+        }
+        return Err(format!("BTC_SELECT_ENGINE 目录无效：{}", dir.display()));
+    }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let beside = parent.join("engine");
+            if beside.join("btc_select").is_dir() {
+                return Ok(beside);
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let installed = PathBuf::from("/opt/btc-select/engine");
+        if installed.join("btc_select").is_dir() {
+            return Ok(installed);
+        }
+    }
+    let dev = manifest_dir.join("../engine");
+    if dev.join("btc_select").is_dir() {
+        return Ok(dev);
+    }
+    Err("找不到 Python 引擎目录（可通过 BTC_SELECT_ENGINE 指定）".to_owned())
+}
+
+/// Locate the bundled Python interpreter inside `engine_root`.
+pub fn locate_python(engine_root: &Path) -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let candidates = [
+        engine_root.join(".venv/python.exe"),
+        engine_root.join(".venv/Scripts/python.exe"),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [engine_root.join(".venv/bin/python")];
+
+    for path in candidates {
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    Err(format!(
+        "找不到包内 Python 运行时：{}",
+        engine_root.display()
+    ))
 }
 
 #[cfg(test)]

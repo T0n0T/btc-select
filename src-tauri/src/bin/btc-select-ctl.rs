@@ -4,13 +4,7 @@
 //!   without requiring a running desktop instance or research grant.
 //! - `btc-select-ctl indicator ...` communicates with the running desktop control endpoint using
 //!   the dedicated `<data>/indicator-agent/grant.json`.
-#[path = "../protocol.rs"]
-#[allow(dead_code)]
-mod protocol;
-#[path = "../runtime.rs"]
-#[allow(dead_code)]
-mod runtime;
-
+use btc_select::{protocol, runtime};
 use protocol::codes;
 use serde_json::{json, Value};
 use std::{
@@ -95,58 +89,13 @@ impl CliError {
 }
 
 fn locate_engine_root(override_dir: Option<&Path>) -> Result<PathBuf, CliError> {
-    if let Some(dir) = override_dir {
-        if dir.join("btc_select").is_dir() {
-            return Ok(dir.to_path_buf());
-        }
-        return Err(CliError::new(
-            codes::ENGINE_UNAVAILABLE,
-            format!("BTC_SELECT_ENGINE 目录无效：{}", dir.display()),
-        ));
-    }
-    if let Ok(exe) = env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let beside = parent.join("engine");
-            if beside.join("btc_select").is_dir() {
-                return Ok(beside);
-            }
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let installed = PathBuf::from("/opt/btc-select/engine");
-        if installed.join("btc_select").is_dir() {
-            return Ok(installed);
-        }
-    }
-    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../engine");
-    if dev.join("btc_select").is_dir() {
-        return Ok(dev);
-    }
-    Err(CliError::new(
-        codes::ENGINE_UNAVAILABLE,
-        "找不到 Python 引擎目录（可通过 BTC_SELECT_ENGINE 指定）",
-    ))
+    runtime::locate_engine_root(override_dir, Path::new(env!("CARGO_MANIFEST_DIR")))
+        .map_err(|message| CliError::new(codes::ENGINE_UNAVAILABLE, message))
 }
 
 fn locate_python(engine_root: &Path) -> Result<PathBuf, CliError> {
-    #[cfg(windows)]
-    let candidates = [
-        engine_root.join(".venv/python.exe"),
-        engine_root.join(".venv/Scripts/python.exe"),
-    ];
-    #[cfg(not(windows))]
-    let candidates = [engine_root.join(".venv/bin/python")];
-
-    for path in candidates {
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-    Err(CliError::new(
-        codes::ENGINE_UNAVAILABLE,
-        format!("找不到包内 Python 运行时：{}", engine_root.display()),
-    ))
+    runtime::locate_python(engine_root)
+        .map_err(|message| CliError::new(codes::ENGINE_UNAVAILABLE, message))
 }
 
 fn run_model_command(
@@ -467,46 +416,25 @@ fn peek_request_id(args: &[String]) -> Option<String> {
     None
 }
 
-fn read_indicator_grant(path: &str) -> Result<protocol::Grant, CliError> {
-    let metadata = fs::metadata(path)
-        .map_err(|_| CliError::new(codes::UNAUTHORIZED, "无法读取指标授权文件"))?;
-    if !metadata.is_file() || metadata.len() > protocol::MAX_GRANT_BYTES as u64 {
-        return Err(CliError::new(codes::UNAUTHORIZED, "指标授权文件无效"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != runtime::current_uid() {
-            return Err(CliError::new(
-                codes::UNAUTHORIZED,
-                "指标授权文件不属于当前用户",
-            ));
-        }
-    }
-    let bytes =
-        fs::read(path).map_err(|_| CliError::new(codes::UNAUTHORIZED, "无法读取指标授权文件"))?;
-    let grant = protocol::parse_grant(&bytes)
-        .map_err(|message| CliError::new(codes::UNAUTHORIZED, message))?;
-    if grant.grant_id != protocol::INDICATOR_GRANT_ID {
-        return Err(CliError::new(
-            codes::UNAUTHORIZED,
-            "该文件不是独立的指标授权",
-        ));
-    }
-    Ok(grant)
+fn read_indicator_grant(
+    path: &str,
+    expected_data_dir: Option<&Path>,
+) -> Result<protocol::Grant, CliError> {
+    runtime::load_verified_indicator_grant(Path::new(path), expected_data_dir)
+        .map_err(|message| CliError::new(codes::UNAUTHORIZED, message))
 }
 
 fn load_indicator_grant(parsed: &ParsedArgs, env: &CliEnv) -> Result<protocol::Grant, CliError> {
     if let Some(path) = parsed.grant.as_deref() {
-        return read_indicator_grant(path);
+        return read_indicator_grant(path, None);
     }
     if let Some(path) = env.grant_env.as_deref() {
-        return read_indicator_grant(path);
+        return read_indicator_grant(path, None);
     }
     let data_dir = runtime::resolve_default_data_dir()
         .map_err(|message| CliError::new(codes::NOT_RUNNING, message))?;
     let path = runtime::indicator_grant_path(&data_dir);
-    read_indicator_grant(&path.to_string_lossy()).map_err(|_| {
+    read_indicator_grant(&path.to_string_lossy(), Some(&data_dir)).map_err(|_| {
         CliError::new(
             codes::UNAUTHORIZED,
             "未找到指标授权，请先启动新版 BTC Select 后重试",
@@ -580,47 +508,28 @@ fn read_discovery(path: &Path, expected: &runtime::EndpointPaths) -> Result<Valu
 }
 
 fn read_response_line<R: BufRead>(reader: &mut R, max: usize) -> Result<Vec<u8>, CliError> {
-    let mut line = Vec::new();
-    loop {
-        let buffer = reader.fill_buf().map_err(|error| {
+    match runtime::read_line_limited(reader, max) {
+        Ok(runtime::LineOutcome::Line(line)) => Ok(line),
+        Ok(runtime::LineOutcome::Eof) => Err(CliError::new(
+            codes::ENGINE_UNAVAILABLE,
+            "本机接入连接已断开",
+        )),
+        Ok(runtime::LineOutcome::TooLong) => Err(CliError::new(
+            codes::ENGINE_UNAVAILABLE,
+            "引擎响应超过大小上限",
+        )),
+        Err(error)
             if matches!(
                 error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ) {
-                CliError::new(codes::TIMEOUT, "等待引擎响应超时")
-            } else {
-                CliError::new(codes::ENGINE_UNAVAILABLE, "本机接入连接已断开")
-            }
-        })?;
-        if buffer.is_empty() {
-            return Err(CliError::new(
-                codes::ENGINE_UNAVAILABLE,
-                "本机接入连接已断开",
-            ));
+            ) =>
+        {
+            Err(CliError::new(codes::TIMEOUT, "等待引擎响应超时"))
         }
-        if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
-            if line.len() + position > max {
-                return Err(CliError::new(
-                    codes::ENGINE_UNAVAILABLE,
-                    "引擎响应超过大小上限",
-                ));
-            }
-            line.extend_from_slice(&buffer[..position]);
-            reader.consume(position + 1);
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            return Ok(line);
-        }
-        let available = buffer.len();
-        if line.len() + available > max {
-            return Err(CliError::new(
-                codes::ENGINE_UNAVAILABLE,
-                "引擎响应超过大小上限",
-            ));
-        }
-        line.extend_from_slice(buffer);
-        reader.consume(available);
+        Err(_) => Err(CliError::new(
+            codes::ENGINE_UNAVAILABLE,
+            "本机接入连接已断开",
+        )),
     }
 }
 

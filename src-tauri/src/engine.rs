@@ -41,27 +41,14 @@ pub struct Engine {
 }
 
 fn start(data: &Path) -> Result<Child, String> {
-    let installed = std::env::current_exe()
-        .map_err(|e| e.to_string())?
-        .parent()
-        .unwrap()
-        .join("engine");
-    let root = if installed.join("btc_select").exists() {
-        installed
-    } else {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../engine")
-    };
-    #[cfg(windows)]
-    let python = {
-        let bundled = root.join(".venv/python.exe");
-        if bundled.exists() {
-            bundled
-        } else {
-            root.join(".venv/Scripts/python.exe")
-        }
-    };
-    #[cfg(not(windows))]
-    let python = root.join(".venv/bin/python");
+    let override_dir = std::env::var_os("BTC_SELECT_ENGINE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let root = crate::runtime::locate_engine_root(
+        override_dir.as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )?;
+    let python = crate::runtime::locate_python(&root)?;
     let mut command = Command::new(&python);
     command
         .args(["-u", "-m", "btc_select.app"])
@@ -327,7 +314,18 @@ mod tests {
     use super::*;
 
     fn stub(program: &str) -> Child {
-        Command::new("/usr/bin/python3")
+        let engine_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine");
+        let python = crate::runtime::locate_python(&engine_root).unwrap_or_else(|_| {
+            #[cfg(windows)]
+            {
+                PathBuf::from("python")
+            }
+            #[cfg(not(windows))]
+            {
+                PathBuf::from("python3")
+            }
+        });
+        Command::new(python)
             .args(["-u", "-c", program])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -486,7 +484,7 @@ sys.path.insert(0, '../engine')
 from btc_select.runtime.ipc import serve_commands
 class App:
     changed = asyncio.Event()
-    state = {"watchlist":["BTC"],"quotes":{},"jobs":{}}
+    state = {"watchlist":["BTC"],"quotes":{},"data":{}}
     release = asyncio.Event()
     def changes(self, initial=False):
         self.changed.clear()
@@ -498,8 +496,8 @@ class App:
             self.changed.set()
             await self.release.wait()
             return []
-        if method == 'pause_train':
-            self.state = {"jobs":{"train:BTC":{"status":"paused"}}}
+        if method == 'threshold':
+            self.state = {"data":{"BTC":{"status":"syncing"}}}
             self.release.set()
             return None
         raise AssertionError(method)
@@ -531,13 +529,13 @@ asyncio.run(serve_commands(App(), sys.stdin, sys.stdout))
                     100
                 );
                 let result = engine
-                    .request("pause_train".into(), json!({"symbol":"BTC"}))
+                    .request("threshold".into(), json!({"value":55}))
                     .await;
                 assert_eq!(result.unwrap(), Value::Null);
                 let main = engine.snapshot(false).await.unwrap();
-                assert_eq!(main["data"]["jobs"]["train:BTC"]["status"], "paused");
+                assert_eq!(main["data"]["data"]["BTC"]["status"], "syncing");
                 assert!(engine.snapshot(true).await.unwrap()["data"]
-                    .get("jobs")
+                    .get("data")
                     .is_none());
             };
             timeout(Duration::from_secs(5), async {

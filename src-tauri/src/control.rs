@@ -9,7 +9,7 @@ use crate::runtime::{self, EndpointPaths};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -367,28 +367,10 @@ fn verify_grant(
     if grant_id != protocol::INDICATOR_GRANT_ID {
         return Err(unauthorized());
     }
-    let path = &core.indicator_grant_file;
-    let meta = fs::symlink_metadata(path).map_err(|_| unauthorized())?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(unauthorized());
-    }
-    if meta.len() > protocol::MAX_GRANT_BYTES as u64 {
-        return Err(unauthorized());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.uid() != runtime::current_uid() {
-            return Err(unauthorized());
-        }
-    }
-    let bytes = fs::read(path).map_err(|_| unauthorized())?;
-    let grant = protocol::parse_grant(&bytes).map_err(|_| unauthorized())?;
-    if grant.grant_id != grant_id || !protocol::constant_time_eq(&grant.token, token) {
-        return Err(unauthorized());
-    }
-    let grant_data = runtime::canonical_data_dir(grant.data_dir_path().as_path());
-    if grant_data != core.data_dir {
+    let grant =
+        runtime::load_verified_indicator_grant(&core.indicator_grant_file, Some(&core.data_dir))
+            .map_err(|_| unauthorized())?;
+    if !protocol::constant_time_eq(&grant.token, token) {
         return Err(unauthorized());
     }
     Ok(grant)
@@ -429,7 +411,7 @@ fn process_request(line: &[u8], core: &ServerCore) -> Value {
             "授权范围不能访问该方法",
         );
     }
-    if (protocol::is_read_method(&request.method) || indicator_request) && !core.limiter.allow() {
+    if indicator_request && !core.limiter.allow() {
         return protocol::error_envelope(
             Some(&request.request_id),
             codes::RATE_LIMITED,
@@ -483,45 +465,6 @@ impl Connection for fs::File {
     }
 }
 
-enum LineOutcome {
-    Line(Vec<u8>),
-    TooLong,
-    Eof,
-}
-
-fn read_line_limited<R: BufRead>(reader: &mut R, max: usize) -> io::Result<LineOutcome> {
-    let mut line = Vec::new();
-    loop {
-        let buffer = reader.fill_buf()?;
-        if buffer.is_empty() {
-            return if line.is_empty() {
-                Ok(LineOutcome::Eof)
-            } else {
-                Ok(LineOutcome::Line(line))
-            };
-        }
-        if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
-            if line.len() + position > max {
-                reader.consume(position + 1);
-                return Ok(LineOutcome::TooLong);
-            }
-            line.extend_from_slice(&buffer[..position]);
-            reader.consume(position + 1);
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            return Ok(LineOutcome::Line(line));
-        }
-        let available = buffer.len();
-        if line.len() + available > max {
-            reader.consume(available);
-            return Ok(LineOutcome::TooLong);
-        }
-        line.extend_from_slice(buffer);
-        reader.consume(available);
-    }
-}
-
 fn write_response<W: Write>(writer: &mut W, response: &Value, max: usize) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(response).map_err(io::Error::other)?;
     if bytes.len() > max {
@@ -568,10 +511,10 @@ fn handle_connection<S: Connection>(stream: S, core: &Arc<ServerCore>) {
         if !core.listening.load(Ordering::SeqCst) || core.stop.load(Ordering::SeqCst) {
             break;
         }
-        let line = match read_line_limited(&mut reader, core.config.max_request_bytes) {
-            Ok(LineOutcome::Line(line)) => line,
-            Ok(LineOutcome::Eof) => break,
-            Ok(LineOutcome::TooLong) => {
+        let line = match runtime::read_line_limited(&mut reader, core.config.max_request_bytes) {
+            Ok(runtime::LineOutcome::Line(line)) => line,
+            Ok(runtime::LineOutcome::Eof) => break,
+            Ok(runtime::LineOutcome::TooLong) => {
                 let error =
                     protocol::error_envelope(None, codes::REQUEST_TOO_LARGE, "请求超过大小上限");
                 let _ = write_response(&mut writer, &error, core.config.max_response_bytes);
@@ -1408,21 +1351,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(bad_params["error"]["code"], codes::INVALID_REQUEST);
-        let too_many = harness
-            .raw_request(
-                json!({
-                    "protocol_version": 1,
-                    "grant_id": protocol::INDICATOR_GRANT_ID,
-                    "token": "secret",
-                    "method": "indicator.list",
-                    "request_id": "p2",
-                    "params": {"limit": protocol::MAX_PAGE_LIMIT + 1},
-                })
-                .to_string()
-                .as_bytes(),
-            )
-            .unwrap();
-        assert_eq!(too_many["error"]["code"], codes::INVALID_REQUEST);
 
         let other_data = harness.dir.0.join("other-data");
         fs::create_dir_all(&other_data).unwrap();

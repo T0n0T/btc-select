@@ -1,15 +1,12 @@
 //! Versioned wire contract shared by the desktop controller and `btc-select-ctl`.
 //!
-//! The Rust control server is a transport boundary only: authentication scope,
-//! quota and business-specific method checks are owned by the Python
-//! engine. Rust enforces framing, size/rate limits, method allow-list, grant
-//! file expiry and token equality before forwarding `agent_request`.
+//! Covers framing, size/rate limits, the `indicator.*` allow-list, and grant file
+//! validation for requests routed to the desktop main window's `IndicatorBridge`.
 use serde_json::{json, Value};
 
 pub const PROTOCOL_VERSION: u64 = 1;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024;
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-pub const MAX_PAGE_LIMIT: u64 = 200;
 pub const MAX_ID_CHARS: usize = 128;
 pub const MAX_TOKEN_BYTES: usize = 4096;
 pub const MAX_GRANT_BYTES: usize = 64 * 1024;
@@ -28,8 +25,6 @@ pub const INDICATOR_GRANT_ID: &str = "indicator_agent";
 pub const INDICATOR_STUDY_ID: &str = "chart-indicators";
 pub const INDICATOR_REQUEST_EVENT: &str = "btc-select:indicator-request";
 pub const MAX_INDICATOR_FILE_BYTES: usize = 128 * 1024;
-
-const READ_METHODS: &[&str] = &["indicator.list", "indicator.export"];
 
 pub mod codes {
     pub const NOT_RUNNING: &str = "not_running";
@@ -50,10 +45,6 @@ pub mod codes {
 
 pub fn is_allowed_method(method: &str) -> bool {
     ALLOWED_METHODS.contains(&method)
-}
-
-pub fn is_read_method(method: &str) -> bool {
-    READ_METHODS.contains(&method)
 }
 
 pub fn is_indicator_method(method: &str) -> bool {
@@ -195,22 +186,6 @@ pub fn exit_code_for(code: &str) -> i32 {
     }
 }
 
-pub fn validate_pagination(params: &Value) -> Result<(), String> {
-    let obj = params.as_object().ok_or("params 必须是 JSON 对象")?;
-    if let Some(limit) = obj.get("limit") {
-        let n = limit.as_u64().ok_or("limit 必须是非负整数")?;
-        if n == 0 || n > MAX_PAGE_LIMIT {
-            return Err(format!("limit 必须在 1 到 {MAX_PAGE_LIMIT} 之间"));
-        }
-    }
-    if let Some(offset) = obj.get("offset") {
-        if offset.as_u64().is_none() {
-            return Err("offset 必须是非负整数".into());
-        }
-    }
-    Ok(())
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub struct AgentRequest {
     pub grant_id: String,
@@ -314,10 +289,6 @@ pub fn parse_agent_request(line: &[u8]) -> Result<AgentRequest, RequestParseErro
             ))
         }
     };
-    validate_pagination(&params).map_err(|message| {
-        RequestParseError::new(Some(request_id.clone()), codes::INVALID_REQUEST, message)
-    })?;
-
     Ok(AgentRequest {
         grant_id,
         token,
@@ -486,17 +457,6 @@ mod tests {
             "params": {}
         });
         let err = parse_agent_request(bad_protocol.to_string().as_bytes()).unwrap_err();
-        assert_eq!(err.code, codes::INVALID_REQUEST);
-
-        let bad_limit = json!({
-            "protocol_version": 1,
-            "grant_id": INDICATOR_GRANT_ID,
-            "token": "secret",
-            "method": "indicator.list",
-            "request_id": "req-4",
-            "params": {"limit": MAX_PAGE_LIMIT + 1}
-        });
-        let err = parse_agent_request(bad_limit.to_string().as_bytes()).unwrap_err();
         assert_eq!(err.code, codes::INVALID_REQUEST);
     }
 
